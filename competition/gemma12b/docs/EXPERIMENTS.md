@@ -114,6 +114,8 @@ The default candidate output allowance is 32,768 tokens per call for all seven d
 
 Google publishes individual τ² domain scores. The Google mean above is calculated from the three published values. Local τ² also produced 17 successes across 48 tasks (35.42% pooled). Our comparison uses one rollout per task, eight MMLU-Pro test questions per subject with five worked examples, and a frozen greedy Gemma user on τ². The release table does not identify matching task IDs, sample counts or user simulator settings. [Google Gemma 4 technical report, Table 5](https://arxiv.org/html/2607.02770v2#S2.T5)
 
+All 64 fresh ScreenSpot rollouts completed. The 32,768-token run scored 57/64 (89.06%) and the 4,096-token run scored 53/64 (82.81%). Both had zero capped responses. With the higher allowance, two replies exceeded 4,096 tokens and the longest reached 7,908 tokens. The same 64 target IDs, per-item seeds and prompt token counts were verified. 5 previous errors became correct and 1 previous correct answers became errors across these single sampled runs. The full report is `private_record/phase1/runs/base-5shot-b200-32k-extended.summary.json`.
+
 ## Adding an entry
 
 Use a dated heading and a distinct run name for each new method or protocol. Record the question being tested, what changed from the preceding run, the checkpoint and data revision, decoding and training settings that changed, and the raw artifact paths. When a run stops early, record its coverage and the reason. When it finishes, add measured results and the decision they informed.
