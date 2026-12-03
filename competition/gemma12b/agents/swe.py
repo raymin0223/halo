@@ -25,6 +25,9 @@ from fetch import SOURCES, directory  # noqa: E402
 from panel import OUT, digest, lines, normalized, rank, read_lines  # noqa: E402
 
 HARNESS_VERSION = "4.1.0"
+# This generator used the same prompt, samples and seeds. Its extractor handled only Git-prefixed paths.
+ORIGINAL_GENERATOR = "69799af2fd3826a9eaf2000bba644e383518f98e2976de3621a6f8dba8239871"
+GRADING_RUN_ID = "paired-verbatim-v2"
 
 
 def records(source, columns=None):
@@ -126,11 +129,13 @@ def prompt(row):
 
 
 def extract_patch(text):
-    blocks = re.findall(r"(?ms)^```(?:diff|patch)?[ \t]*\n(.*?)^```[ \t]*$", text)
+    """Extract the model's unified diff verbatim, including relative or Git-prefixed headers."""
+    blocks = re.findall(r"(?ms)^```[^`\n]*\n(.*?)^```[ \t]*\r?$", text)
     for candidate in [*blocks, text]:
-        start = re.search(r"(?m)^(?:diff --git a/|--- (?:a/|/dev/null))", candidate)
+        start = re.search(r"(?m)^(?:diff --git [^\n]+|--- [^\n]+\n\+\+\+ [^\n]+)", candidate)
         if start:
-            return candidate[start.start() :].rstrip() + "\n"
+            patch = candidate[start.start() :]
+            return patch if patch.endswith("\n") else patch + "\n"
     return ""
 
 
@@ -171,9 +176,14 @@ def run(args):
         "runner": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
     }
     lock = output / "protocol.json"
-    if lock.exists() and json.loads(lock.read_text()) != protocol:
-        raise ValueError("Existing SWE output uses a different protocol")
-    write_json(lock, protocol)
+    if lock.exists():
+        original = json.loads(lock.read_text())
+        if original.get("runner") == ORIGINAL_GENERATOR:
+            protocol["runner"] = ORIGINAL_GENERATOR
+        if original != protocol:
+            raise ValueError("Existing SWE output uses a different protocol")
+    else:
+        write_json(lock, protocol)
     answers = output / "patches"
     answers.mkdir(exist_ok=True)
     selected = {r["id"]: r for r in rows}
@@ -268,20 +278,32 @@ def grade(output, rows):
     if version("swebench") != HARNESS_VERSION:
         raise ValueError(f"Use swebench=={HARNESS_VERSION}")
     protocol = json.loads((output / "protocol.json").read_text())
-    if (
-        protocol["panel_sha256"] != digest(lines(rows))
-        or protocol["runner"] != hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
-    ):
+    grader = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    if protocol["panel_sha256"] != digest(lines(rows)) or protocol["runner"] not in (ORIGINAL_GENERATOR, grader):
         raise ValueError("Cannot grade patches produced by a different SWE protocol")
     selected = {r["id"] for r in rows}
     predictions = [json.loads((output / "patches" / f"{key}.json").read_text()) for key in sorted(selected)]
     if {entry["instance_id"] for entry in predictions} != selected:
         raise ValueError("Prediction IDs do not match the reserved panel")
+    # Every checkpoint is graded from the exact model response, including older local generation artifacts.
+    for entry in predictions:
+        entry["model_patch"] = extract_patch(entry["final"])
     pred_file, dataset = output / "predictions.jsonl", output / "grading-data.jsonl"
     pred_file.write_text(lines(predictions))
+    write_json(
+        output / "grading-protocol.json",
+        {
+            "harness": HARNESS_VERSION,
+            "run_id": GRADING_RUN_ID,
+            "extractor": "verbatim-unified-v2",
+            "generator_sha256": protocol["runner"],
+            "grader_sha256": grader,
+            "predictions_sha256": hashlib.sha256(pred_file.read_bytes()).hexdigest(),
+        },
+    )
     # Official tests and references are loaded only by the grader.
     dataset.write_text(lines(r for r in records("swe_verified") if r["instance_id"] in selected))
-    logs = output / "logs/run_evaluation/paired/gemma"
+    logs = output / "logs" / "run_evaluation" / GRADING_RUN_ID / "gemma"
     for key in selected:
         old = logs / key / "report.json"
         if old.exists() and tested(old, key) is None:
@@ -297,7 +319,7 @@ def grade(output, rows):
             "--predictions_path",
             str(pred_file),
             "--run_id",
-            "paired",
+            GRADING_RUN_ID,
             "--max_workers",
             "2",
             "--timeout",
@@ -306,7 +328,7 @@ def grade(output, rows):
         cwd=output,
         check=True,
     )
-    report = json.loads((output / "gemma.paired.json").read_text())
+    report = json.loads((output / f"gemma.{GRADING_RUN_ID}.json").read_text())
     failures = set(report["empty_patch_ids"]) | {
         key for key in report["unresolved_ids"] if tested(logs / key / "report.json", key) is False
     }
