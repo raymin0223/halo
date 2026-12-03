@@ -122,6 +122,20 @@ Run `base-5shot-b200-32k-confirmation` uses a frozen local Gemma 4 12B IT custom
 
 Use this customer protocol for paired base and SFT evaluations. The original 48-task results and the one-task pilot remain in their own run directories. Per-task scores and paired changes are under `private_record/phase1/runs/base-5shot-b200-32k-confirmation-extended.agents/support/`. [Customer settings and paired results](../agents/SUPPORT.md#full-development-rerun-with-the-default-customer-instructions)
 
+### Extended base checkpoint results
+
+Development panel as of 06:30 UTC on December 3. The frozen Gemma 4 12B IT completed 412 of 414 tasks. Each task contributes one rollout. The selected checkpoint will be evaluated separately on the reserved final panel.
+
+| Benchmark | Scored / planned | Successful | Benchmark metric |
+| --- | ---: | ---: | --- |
+| AIME 2026 | 30/30 | 24 | 80.00% exact answer |
+| MMLU-Pro, five worked examples per subject | 112/112 | 88 | 78.57% accuracy |
+| ScreenSpot-v2 mobile | 64/64 | 57 | 89.06% point-in-box accuracy |
+| τ² customer support | 48/48 | 25 | 51.75% equal-weight domain mean |
+| AgentHop | 64/64 | 34 | 53.13% answer accuracy |
+| SWE-bench Verified | 48/48 | 4 | 8.33% resolved |
+| AppWorld | 46/48 | 1 | 2.17% task goal completion on scored tasks, provisional |
+
 ## Adding an entry
 
 Use a dated heading and a distinct run name for each new method or protocol. Record the question being tested, what changed from the preceding run, the checkpoint and data revision, decoding and training settings that changed, and the raw artifact paths. When a run stops early, record its coverage and the reason. When it finishes, add measured results and the decision they informed.
