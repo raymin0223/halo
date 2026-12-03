@@ -136,6 +136,16 @@ Development panel as of 06:30 UTC on December 3. The frozen Gemma 4 12B IT compl
 | SWE-bench Verified | 48/48 | 4 | 8.33% resolved |
 | AppWorld | 46/48 | 1 | 2.17% task goal completion on scored tasks, provisional |
 
+### Published references for AgentHop, SWE-bench Verified and AppWorld
+
+As of December 3, 2026, Google's Gemma 4 release table and 12B IT model card give no scores for these three benchmarks. [Gemma technical report, Table 5](https://arxiv.org/html/2607.02770v2#S2.T5) · [Google model card](https://huggingface.co/google/gemma-4-12B-it)
+
+| Benchmark | Published reference | Comparison with our development panel |
+| --- | --- | --- |
+| AgentHop | The authors report 64.8% for Gemma 4 31B and 23.6% for Gemma 4 26B-A4B across 1,011 questions. Their results table omits the 12B checkpoint. [AgentHop, Table 2](https://arxiv.org/html/2609.34428v1#S4.T2) | Our 12B run uses 32 single-target and 32 multi-target questions. The published family results use different model sizes and the full set. |
+| SWE-bench Verified | Independent Gemma 4 12B references include 30.6% in the K2-Horizon report, 44.2% in the Nanbeige OpenHands evaluation and 47.3% in NVIDIA's Dory report using Harbor sandboxes. [K2-Horizon, Table 34](https://arxiv.org/html/2611.21003v1#S7.T34) · [Nanbeige model card](https://huggingface.co/Nanbeige/Nanbeige4.2-3B#2-benchmark-results) · [NVIDIA, Table 2](https://arxiv.org/html/2611.03998v1#S4.T2) | Our model gets a BM25-retrieved context and one attempt to output a patch for each of 48 issues. It has no shell or test feedback. The native grader rejected 33 submitted patches during application. |
+| AppWorld | The official leaderboard snapshot contains 26 entries and no Gemma entry. The original ReAct + GPT-4o baseline reports 48.8% Test-Normal and 30.2% Test-Challenge task goal completion. [Leaderboard records](https://github.com/StonyBrookNLP/appworld-leaderboard/blob/e903f4aa1c0d34856219a042cb7990b556410373/experiments/outputs/_leaderboard.json) · [AppWorld, Table 3](https://aclanthology.org/2024.acl-long.850.pdf#page=8) | We score 48 dev tasks with one JSON API action per turn. LIBRA also evaluated a Gemma 4 12B on AppWorld, measuring tool retrieval with Recall and NDCG. [LIBRA evaluation metrics](https://arxiv.org/html/2611.05445v1#S4.SS1) |
+
 ## Adding an entry
 
 Use a dated heading and a distinct run name for each new method or protocol. Record the question being tested, what changed from the preceding run, the checkpoint and data revision, decoding and training settings that changed, and the raw artifact paths. When a run stops early, record its coverage and the reason. When it finishes, add measured results and the decision they informed.
