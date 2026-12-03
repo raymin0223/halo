@@ -245,6 +245,8 @@ AdamW uses a peak learning rate of `1e-5`, a 20-update linear warmup, a plateau 
 
 The evaluation launcher uses only checkpoint 600 and the same 414 paired development tasks, with one sampled trajectory per task. The seven scores, paired changes and artifact digests are written to `private_record/phase1/runs/sft-6400-3ep-step600.selected/seven-scores.json`. Training logs live in `private_record/phase1/jobs/sft-6400-3ep/`, and the selected row IDs and measured token counts live in `private_record/phase1/sft-6400/`. [Training configuration](../sft-main.yaml) · [Workflow](../run_main_sft.sh)
 
+At 02:54 KST the run had reached update 190/600. Mean training loss was 0.8353 on updates 1–20, 0.6150 on 21–50, 0.5894 on 51–100, 0.5308 on 101–150, and 0.5821 on 171–190. These are unweighted means of the logged update losses. Development scores are measured after checkpoint 600.
+
 ### December 4 · Evaluation scheduling for checkpoint 600
 
 The launcher starts the following generation pools together. Three B200s each serve up to 48 active candidate sequences. The fourth serves the frozen τ² customer with up to 32 active sequences. The candidate uses the selected sampling, thinking, per-call length and seed settings. Each of the 414 fixed development tasks receives one trial.

@@ -24,12 +24,14 @@ sys.path.insert(0, str(RECIPE))
 from fetch import SOURCES, directory  # noqa: E402
 from panel import OUT, digest, lines, normalized, rank, read_lines  # noqa: E402
 from swe_grading import (  # noqa: E402
+    NATIVE_AFTER,
     NATIVE_BEFORE,
     WORKERS_ENV,
     add_grade_workers,
     grade_workers,
     preserve_grader,
 )
+from swe_verified_order import ordered_dataset  # noqa: E402
 
 HARNESS_VERSION = "4.1.0"
 # This generator used the same prompt, samples and seeds. Its extractor handled only Git-prefixed paths.
@@ -187,7 +189,7 @@ def run(args):
     lock = output / "protocol.json"
     if lock.exists():
         original = json.loads(lock.read_text())
-        if original.get("runner") in (ORIGINAL_GENERATOR, VERBATIM_GENERATOR, NATIVE_BEFORE):
+        if original.get("runner") in (ORIGINAL_GENERATOR, VERBATIM_GENERATOR, NATIVE_BEFORE, NATIVE_AFTER):
             protocol["runner"] = original["runner"]
         if original != protocol:
             raise ValueError("Existing SWE output uses a different protocol")
@@ -299,6 +301,7 @@ def grade(output, rows):
         ORIGINAL_GENERATOR,
         VERBATIM_GENERATOR,
         NATIVE_BEFORE,
+        NATIVE_AFTER,
         grader,
     ):
         raise ValueError("Cannot grade patches produced by a different SWE protocol")
@@ -359,7 +362,7 @@ def native_timeout(path):
         return stream.read() == marker
 
 
-def grade_native(output, selected, pred_file, dataset, run_id):
+def grade_native(output, selected, pred_file, dataset, run_id, *, verified_early_stop=False):
     workers = grade_workers()
     logs = output / "logs" / "run_evaluation" / run_id / "gemma"
     report_path = output / f"gemma.{run_id}.json"
@@ -398,8 +401,11 @@ def grade_native(output, selected, pred_file, dataset, run_id):
             )
         cli = [
             sys.executable,
-            "-m",
-            "swebench.harness.run_evaluation",
+            *(
+                [str(Path(__file__).with_name("swe_verified_gate.py"))]
+                if verified_early_stop
+                else ["-m", "swebench.harness.run_evaluation"]
+            ),
             "--dataset_name",
             str(dataset),
             "--predictions_path",
@@ -523,8 +529,17 @@ def grade_openhands(output, rows):
             "grader_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         }
         manifest = output / "grading-protocol.json"
-        if manifest.is_file():
-            recorded = json.loads(manifest.read_bytes())
+        recorded = json.loads(manifest.read_bytes()) if manifest.is_file() else None
+        use_gate = (
+            "verified_early_stop" in recorded
+            if recorded is not None
+            else os.environ.get("HALO_SWE_VERIFIED_EARLY_STOP") == "1"
+        )
+        if use_gate:
+            from swe_verified_gate import signature  # noqa: PLC0415 - native grader dependencies
+
+            identity["verified_early_stop"] = {"version": 1, "source_sha256": signature()}
+        if recorded is not None:
             preserve_grader(identity, recorded, "grader_sha256")
             if recorded != identity:
                 raise ValueError(
@@ -538,7 +553,11 @@ def grade_openhands(output, rows):
         pred_file, dataset = output / "grading-predictions.jsonl", output / "grading-data.jsonl"
         pred_file.write_bytes(patches)
         dataset.write_bytes(dataset_bytes)
-        grade_native(output, set(selected), pred_file, dataset, run_id)
+        if use_gate:
+            from swe_verified_gate import validate_saved  # noqa: PLC0415 - native grader dependencies
+
+            validate_saved(output, run_id, instances, predictions)
+        grade_native(output, set(selected), pred_file, ordered_dataset(dataset), run_id, verified_early_stop=use_gate)
 
 
 if __name__ == "__main__":

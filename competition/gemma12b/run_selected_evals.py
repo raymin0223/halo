@@ -442,6 +442,7 @@ def run(args):
         env = {
             **os.environ,
             WORKERS_ENV: str(grade_workers(args.swe_grade_workers)),
+            "HALO_SWE_VERIFIED_EARLY_STOP": "1",
             "HALO_EVAL_CHECKPOINT_SHA256": weights,
             "HALO_TAU2_USER_MODEL": "gemma-base",
             "HALO_TAU2_USER_BASE_URL": f"http://127.0.0.1:{USER_PORT}/v1",

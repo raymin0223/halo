@@ -10,6 +10,7 @@ DEFAULT_WORKERS = 2
 # Exact historical-source migrations. Resuming with any other implementation still fails.
 NATIVE_BEFORE = "9c9fea215bdfcb4d75de61ba126499e879513c23838d21ebd1b46acbc2df0967"
 NATIVE_AFTER = "43562bda817b6fbd3b26e50ef32f84ad42e17072d52efd4eb6e474fb2149c648"
+VERIFIED_GATE_GRADER = "819d4e6ad841c5a1c2cf979d51a5c80da6ed9db7d83aed97d8f2d8332c1e5260"
 CAPPED_BEFORE = "1238f2dd81fe302ef70d4f5e5574678ad8041ec29f6617e7cba5ca1b69cbed3a"
 CAPPED_AFTER = "50bea205e68cc7958540b29786ffd1fc73c36e6e05dc1ccdf9cd6eb0c838de55"
 BM25_VERBATIM = "37ecb2f4087de5383396ae6a6c0ed6d34d399541533d65319db17174ad442871"
@@ -42,6 +43,7 @@ def preserve_grader(identity, recorded, key):
     compatible = {
         NATIVE_AFTER: {NATIVE_BEFORE, BM25_VERBATIM},
         CAPPED_AFTER: {CAPPED_BEFORE},
+        VERIFIED_GATE_GRADER: {NATIVE_AFTER, NATIVE_BEFORE, BM25_VERBATIM},
     }
     if recorded.get(key) in compatible.get(identity[key], ()):
         identity[key] = recorded[key]
