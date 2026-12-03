@@ -89,3 +89,7 @@ def test_native_git_binary_fallback_roundtrip(tmp_path, monkeypatch):
     assert not (sink / removed.name).exists()
     git("apply", "--reverse", "--index", "-", where=sink, data=rendered.encode())
     assert not git("status", "--porcelain", where=sink)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

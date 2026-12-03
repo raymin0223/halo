@@ -39,6 +39,8 @@ The replay produced 28 files. Applying the raw replay diff and applying the UTF-
 
 The workspace exporter now asks Git to encode any non-UTF-8 file hunk as a reversible binary patch. It keeps the original UTF-8 hunks verbatim. In the pinned Sphinx image, the updated exporter produced the same 536,718-byte patch as the recovery. Applying it reproduced the tree above. The verification is in `permanent-export-regression.json` alongside the recovery evidence. The historical run retains its original exporter fingerprint.
 
+A second episode from the same run, `sphinx-doc__sphinx-9258`, encountered the same inventory encoding issue after 50 turns. On replay, all 38 terminal exit codes and visible outputs matched the original log. The exporter preserved 31 changed files, including the edit to `sphinx/util/docfields.py`. Applying either patch representation to the pinned base produced tree `2d9e672327dd6bdd2128af217d09ea0768b71b77`. Reversing either patch restored the base tree. The corresponding verification and preimage blobs are in `private_record/phase1/jobs/base-openhands50/patch-export-sphinx-doc__sphinx-9258/`. The same caveat about generated metadata applies.
+
 ## Original BM25 development panel and decoding
 
 The development panel contains 48 issues covering ten repositories. An additional 48 distinct issues are reserved for final evaluation. The training source, benchmark, and retrieval revisions are pinned in [sources.json](../sources.json). The source label “27K” describes the upstream retrieval configuration. The measurements below use the actual Gemma processor and the native thinking template over the complete local development prompts, including the issue text and formatting instructions.
