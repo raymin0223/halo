@@ -244,3 +244,21 @@ The software mix contains 1,360 SWE-smith and 240 SWE-Gym issues. Two earlier so
 AdamW uses a peak learning rate of `1e-5`, a 20-update linear warmup, a plateau through update 540 and a final 60-update linear decay to zero. The model is saved at updates 200, 400, 540 and 600. Checkpoints 540 and 600 also include optimizer, scheduler and random-generator state for exact continuation. Each assistant target retains the existing native Gemma thinking and tool-call format and the 32,768-token per-call limit.
 
 The evaluation launcher uses only checkpoint 600 and the same 414 paired development tasks, with one sampled trajectory per task. The seven scores, paired changes and artifact digests are written to `private_record/phase1/runs/sft-6400-3ep-step600.selected/seven-scores.json`. Training logs live in `private_record/phase1/jobs/sft-6400-3ep/`, and the selected row IDs and measured token counts live in `private_record/phase1/sft-6400/`. [Training configuration](../sft-main.yaml) · [Workflow](../run_main_sft.sh)
+
+### December 4 · Evaluation scheduling for checkpoint 600
+
+The launcher starts the following generation pools together. Three B200s each serve up to 48 active candidate sequences. The fourth serves the frozen τ² customer with up to 32 active sequences. The candidate uses the selected sampling, thinking, per-call length and seed settings. Each of the 414 fixed development tasks receives one trial.
+
+| Benchmark | Tasks | Generation workers | Independent verification |
+| --- | ---: | --- | --- |
+| AIME | 30 | Shared pool of 64 across the first three rows | Score the final answer |
+| MMLU-Pro | 112 | Same shared pool, five examples per subject | Score the selected option |
+| ScreenSpot-v2 Mobile | 64 | Same shared pool | Check the point against the target |
+| AgentHop | 64 | 24 | Use the native task scorer |
+| τ²-bench | 48 | 24, with a separate frozen customer | Use the native reward and equal-weight domain mean |
+| SWE-bench Verified | 48 | 16 OpenHands workspaces, up to 50 iterations each | 8 CPU workers in the grading guest |
+| AppWorld | 48 | 16 Python ReAct processes, up to 50 steps each | 4 CPU processes replay the native checks on saved final worlds |
+
+SWE grading starts as soon as the SWE generation process exits successfully and seals its predictions. AppWorld verification starts when its producer finishes and saves all scores. Both can overlap the remaining generation stages. The launcher releases the GPU servers when the final generation stage exits. A CPU-only resume can reuse sealed predictions. Stage start and end times, dependencies and exit codes are in `stages.json`.
+
+On the selected 48 baseline AppWorld worlds, verification took 20.360 seconds with the earlier serial verifier and 5.171 seconds with four processes. The two result files matched byte for byte, including per-task check counts. The timings and both outputs are under `private_record/phase1/jobs/appworld-verify-workers-20261204/`. The paired eight-patch SWE replay measured only native grading. Total wall time for the new seven-benchmark evaluation will be measured on checkpoint 600. [SWE grader measurements](SWE.md#native-grader-throughput)

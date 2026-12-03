@@ -101,7 +101,7 @@ def protocol(compare, blind, base_hash):
 
 
 @contextmanager
-def server(checkpoint, model, port, devices, logfile, *, images):
+def server(checkpoint, model, port, devices, logfile, *, images, sequences_per_replica=32):
     with socket.socket() as sock:
         if sock.connect_ex(("127.0.0.1", port)) == 0:
             raise RuntimeError(f"Port {port} is already in use. Stop the conflicting server before resuming.")
@@ -116,7 +116,7 @@ def server(checkpoint, model, port, devices, logfile, *, images):
             env={
                 **os.environ,
                 "HALO_EVAL_REPLICAS": str(len(devices.split(","))),
-                "HALO_EVAL_BATCH": "32",
+                "HALO_EVAL_BATCH": str(sequences_per_replica),
                 "HALO_EVAL_IMAGES": str(int(images)),
                 "HALO_EVAL_CONTEXT": str(CONTEXT),
             },

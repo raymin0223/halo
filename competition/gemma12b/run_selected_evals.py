@@ -11,7 +11,7 @@ import signal
 import subprocess
 import sys
 import time
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -26,6 +26,9 @@ BASE = "base-5shot-b200-32k-confirmation"
 BASE_AGENTS = RUNS / f"{BASE}-extended.agents"
 BASE_WEIGHTS = "ba5d5862a8b94ce4fffd162ef9e378f1a1ee1692ea1a3bec58f73b834d93d475"
 COUNTS = {"aime": 30, "mmlu": 112, "screenspot": 64, "support": 48, "research": 64, "swe": 48, "app": 48}
+# Three candidate replicas can serve this entire client pool even while the fourth GPU serves the customer.
+CANDIDATE_SEQUENCES_PER_REPLICA = 48
+STAGE_WORKERS = {"panel": 64, "research": 24, "support": 24, "swe": 16, "app": 16}
 BASE_DOMAINS = {
     "support": BASE_AGENTS / "support",
     "research": BASE_AGENTS / "research",
@@ -103,6 +106,12 @@ def verify_protocol(folder, key, weights, checkpoint):
         "support": "checkpoint_sha256",
     }[key]
     require(active[ident] == weights and baseline[ident] == BASE_WEIGHTS, f"Wrong {key} weights")
+    if key in ("support", "research"):
+        # These two harnesses record pool size alongside their model settings.
+        require(
+            baseline.pop("workers") == 16 and active.pop("workers") in (16, STAGE_WORKERS[key]),
+            f"Unexpected {key} worker count",
+        )
     if key == "support":
         require(
             active["agent"]["root"] == str(checkpoint) and active["agent"]["max_model_len"] == 262144,
@@ -233,14 +242,21 @@ def stage_commands(model, alias, weights, name, folders):
             name,
             "--agent-suite",
             "--workers",
-            "48",
+            str(STAGE_WORKERS["panel"]),
         ]
     }
     for key in ("research", "support", "swe"):
         py, script = (
             (OPENHANDS, AGENTS / "swe_openhands.py") if key == "swe" else (python_for(key), AGENTS / f"{key}.py")
         )
-        commands[key] = [py, script, "run", *common, "--output", folders[key], "--workers", "16"]
+        workers = STAGE_WORKERS[key]
+        if key in ("research", "support"):
+            protocol = folders[key] / ("support-protocol.json" if key == "support" else "protocol.json")
+            if protocol.is_file():
+                # Resume an earlier partial run using the worker count in its immutable manifest.
+                workers = read(protocol)["workers"]
+                require(workers in (16, STAGE_WORKERS[key]), f"Unexpected saved {key} worker count")
+        commands[key] = [py, script, "run", *common, "--output", folders[key], "--workers", str(workers)]
     commands["app"] = [
         python_for("app"),
         AGENTS / "run_app_react.py",
@@ -254,7 +270,7 @@ def stage_commands(model, alias, weights, name, folders):
         "--stage",
         "full",
         "--workers",
-        "16",
+        str(STAGE_WORKERS["app"]),
     ]
     return commands
 
@@ -271,42 +287,81 @@ def ready_predictions(folder, weights):
     )
 
 
-def run_jobs(commands, dest, env, state):
-    failures = []
-    jobs = {}
+def run_jobs(generators, graders, serving, dest, env, state, *, poll_seconds=1):
+    """Launch each CPU stage after its producer exits and seals its input."""
+    pending = {**{k: cmd for k, (_, _, cmd) in graders.items()}, **generators}
+    failures, jobs = [], {}
+    journal = dest / "stages.json"
+    cpu_env = {**env, "CUDA_VISIBLE_DEVICES": ""}
     with ExitStack() as stack:
+        servers = stack.enter_context(ExitStack())
+        serving_active = False
         try:
-            for key, cmd in commands.items():
-                log = stack.enter_context((dest / f"{key}.log").open("ab"))
-                jobs[key] = subprocess.Popen(
-                    list(map(str, cmd)), env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True
-                )
-                state.setdefault(key, []).append({"started_at": now(), "pid": jobs[key].pid, "log": f"{key}.log"})
-            save(dest / "stages.json", state)
-            while jobs:
+            while jobs or pending:
                 for key, proc in list(jobs.items()):
                     rc = proc.poll()
-                    if rc is None:
-                        continue
-                    state[key][-1].update(finished_at=now(), exit_code=rc)
-                    print(f"{key} exited with {rc}", flush=True)
-                    save(dest / "stages.json", state)
-                    if rc:
-                        failures.append(key)
-                    del jobs[key]
+                    if rc is not None:
+                        state[key][-1].update(finished_at=now(), exit_code=rc)
+                        save(journal, state)
+                        print(f"{key} exited with {rc}", flush=True)
+                        if rc:
+                            failures.append(key)
+                        del jobs[key]
+
+                before = len(pending)
+                for key, cmd in list(pending.items()):
+                    if key in graders:
+                        parent, ready, _ = graders[key]
+                        if parent in jobs or parent in pending:
+                            continue
+                        if parent in failures or not ready():
+                            failures.append(key)
+                            state.setdefault(key, []).append({"blocked_by": parent, "finished_at": now()})
+                            save(journal, state)
+                            del pending[key]
+                            continue
+                    elif not serving_active:
+                        servers.enter_context(serving())
+                        serving_active = True
+                    del pending[key]
+                    row = {"started_at": now(), "log": f"{key}.log"}
+                    state.setdefault(key, []).append(row)
+                    with (dest / row["log"]).open("ab") as log:
+                        try:
+                            jobs[key] = subprocess.Popen(
+                                list(map(str, cmd)),
+                                env=cpu_env if key in graders else env,
+                                stdout=log,
+                                stderr=subprocess.STDOUT,
+                                start_new_session=True,
+                            )
+                            row["pid"] = jobs[key].pid
+                        except OSError as exc:
+                            row.update(finished_at=now(), error=str(exc))
+                            failures.append(key)
+                    save(journal, state)
+
+                if serving_active and not (generators.keys() & (jobs.keys() | pending.keys())):
+                    servers.close()
+                    serving_active = False
                 if jobs:
-                    time.sleep(2)
+                    time.sleep(poll_seconds)
+                elif pending and len(pending) == before:
+                    raise ValueError(f"Unreachable evaluation stages: {sorted(pending)}")
         finally:
             for proc in jobs.values():
                 with suppress(ProcessLookupError):
                     os.killpg(proc.pid, signal.SIGTERM)
-            for proc in jobs.values():
+            for key, proc in jobs.items():
                 try:
                     proc.wait(timeout=20)
                 except subprocess.TimeoutExpired:
                     with suppress(ProcessLookupError):
                         os.killpg(proc.pid, signal.SIGKILL)
                     proc.wait()
+                state[key][-1].update(finished_at=now(), exit_code=proc.returncode, interrupted=True)
+            if jobs:
+                save(journal, state)
     return failures
 
 
@@ -362,10 +417,18 @@ def run(args):
             },
         }
         if (dest / "protocol.json").exists():
-            require(
-                read(dest / "protocol.json") == identity, "Checkpoint, frozen inputs or adapters differ from this run"
-            )
-        save(dest / "protocol.json", identity)
+            recorded = read(dest / "protocol.json")
+            # The two verifier versions reproduced identical per-requirement results on all 48 saved worlds.
+            verifier = "app_selected_grade.py"
+            if (
+                recorded.get("runners", {}).get(verifier)
+                == "63889bf0f7d170f9a9e711d73fc2b533e067ffb27bae23f38110946a92fe2488"
+                and identity["runners"][verifier] == "1242e7c7fecbc7c766b82f161d0272427bc264184649ced799b8b8c41b317f20"
+            ):
+                recorded["runners"][verifier] = identity["runners"][verifier]
+            require(recorded == identity, "Checkpoint, frozen inputs or adapters differ from this run")
+        else:
+            save(dest / "protocol.json", identity)
         alias = "gemma-" + weights[:16]
         state = read(dest / "stages.json") if (dest / "stages.json").exists() else {}
         commands = stage_commands(model, alias, weights, args.name, folders)
@@ -386,8 +449,9 @@ def run(args):
             "MKL_NUM_THREADS": "1",
             "OMP_NUM_THREADS": "1",
         }
-        errors = []
-        if commands:
+
+        @contextmanager
+        def serving():
             # One shared lock for these fixed-port, four-GPU evaluations across run names.
             with (RUNS / ".selected-eval-resources.lock").open("a") as lease, ExitStack() as servers:
                 fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -408,6 +472,7 @@ def run(args):
                         "0,1,2" if need_customer else "0,1,2,3",
                         dest / "model-server.log",
                         images=True,
+                        sequences_per_replica=CANDIDATE_SEQUENCES_PER_REPLICA,
                     )
                 )
                 if need_customer:
@@ -422,23 +487,27 @@ def run(args):
                             images=False,
                         )
                     )
-                errors = run_jobs(commands, dest, env, state)
-        swe = folders["swe"]
-        if not (swe / "scores.json").exists() and ready_predictions(swe, weights):
-            errors += run_jobs(
-                {"swe-grade": [OPENHANDS, AGENTS / "swe_openhands.py", "grade", "--output", swe]}, dest, env, state
+                yield
+
+        swe, app = folders["swe"], folders["app"]
+        graders = {}
+        if not (swe / "scores.json").exists():
+            graders["swe-grade"] = (
+                "swe",
+                lambda: ready_predictions(swe, weights),
+                [OPENHANDS, AGENTS / "swe_openhands.py", "grade", "--output", swe],
             )
-        if (folders["app"] / "scores.json").exists():
-            errors += run_jobs(
-                {"app-verify": [python_for("app"), AGENTS / "app_selected_grade.py", "--run", folders["app"]]},
-                dest,
-                env,
-                state,
-            )
-        if (swe / "scores.json").exists():
-            errors += run_jobs(
-                {"swe-named": [python_for("swe"), AGENTS / "swe_selected_grade.py", "--output", swe]}, dest, env, state
-            )
+        graders["app-verify"] = (
+            "app",
+            (app / "scores.json").is_file,
+            [python_for("app"), AGENTS / "app_selected_grade.py", "--run", app],
+        )
+        graders["swe-named"] = (
+            "swe-grade",
+            (swe / "scores.json").is_file,
+            [python_for("swe"), AGENTS / "swe_selected_grade.py", "--output", swe],
+        )
+        errors = run_jobs(commands, graders, serving, dest, env, state)
         if errors:
             raise IncompleteStages(
                 f"Unfinished evaluation stages {errors}. See {dest}/stages.json and component logs."
