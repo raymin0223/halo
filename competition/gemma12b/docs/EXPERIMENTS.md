@@ -152,7 +152,7 @@ The first logged model-server launch was at 13:19:47 KST on December 3. The comb
 | AppWorld, JSON actions | 13:21:46–15:51:41 | 2 h 29 min 55 s |
 | SWE, single diff through official grading | 13:21:47–14:50:52 | 1 h 29 min 05 s |
 
-AIME and MMLU-Pro share a batch. Both elapsed times start at the shared batch lock and end at each dataset's last saved response. ScreenSpot uses its separate 32K run, and τ² uses the revised 48-task run. The SWE header-only replay took a further 40 min 41 s for the 33 previously rejected submissions. The subsequent OpenHands run took 1 h 26 min 07 s from its 17:29:05 launch to the last model-generated patch at 18:55:12. Both recovered Sphinx exports were included in the 48 predictions sealed at 18:55:46. Official grading for these predictions started separately.
+AIME and MMLU-Pro share a batch. Both elapsed times start at the shared batch lock and end at each dataset's last saved response. ScreenSpot uses its separate 32K run, and τ² uses the revised 48-task run. The SWE header-only replay took a further 40 min 41 s for the 33 previously rejected submissions. The subsequent OpenHands run took 1 h 26 min 07 s from its 17:29:05 launch to the last model-generated patch at 18:55:12. Both recovered Sphinx exports were included in the 48 predictions sealed at 18:55:46. Official grading ran from 18:57:13 to 20:19:10 (1 h 21 min 57 s). The elapsed time from launch through final scores was 2 h 50 min 05 s.
 
 ### Published references for AgentHop, SWE-bench Verified and AppWorld
 
@@ -168,7 +168,7 @@ CoEvoke provides a controlled SWE-bench Verified comparison on all 500 issues wi
 
 ## 2026-12-03 · Multi-turn SWE evaluation and AppWorld comparison
 
-The base checkpoint uses a single 50-iteration OpenHands trajectory per SWE issue in `base-openhands50`. The agent can search, read and edit an isolated repository and run its existing tests. Git produces its final patch. The prior 4/48 single-generation and 11/48 format-only results are separate development measurements. [SWE protocol and paired diagnostics](SWE.md#openhands-baseline-and-paired-sft-evaluation)
+The pre-SFT Gemma 4 12B IT checkpoint resolved 15/48 SWE issues (31.25%) with one OpenHands trajectory of up to 50 iterations per issue in `base-openhands50`. The same issues yielded 4/48 for a single verbatim diff and 11/48 after correcting its diff headers. OpenHands kept nine baseline wins, gained six and lost two. All 41 nonempty patches applied. This is the pre-SFT comparison point for the same OpenHands protocol. [Results and paired file-retrieval analysis](SWE.md#december-3-baseline-on-the-48-development-issues)
 
 The published AppWorld ReAct comparison used model-generated Python, a persistent interpreter, a worked example and at most 50 steps. Our four-scenario pilot compared this method with the original JSON agent using the same dev IDs, official task grader and competition sampling settings. TGC went from 0/4 to 1/4 on those tasks, and individual checks went from 10/21 to 17/21. The pilot took 6 min 24 s. [Per-task outcomes and execution audit](APPWORLD.md#four-scenario-pilot-on-december-3)
 

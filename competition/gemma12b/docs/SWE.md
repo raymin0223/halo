@@ -31,6 +31,22 @@ python competition/gemma12b/agents/swe_openhands_report.py \
 
 The comparison reports official passes, gains and losses relative to the 11 format-corrected baseline resolutions, and how often the agent read a reference file and solved the issue among the 28 tasks whose original BM25 context omitted all reference files. These retrospective labels are read only after generation.
 
+### December 3 baseline on the 48 development issues
+
+Gemma 4 12B IT resolved **15/48 (31.25%)** with one OpenHands trajectory per issue. All 41 nonempty Git patches applied in the official grader. Fifteen passed the required tests and 26 failed. Seven trajectories left the repository unchanged.
+
+| Method on the same issues | Resolved | Resolution rate |
+| --- | ---: | ---: |
+| One response with BM25 files, verbatim diff | 4/48 | 8.33% |
+| Same responses with corrected diff headers | 11/48 | 22.92% |
+| OpenHands, up to 50 iterations | 15/48 | 31.25% |
+
+OpenHands retained nine of the eleven format-corrected baseline wins, gained six and lost two. The net gain is four issues, or 8.33 percentage points. On the 28 issues whose initial BM25 prompt omitted every file changed by the reference patch, the model explicitly read a reference file in 27, changed one in 12 and solved six. The format-corrected baseline solved one of those 28. On the other 20 issues, OpenHands solved nine and the baseline solved ten. These counts describe one sampled trajectory per issue. Repository access, test feedback and patch submission all changed together.
+
+The median trajectory used 30 iterations. Eleven reached the 50-iteration limit, including one successful patch. Of the seven empty submissions, six ended with an assistant message and one triggered the SDK's stuck detector. The externally dependent `psf__requests-2317` suite again recorded connection errors. It retained its official zero in both comparisons.
+
+The native report, per-issue comparison and export recovery record are under `private_record/phase1/runs/base-openhands50-extended.agents/swe/` in `gemma.openhands-50-v1-e41bc7f93070cffe.json`, `comparison.json` and `export-recovery.json`.
+
 ### Sphinx patch export in the base run
 
 The original exporter stopped on `sphinx-doc__sphinx-8595` after the model finished its 50 turns. Git had included non-UTF-8 bytes from a generated `docs/repro/objects.inv` file in a text hunk. To recover the submission, we replayed the 29 terminal calls recorded in that episode in its pinned image. All exit codes matched. The recovery used no additional model calls.
@@ -40,6 +56,8 @@ The replay produced 28 files. Applying the raw replay diff and applying the UTF-
 The workspace exporter now asks Git to encode any non-UTF-8 file hunk as a reversible binary patch. It keeps the original UTF-8 hunks verbatim. In the pinned Sphinx image, the updated exporter produced the same 536,718-byte patch as the recovery. Applying it reproduced the tree above. The verification is in `permanent-export-regression.json` alongside the recovery evidence. The historical run retains its original exporter fingerprint.
 
 A second episode from the same run, `sphinx-doc__sphinx-9258`, encountered the same inventory encoding issue after 50 turns. On replay, all 38 terminal exit codes and visible outputs matched the original log. The exporter preserved 31 changed files, including the edit to `sphinx/util/docfields.py`. Applying either patch representation to the pinned base produced tree `2d9e672327dd6bdd2128af217d09ea0768b71b77`. Reversing either patch restored the base tree. The corresponding verification and preimage blobs are in `private_record/phase1/jobs/base-openhands50/patch-export-sphinx-doc__sphinx-9258/`. The same caveat about generated metadata applies.
+
+Both recovered patches applied in the official grader. The test for `sphinx-doc__sphinx-8595` failed an assertion on the generated documentation. For `sphinx-doc__sphinx-9258`, the changed module failed to export `DocFieldTransformer` and the test fixtures could not import it. Both issues scored zero.
 
 ## Original BM25 development panel and decoding
 
