@@ -22,6 +22,7 @@ export HALO_SWE_IMAGE_MANIFEST="${HALO_SWE_IMAGE_MANIFEST:-$PWD/$recipe/agents/s
 action=${1:-}
 if (( $# )); then shift; fi
 case "$action" in
+  selected-eval) exec "$runtime/bin/python" "$recipe/run_selected_evals.py" "$@" ;;
   eval) exec "$runtime/bin/python" "$recipe/agent_eval.py" eval "$@" ;;
   prepare-agents) exec "$runtime/bin/python" "$recipe/agent_eval.py" prepare "$@" ;;
   collect|progress) exec "$runtime/bin/python" "$recipe/agent_eval.py" "$action" "$@" ;;
@@ -44,5 +45,5 @@ case "$action" in
     export CUDA_DEVICE_MAX_CONNECTIONS=1
     exec "$runtime/bin/python" -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node=4 \
       "$entrypoint" "$config" "$@" ;;
-  *) echo "Usage: bash $recipe/b200.sh {prepare-agents|eval|agent-eval|swe-openhands|app-react|collect|progress|sft|sft-main|compare} [arguments]" >&2; exit 2 ;;
+  *) echo "Usage: bash $recipe/b200.sh {prepare-agents|selected-eval|eval|agent-eval|swe-openhands|app-react|collect|progress|sft|sft-main|compare} [arguments]" >&2; exit 2 ;;
 esac

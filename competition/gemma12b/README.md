@@ -101,7 +101,9 @@ The data builders freeze the source selections and record evaluation and RL excl
 
 From the prepared checkout, run `bash competition/gemma12b/run_main_sft.sh` to assemble the selected shards, train and evaluate checkpoint 125. The launcher writes the current phase to `private_record/phase1/jobs/main-sft-dec04/stage`. It resumes from a fully saved checkpoint. For training alone use `bash competition/gemma12b/b200.sh sft-main`. [Training configuration](sft-main.yaml) · [Training renderer](sft_thinking.py)
 
-To rebuild the four source shards from the prepared competitions assets, run the following from the checkout root. The app and research selectors fetch their pinned public sources. The app selector uses the data-preparation environment with Android TFRecord support.
+Run `bash competition/gemma12b/b200.sh selected-eval --preflight` to verify the seven baseline scores and reserved development IDs on CPU. Once checkpoint 125 has finished, the workflow invokes `bash competition/gemma12b/b200.sh selected-eval`. The evaluator records stage times and exit codes in `private_record/phase1/runs/sft-main-step125.selected/stages.json` and writes the paired results to `seven-scores.json` in that directory.
+
+To rebuild the four source shards from the prepared competition assets, run the following from the checkout root. The app and research selectors fetch their pinned public sources. The app selector uses the data-preparation environment with Android TFRecord support.
 
 ```bash
 export PYTHONPATH="$PWD"
