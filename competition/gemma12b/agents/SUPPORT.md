@@ -50,3 +50,17 @@ A separate study published complete trajectories for a reference agent with the 
 | Retail | 7/19 (36.8%) | 64/76 (84.2%) | 334/456 (73.2%) |
 
 The 13 IDs with premature confirmations locally yielded 10/12 successful airline and 33/40 successful retail trials in the published run. Versions matter even on matching IDs. User instructions differ on 5/10 airline and 2/19 retail IDs. An offline replay of those archived transcripts using our older tasks and scorer yielded 22/40 airline and 61 successes across 74 replayable retail transcripts. Two archived retail transcripts used a tool absent from our revision. These are cross-version diagnostics. A controlled comparison would hold the development tasks, candidate, harness, decoding and trial count fixed and change only the customer model.
+
+### Airline 30 with revised customer instructions
+
+We reran development task `airline/30` once from the initial state. The only prompt change was the addition of the following two sentences to the customer system guidelines. Both roles used the original local Gemma 4 12B IT with thinking enabled. The customer used greedy decoding at temperature 0. The agent used temperature 1.0, top-p 0.95 and top-k 64. The harness seed was 42 and the output limit was 32,768 per turn. A separate study describes a similar change to the customer instructions. [Formal Policy Enforcement for Agentic Systems, Appendix E.6](https://arxiv.org/html/2602.16708#A5.SS6)
+
+> When the agent asks you to approve a change, give your decision and wait for the agent’s next message. End the conversation only after the agent tells you what happened and your request has been resolved.
+
+| Measured outcome | Original customer | Revised customer |
+| --- | --- | --- |
+| Customer's stop signal | In the approval message | After the agent reported the completed change |
+| Reservation update | No call | Successful call, outbound flight HAT266 and return HAT112 |
+| Final database match / official reward | 0 / 0 | 1 / 1 |
+
+The agent told the customer the refund was $207. The simulator credited $414 for two passengers, or $207 per person. This task has no required communication checks and its official score does not capture that discrepancy. Sierra's separate action diagnostic also recorded an argument mismatch because the agent included extra fields in each flight object. The tool accepted the call and produced the expected database state. This one-task result is recorded separately from the 48-task baseline. The run script, protocol and full transcript are in `private_record/phase1/runs/tau2-airline-30-confirmation/`.
