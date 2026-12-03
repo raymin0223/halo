@@ -32,7 +32,7 @@ Inside a separately installed Halo trainer runtime, the equivalent training entr
 | --- | ---: | ---: | ---: | --- |
 | AIME 2026 | 30 | 4 | 32,768 | Final integer, exact match |
 | MMLU-Pro test | 112 | 14 | 32,768 | Five official worked validation examples per subject in dataset order, upstream-style final-letter extraction |
-| ScreenSpot-v2 mobile | 64 | 8 | 4,096 | Equal text/icon counts, unique screenshots, predicted point inside the target box |
+| ScreenSpot-v2 mobile | 64 | 8 | 32,768 | Equal text/icon counts, unique screenshots, predicted point inside the target box |
 
 The standalone part of the extended suite covers all 206 prepared questions. Use `--panel quick` for the fixed 26-question subset. Both panels use the pinned base processor with `enable_thinking=True`, `do_sample=True`, `temperature=1.0`, `top_p=0.95`, and `top_k=64`. The evaluator derives each item’s seed from seed 42 and its ID, so resuming a run preserves its sampling stream.
 

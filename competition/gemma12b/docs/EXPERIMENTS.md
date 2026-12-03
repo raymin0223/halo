@@ -99,6 +99,21 @@ The participant selected a new default of 4,096 output tokens for ScreenSpot-v2 
 
 The canonical 206-item report is `private_record/phase1/runs/base-5shot-b200-4k-extended.summary.json`. It retains the 30 AIME and 112 MMLU-Pro responses and links the same 208 environment tasks. All 64 fresh 4,096-token rollouts completed. Accuracy increased from 49/64 (76.56%) to 53/64 (82.81%), a gain of 6.25 percentage points. Seven previous errors became correct and three previous correct answers became errors. All seven gains occurred among the 13 replies that reached the original budget. The new run had zero length-limited replies; the longest used 3,887 tokens. The remaining eleven misses comprised ten out-of-box points and one answer that reported the target could not be located. Text targets scored 29/32 and icon targets 24/32. The per-target comparison records the same image prompt lengths and seeds and both outcomes in `private_record/phase1/runs/base-5shot-b200-screenspot-1024-vs-4096.json`.
 
+## 2026-12-03 · Common 32,768-token output budget
+
+The default candidate output allowance is 32,768 tokens per call for all seven development benchmarks. Thinking and the final answer share the allowance. The served context window is 262,144 tokens. The 4,096-token ScreenSpot run had zero capped responses and a maximum observed generation of 3,887 tokens. The new run samples each of the same 64 ScreenSpot targets once at its original seed and uses the same images, prompts, sampling and scoring. The other six benchmarks already used 32,768 tokens per call. Their existing responses and environment runs carry forward. The new standalone run is `base-5shot-b200-screen32k`; its combined three-benchmark baseline is `base-5shot-b200-32k`.
+
+| Benchmark | Google Gemma 4 12B, thinking | Local base | Local minus Google (percentage points) |
+| --- | ---: | ---: | ---: |
+| AIME 2026, no tools | 77.50% | 24/30 (80.00%) | +2.50 |
+| MMLU-Pro | 77.20% | 88/112 (78.57%) | +1.37 |
+| τ², unweighted domain mean | 69.00% | 32.98% | −36.02 |
+| τ² airline | 75.00% | 2/10 (20.00%) | −55.00 |
+| τ² retail | 77.60% | 7/19 (36.84%) | −40.76 |
+| τ² telecom | 54.40% | 8/19 (42.11%) | −12.29 |
+
+Google publishes individual τ² domain scores. The Google mean above is calculated from the three published values. Local τ² also produced 17 successes across 48 tasks (35.42% pooled). Our comparison uses one rollout per task, eight MMLU-Pro test questions per subject with five worked examples, and a frozen greedy Gemma user on τ². The release table does not identify matching task IDs, sample counts or user simulator settings. [Google Gemma 4 technical report, Table 5](https://arxiv.org/html/2607.02770v2#S2.T5)
+
 ## Adding an entry
 
 Use a dated heading and a distinct run name for each new method or protocol. Record the question being tested, what changed from the preceding run, the checkpoint and data revision, decoding and training settings that changed, and the raw artifact paths. When a run stops early, record its coverage and the reason. When it finishes, add measured results and the decision they informed.

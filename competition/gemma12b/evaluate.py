@@ -16,7 +16,7 @@ from tempfile import TemporaryDirectory
 from fetch import SOURCES, directory
 from panel import OUT, SEED, digest, lines, read_lines
 
-BUDGET = {"aime": 32_768, "mmlu": 32_768, "screenspot": 4_096}
+BUDGET = dict.fromkeys(("aime", "mmlu", "screenspot"), 32_768)
 AGENT_TASK_COUNTS = {"swe": 48, "support": 48, "research": 64, "app": 48}
 AGENT_PRIMARY_METRICS = {"swe": "resolved_rate", "support": "macro_success_at_1", "research": "accuracy", "app": "tgc"}
 
