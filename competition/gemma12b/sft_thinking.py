@@ -14,7 +14,7 @@ from pathlib import Path
 from transformers.processing_utils import ProcessorMixin
 
 from competition.gemma12b.sft_batch_order import order_for_four_gpus
-from competition.gemma12b.sft_targets import END, START, SelectedTargetCollator, bake_targets
+from competition.gemma12b.sft_targets import END, MAX_RESPONSE_TOKENS, START, SelectedTargetCollator, bake_targets
 from halo.data.collators.vlm import VLMDataCollator
 from halo.data.completion_spans import resolve_span_bounds
 from halo.data.pipeline.coordinated_map import coordinated_map, resolve_map_num_proc
@@ -87,7 +87,10 @@ class _TrainingProcessor(ProcessorMixin):
     def __init__(self, processor):
         self.processor = copy(processor)
         template = processor.chat_template
-        if hashlib.sha256(template.encode()).hexdigest() != TEMPLATE_SHA256:
+        if (
+            template != processor.tokenizer.chat_template
+            or hashlib.sha256(template.encode()).hexdigest() != TEMPLATE_SHA256
+        ):
             raise ValueError("The Gemma 4 multimodal chat template differs from the version pinned in sources.json.")
         # The inference engine pre-fills the thought header after a tool response. In a source
         # reply without stored reasoning the model generates the empty channel's closer, then the action.
@@ -217,7 +220,14 @@ def prepare_thinking_vlm_data(
         partial(bake_targets, native=native),
         desc="Checking generated Gemma assistant targets",
         num_proc=num_proc,
-        cache_key_extras={"training_template": renderer.chat_template},
+        cache_key_extras={
+            "training_template": renderer.chat_template,
+            "tokenizer": tokenizer,
+            "target_policy": hashlib.sha256(Path(__file__).with_name("sft_targets.py").read_bytes()).hexdigest(),
+            "terminators": sorted(native.eos_token_ids),
+            "span_bounds": repr(native.span_bounds),
+            "max_response_tokens": MAX_RESPONSE_TOKENS,
+        },
     )
     training_config.remove_unused_columns = False
     return ds["train"], ds["test"], None, SelectedTargetCollator(native)

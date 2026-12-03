@@ -15,7 +15,7 @@ START = "⟦HALO_SFT_GENERATION_START⟧"
 END = "⟦HALO_SFT_TURN_END⟧"
 
 
-def _annotated_spans(annotated, plain, assistant_count):
+def _annotated_spans(annotated, final, assistant_count, closers):
     """Map source assistant indices to character offsets in the original, unmodified tokenization."""
     pieces = annotated.split(START)
     if len(pieces) != assistant_count + 1 or END in pieces[0]:
@@ -30,8 +30,12 @@ def _annotated_spans(annotated, plain, assistant_count):
         spans.append((pos, pos + len(body)))
         clean.extend((body, following))
         pos += len(body) + len(following)
-    if "".join(clean) != plain:
-        raise ValueError("Adding diagnostic assistant markers changed the native training render.")
+    plain = "".join(clean)
+    if final != plain:
+        # Halo may append a missing final stop after rendering an assistant message.
+        if not spans or spans[-1][1] != len(plain) or not any(final == plain + stop for stop in closers):
+            raise ValueError("Adding diagnostic assistant markers changed the native training render.")
+        spans[-1] = (spans[-1][0], len(final))
     return spans
 
 
@@ -62,15 +66,12 @@ def bake_targets(row, *, native):
     if not selected:
         raise ValueError("The training row contains no assistant targets.")
     kwargs = vlm_row_template_kwargs(row)
-    plain = render_vlm_text(processor, history, **kwargs)
     annotated = render_vlm_text(processor, history, chat_template=processor.annotated_template, **kwargs)
-    spans = _annotated_spans(annotated, plain, len(assistant))
     final = render_vlm_training_text(processor, tokenizer, history, native.eos_token_ids, **kwargs)
-    if final != plain:
-        if not final.startswith(plain) or history[-1]["role"] != "assistant" or spans[-1][1] != len(plain):
-            raise ValueError("Unassigned closing token in the native training render.")
-        spans[-1] = (spans[-1][0], len(final))
-
+    closers = (
+        tokenizer.convert_ids_to_tokens(sorted(native.eos_token_ids)) if history[-1]["role"] == "assistant" else []
+    )
+    spans = _annotated_spans(annotated, final, len(assistant), closers)
     encoded = tokenizer(final, add_special_tokens=False, return_offsets_mapping=True)
     ids = torch.tensor(encoded["input_ids"], dtype=torch.long)
     labels = native._build_labels(ids[None, :], None)[0]
@@ -101,6 +102,8 @@ def bake_targets(row, *, native):
             index + 1 < len(history) and history[index + 1]["role"] == "tool"
         )
         if calls and observed:
+            if not final.startswith("response:", ends[stop]):
+                raise ValueError(f"Assistant turn {ordinal} contains a tool stop before the actual observation.")
             content = processor.canonical_assistant({**message, **fields}).get("content")
             visible = (
                 content.strip()
@@ -119,7 +122,7 @@ def bake_targets(row, *, native):
                 f"Assistant turn {ordinal} has {count} response tokens (limit {MAX_RESPONSE_TOKENS}) or crosses masked input."
             )
         slices.append([ranks[first], ranks[stop + 1]])
-    return {"sft_target_mask": json.dumps([_digest(ids[scored]), slices], separators=(",", ":"))}
+    return {"sft_target_mask": json.dumps([_digest(ids[scored]), selected, slices], separators=(",", ":"))}
 
 
 class SelectedTargetCollator:
@@ -131,12 +134,19 @@ class SelectedTargetCollator:
     def __call__(self, examples):
         batch = self.native(examples)
         for example, ids, labels in zip(examples, batch["input_ids"], batch["labels"], strict=True):
-            digest, slices = json.loads(example["sft_target_mask"])
+            digest, selected, slices = json.loads(example["sft_target_mask"])
+            assistant_count = sum(message["role"] == "assistant" for message in example["history"])
+            if selected != _selection(example, assistant_count) or len(slices) != len(selected):
+                raise ValueError("The selected assistant turns differ from the prepared target mask.")
             positions = torch.nonzero(labels != -100).flatten()
             if _digest(ids[positions]) != digest:
                 raise ValueError("The processor's actual scored token stream differs from the target mask.")
             labels.fill_(-100)
+            previous_end = 0
             for first, past in slices:
+                if not 0 <= previous_end <= first < past <= len(positions) or past - first > MAX_RESPONSE_TOKENS:
+                    raise ValueError("The prepared response slice is outside its native generated-token budget.")
+                previous_end = past
                 indices = positions[first:past]
                 labels[indices] = ids[indices]
         return batch

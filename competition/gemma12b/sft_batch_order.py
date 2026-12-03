@@ -1,6 +1,9 @@
 """Order mixed SFT rows for four data-parallel ranks at microbatch size one."""
 
 import random
+from hashlib import sha256
+
+from halo.data.pipeline.map_cache_key import carry_cache_key
 
 
 def order_for_four_gpus(dataset, *, seed, max_length, max_steps):
@@ -30,4 +33,5 @@ def order_for_four_gpus(dataset, *, seed, max_length, max_steps):
             microstep = update[offset : offset + 4]
             rng.shuffle(microstep)
             order.extend(microstep)
-    return dataset.select(order)
+    order_id = sha256(",".join(map(str, order)).encode("ascii")).hexdigest()
+    return carry_cache_key(dataset, dataset.select(order), f"gemma_sft_order_{order_id}")
