@@ -27,6 +27,8 @@ from panel import OUT, digest, lines, normalized, rank, read_lines  # noqa: E402
 HARNESS_VERSION = "4.1.0"
 # This generator used the same prompt, samples and seeds. Its extractor handled only Git-prefixed paths.
 ORIGINAL_GENERATOR = "69799af2fd3826a9eaf2000bba644e383518f98e2976de3621a6f8dba8239871"
+# BM25 generator and verbatim extractor before the OpenHands grading entry point was added.
+VERBATIM_GENERATOR = "37ecb2f4087de5383396ae6a6c0ed6d34d399541533d65319db17174ad442871"
 GRADING_RUN_ID = "paired-verbatim-v2"
 
 
@@ -178,8 +180,8 @@ def run(args):
     lock = output / "protocol.json"
     if lock.exists():
         original = json.loads(lock.read_text())
-        if original.get("runner") == ORIGINAL_GENERATOR:
-            protocol["runner"] = ORIGINAL_GENERATOR
+        if original.get("runner") in (ORIGINAL_GENERATOR, VERBATIM_GENERATOR):
+            protocol["runner"] = original["runner"]
         if original != protocol:
             raise ValueError("Existing SWE output uses a different protocol")
     else:
@@ -279,7 +281,11 @@ def grade(output, rows):
         raise ValueError(f"Use swebench=={HARNESS_VERSION}")
     protocol = json.loads((output / "protocol.json").read_text())
     grader = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
-    if protocol["panel_sha256"] != digest(lines(rows)) or protocol["runner"] not in (ORIGINAL_GENERATOR, grader):
+    if protocol["panel_sha256"] != digest(lines(rows)) or protocol["runner"] not in (
+        ORIGINAL_GENERATOR,
+        VERBATIM_GENERATOR,
+        grader,
+    ):
         raise ValueError("Cannot grade patches produced by a different SWE protocol")
     selected = {r["id"] for r in rows}
     predictions = [json.loads((output / "patches" / f"{key}.json").read_text()) for key in sorted(selected)]
@@ -288,7 +294,7 @@ def grade(output, rows):
     # Every checkpoint is graded from the exact model response, including older local generation artifacts.
     for entry in predictions:
         entry["model_patch"] = extract_patch(entry["final"])
-    pred_file, dataset = output / "predictions.jsonl", output / "grading-data.jsonl"
+    pred_file = output / "predictions.jsonl"
     pred_file.write_text(lines(predictions))
     write_json(
         output / "grading-protocol.json",
@@ -301,9 +307,13 @@ def grade(output, rows):
             "predictions_sha256": hashlib.sha256(pred_file.read_bytes()).hexdigest(),
         },
     )
-    # Official tests and references are loaded only by the grader.
+    dataset = output / "grading-data.jsonl"
     dataset.write_text(lines(r for r in records("swe_verified") if r["instance_id"] in selected))
-    logs = output / "logs" / "run_evaluation" / GRADING_RUN_ID / "gemma"
+    grade_native(output, selected, pred_file, dataset, GRADING_RUN_ID)
+
+
+def grade_native(output, selected, pred_file, dataset, run_id):
+    logs = output / "logs" / "run_evaluation" / run_id / "gemma"
     for key in selected:
         old = logs / key / "report.json"
         if old.exists() and tested(old, key) is None:
@@ -319,7 +329,7 @@ def grade(output, rows):
             "--predictions_path",
             str(pred_file),
             "--run_id",
-            GRADING_RUN_ID,
+            run_id,
             "--max_workers",
             "2",
             "--timeout",
@@ -328,13 +338,15 @@ def grade(output, rows):
         cwd=output,
         check=True,
     )
-    report = json.loads((output / f"gemma.{GRADING_RUN_ID}.json").read_text())
+    report = json.loads((output / f"gemma.{run_id}.json").read_text())
     failures = set(report["empty_patch_ids"]) | {
         key for key in report["unresolved_ids"] if tested(logs / key / "report.json", key) is False
     }
     for key in report["error_ids"]:
         log = logs / key / "run_instance.log"
-        if log.exists() and ">>>>> Patch Apply Failed:" in log.read_text(errors="replace"):
+        if log.exists() and re.search(
+            r"(?m)^\d{4}-[^\n]*? - INFO - >>>>> Patch Apply Failed:$", log.read_text(errors="replace")
+        ):
             failures.add(key)
     resolved = {key for key in report["resolved_ids"] if tested(logs / key / "report.json", key) is True}
     if set(selected) != failures | resolved or failures & resolved:
@@ -347,11 +359,87 @@ def grade(output, rows):
     )
 
 
+def grade_openhands(output, rows):
+    """Grade the agent's final worktree diffs with the official SWE-bench harness."""
+    output = Path(output).resolve(strict=True)
+    if version("swebench") != HARNESS_VERSION:
+        raise ValueError(f"Use swebench=={HARNESS_VERSION}")
+    with (output / ".openhands-grade.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        protocol = json.loads((output / "protocol.json").read_text())
+        patches = (output / "predictions.jsonl").read_bytes()
+        predictions_hash = hashlib.sha256(patches).hexdigest()
+        selected = {r["id"]: r for r in rows}
+        expected_weights = os.environ.get("HALO_EVAL_CHECKPOINT_SHA256")
+        if (
+            len(rows) != 48
+            or len(selected) != 48
+            or protocol.get("method") != "openhands-50"
+            or protocol.get("panel_sha256") != digest(lines(rows))
+            or protocol.get("predictions_sha256") != predictions_hash
+            or not re.fullmatch(r"[0-9a-f]{64}", protocol.get("weights_sha256", ""))
+            or (expected_weights and protocol["weights_sha256"] != expected_weights)
+        ):
+            raise ValueError("OpenHands method, weights digest, completed predictions or 48-task panel mismatch")
+        predictions = [json.loads(line) for line in patches.splitlines()]
+        if (
+            len(predictions) != len(selected)
+            or {p["instance_id"] for p in predictions} != set(selected)
+            or any(p["model_name_or_path"] != "gemma" or not isinstance(p["model_patch"], str) for p in predictions)
+        ):
+            raise ValueError("Expected one verbatim OpenHands diff for each development issue")
+
+        # Reference tests are loaded after generation, in the same pinned dataset as the BM25 baseline.
+        instances = []
+        for filename, spec in SOURCES["swe_verified"]["files"].items():
+            shard = directory("swe_verified") / filename
+            with shard.open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != spec["sha256"]:
+                    raise ValueError(f"Official SWE-bench file digest mismatch: {filename}")
+            instances.extend(pq.read_table(shard, filters=[("instance_id", "in", list(selected))]).to_pylist())
+        if len(instances) != len(selected) or {r["instance_id"] for r in instances} != set(selected):
+            raise ValueError("Incomplete official SWE-bench grading dataset")
+        for item in instances:
+            row = selected[item["instance_id"]]
+            if row["base_commit"] != item["base_commit"] or row["revision"] != SOURCES["swe_verified"]["revision"]:
+                raise ValueError(f"Official revision mismatch for {item['instance_id']}")
+        dataset_bytes = lines(instances).encode()
+        run_id = f"openhands-50-v1-{digest(protocol['weights_sha256'] + predictions_hash)[:16]}"
+        identity = {
+            "method": protocol["method"],
+            "harness": HARNESS_VERSION,
+            "run_id": run_id,
+            "weights_sha256": protocol["weights_sha256"],
+            "panel_sha256": protocol["panel_sha256"],
+            "predictions_sha256": predictions_hash,
+            "verified_revision": SOURCES["swe_verified"]["revision"],
+            "dataset_sha256": hashlib.sha256(dataset_bytes).hexdigest(),
+            "grader_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        }
+        manifest = output / "grading-protocol.json"
+        if manifest.is_file():
+            if json.loads(manifest.read_text()) != identity:
+                raise ValueError(
+                    "OpenHands grading inputs differ from the recorded run. Choose a new output directory."
+                )
+        elif any((output / name).exists() for name in ("logs/run_evaluation", "scores.json", f"gemma.{run_id}.json")):
+            raise ValueError("Existing SWE-bench results lack an OpenHands grading manifest")
+        else:
+            write_json(manifest, identity)
+        # The native process reads these exact snapshots even if an upstream producer replaces a file.
+        pred_file, dataset = output / "grading-predictions.jsonl", output / "grading-data.jsonl"
+        pred_file.write_bytes(patches)
+        dataset.write_bytes(dataset_bytes)
+        grade_native(output, set(selected), pred_file, dataset, run_id)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("prepare")
     grading = sub.add_parser("grade")
+    grading.add_argument("--output", required=True, type=Path)
+    grading = sub.add_parser("grade-openhands")
     grading.add_argument("--output", required=True, type=Path)
     agent = sub.add_parser("run")
     agent.add_argument("--workers", type=int, default=2, choices=range(1, 33), help="concurrent local requests")
@@ -371,5 +459,7 @@ if __name__ == "__main__":
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if args.action == "grade":
                 grade(args.output, prepare()[0])
+            elif args.action == "grade-openhands":
+                grade_openhands(args.output, prepare()[0])
             else:
                 run(args)

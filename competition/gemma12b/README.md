@@ -44,7 +44,7 @@ The scorer reads a separate reference file. An absent or malformed final answer 
 
 | Benchmark | Development | Reserved final | Task metric | Episode limit |
 | --- | ---: | ---: | --- | --- |
-| [SWE-bench Verified](docs/SWE.md) | 48 test issues | 48 other test issues | Fraction of patches resolving the issue under the official tests | One patch from public BM25-retrieved repository context, up to 1,800 s to run the grader per issue |
+| [SWE-bench Verified](docs/SWE.md) | 48 test issues | 48 other test issues | Fraction of final Git patches resolving the issue under the official tests | One OpenHands episode, up to 50 iterations and four hours per issue |
 | [τ²-bench text](agents/SUPPORT.md) | 48 test tasks | 48 other test tasks | Unweighted mean of airline, retail and telecom success rates | One trial, up to 200 orchestration steps or 10 errors |
 | [AgentHop](docs/AGENTHOP.md) | 64 questions | 64 other questions | Correct submitted answers / all questions, plus submission rate and generated tokens | 20 turns, 30 tool points, 200,000 cumulative input + output tokens |
 | [AppWorld](docs/APPWORLD.md) | 48 dev tasks | 168 test_normal tasks | Task Goal Completion from official environment tests | 100 model calls, one simulated API action per call |
@@ -55,11 +55,11 @@ From an existing prepared pilot checkout, install the domain environments with `
 
 During an extended run, `bash "$RUN" progress --name base` reports completed items per dataset and the number of officially graded SWE issues. Dataset totals include the fixed development items only.
 
-The runner saves per-task evidence under `private_record/phase1/runs/<name>-extended.agents/`. The paired report requires all four official domain scores. SWE-bench grading needs a reachable Docker daemon with space for the benchmark images. On this NHN node a prepared, isolated QEMU guest hosts the Docker grader. The launcher releases the GPU model servers before waiting for SWE tests. For the base run, an independent grading queue prepares the guest while inference runs. The status file records missing grades. On a Docker-enabled machine with the same mounted assets, grade the saved patches and rerun the aggregation:
+The runner saves per-task evidence under `private_record/phase1/runs/<name>-extended.agents/`. The paired report requires all four official domain scores. On NHN the prepared QEMU guest supplies independent Docker workspaces during OpenHands inference, then the launcher releases the GPU servers before official CPU grading. The status file records missing grades. Use a fresh name for each comparison. To run SWE alone on four B200s:
 
 ```bash
-private_record/.venv-swe/bin/python competition/gemma12b/agents/swe.py grade --output "$RUNS/base-extended.agents/swe"
-bash "$RUN" collect --name base
+bash "$RUN" swe-openhands --name base-openhands50 --swe-workers 16
+bash "$RUN" swe-openhands --name sft-openhands50 --model private_record/phase1/checkpoints/checkpoint-16
 ```
 
 For selected environments use `bash "$RUN" agent-eval --name base --domains support research app`. For the three standalone benchmarks only, use `eval --generation-only` with a distinct run name. Use `--include-nll` to add the legacy diagnostic on 16 held-out assistant turns; the smoke panel includes it for setup checks. That diagnostic measures the likelihood of a recorded answer. The four task metrics above measure outcomes from the candidate's own answers and actions.

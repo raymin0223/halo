@@ -15,6 +15,8 @@ status() {
 }
 trap 'status "Queue stopped at line $LINENO (exit $?)"; exit 1' ERR
 if [[ -f "$output/scores.json" ]]; then status "Scores already present"; exit 0; fi
+exec 8>"$vm/worker.lock"
+flock -n 8 || { echo "Another evaluation is using the SWE guest."; exit 1; }
 wait_ssh() {
   for ((n=0; n<240; n++)); do
     if "${ssh_guest[@]}" 'sudo -n docker info >/dev/null 2>&1' </dev/null >/dev/null 2>&1; then return; fi

@@ -23,6 +23,7 @@ from fetch import ASSETS, HERE, directory
 from panel import OUT, digest, lines
 
 AGENTS = HERE / "agents"
+OPENHANDS = ASSETS / ".venv-openhands/bin/python"
 DOMAINS = {
     "swe": (swe.prepare, ".venv-swe", 48, 48),
     "support": (support.prepare, "phase1/agent-envs/tau2-venv", 48, 48),
@@ -59,6 +60,7 @@ def python_for(key):
 
 def protocol(compare, blind, base_hash):
     files = [AGENTS / f"{k}.py" for k in DOMAINS] + [AGENTS / "serve.sh"]
+    files.extend(AGENTS / name for name in ("swe_openhands.py", "swe_openhands_sdk.py", "swe_workspace.py"))
     serving = subprocess.check_output(
         [
             str(ASSETS / ".venv-agent-serve/bin/python"),
@@ -75,6 +77,7 @@ def protocol(compare, blind, base_hash):
         "compare": {k: digest(lines(v)) for k, v in compare.items()},
         "blind_final": {k: digest(lines(v)) for k, v in blind.items()},
         "implementations": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in files},
+        "swe_method": "openhands-50",
         "sampling": {
             "thinking": True,
             "temperature": 1.0,
@@ -153,6 +156,8 @@ def complete(out, key, rows, metadata):
     field = {"swe": "weights_sha256", "research": "checkpoint"}.get(key, "checkpoint_sha256")
     if provenance[field] != metadata["checkpoint_sha256"]:
         raise ValueError(f"Domain results in {path} came from different weights")
+    if key == "swe" and provenance.get("method") != metadata["protocol"].get("swe_method"):
+        raise ValueError(f"SWE scores in {path} use a different repository-access protocol")
     if key == "support":
         protocol = metadata["protocol"]
         expected_instructions = protocol["user_simulator"].get("customer_guidelines_addition")
@@ -238,7 +243,14 @@ def batched(args, *, with_panel=False):
             return
         pending = set(args.domains) & set(status["pending"])
         name = "gemma-base" if checkpoint_hash == base_hash else "gemma-" + checkpoint_hash[:16]
-        swe_ready = all((out / "swe/patches" / f"{r['id']}.json").is_file() for r in compare["swe"])
+        swe_predictions = out / "swe/predictions.jsonl"
+        swe_identity = out / "swe/protocol.json"
+        swe_ready = (
+            swe_predictions.is_file()
+            and swe_identity.is_file()
+            and json.loads(swe_identity.read_text()).get("predictions_sha256")
+            == hashlib.sha256(swe_predictions.read_bytes()).hexdigest()
+        )
         needs_server = with_panel or bool(pending - {"swe"}) or ("swe" in pending and not swe_ready)
         needs_user = "support" in pending and checkpoint_hash != base_hash
         commands = {}
@@ -267,6 +279,8 @@ def batched(args, *, with_panel=False):
                 folder = out / key
                 folder.mkdir(exist_ok=True)
                 cli = [python_for(key), "-u", str(AGENTS / f"{key}.py")]
+                if key == "swe":
+                    cli = [str(OPENHANDS), "-u", str(AGENTS / "swe_openhands.py")]
                 generate = [
                     *cli,
                     "run",
@@ -277,11 +291,11 @@ def batched(args, *, with_panel=False):
                     "--output",
                     str(folder),
                     "--workers",
-                    "16",
+                    str(args.swe_workers) if key == "swe" else "16",
                 ]
                 if key == "swe":
                     if not swe_ready:
-                        commands[key] = [*generate, "--generate-only"]
+                        commands[key] = generate
                 else:
                     commands[key] = generate
             if with_panel:
@@ -318,13 +332,7 @@ def batched(args, *, with_panel=False):
                     collect(out, compare, metadata, errors)
         if "swe" in pending and (swe_ready or "swe" not in errors):
             folder = out / "swe"
-            grade = [python_for("swe"), str(AGENTS / "swe.py"), "grade", "--output", str(folder)]
-            if (
-                not os.environ.get("DOCKER_HOST")
-                and not Path("/var/run/docker.sock").exists()
-                and (OUT / "swe-vm/start-guest.sh").is_file()
-            ):
-                grade = ["bash", str(AGENTS / "grade_swe_vm.sh"), str(folder)]
+            grade = [str(OPENHANDS), str(AGENTS / "swe_openhands.py"), "grade", "--output", str(folder)]
             try:
                 execute("swe", grade)
                 errors.pop("swe", None)
@@ -345,6 +353,7 @@ def main():
         cmd = sub.add_parser(label)
         cmd.add_argument("--name", required=True)
         cmd.add_argument("--model", type=Path, default=directory("model"))
+        cmd.add_argument("--swe-workers", type=int, choices=range(1, 17), default=16, help="concurrent SWE workspaces")
         if label == "eval":
             cmd.add_argument("--panel", choices=("extended", "quick", "smoke"), default="extended")
             cmd.add_argument("--include-nll", action="store_true", help="also score the 16 held-out demonstrations")

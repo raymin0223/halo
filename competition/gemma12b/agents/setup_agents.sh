@@ -21,4 +21,5 @@ uv --no-config pip install --python "$research/bin/python" 'openai==2.15.0'
 bash "$recipe/agents/setup_support.sh"
 bash "$recipe/agents/setup_appworld.sh"
 bash "$recipe/agents/setup_serve.sh"
+bash "$recipe/agents/setup_openhands.sh"
 bash "$recipe/b200.sh" prepare-agents

@@ -18,6 +18,7 @@ export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1 WANDB_M
 export TOKENIZERS_PARALLELISM=false TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=0
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}"
 recipe=competition/gemma12b
+export HALO_SWE_IMAGE_MANIFEST="${HALO_SWE_IMAGE_MANIFEST:-$PWD/$recipe/agents/swe_images.txt}"
 action=${1:-}
 if (( $# )); then shift; fi
 case "$action" in
@@ -25,6 +26,7 @@ case "$action" in
   prepare-agents) exec "$runtime/bin/python" "$recipe/agent_eval.py" prepare "$@" ;;
   collect|progress) exec "$runtime/bin/python" "$recipe/agent_eval.py" "$action" "$@" ;;
   agent-eval) exec "$runtime/bin/python" "$recipe/agent_eval.py" agents "$@" ;;
+  swe-openhands) exec "$runtime/bin/python" "$recipe/agent_eval.py" agents --domains swe "$@" ;;
   compare) exec "$runtime/bin/python" "$recipe/evaluate.py" compare "$@" ;;
   sft)
     config=$recipe/sft.yaml
@@ -33,5 +35,5 @@ case "$action" in
     export CUDA_DEVICE_MAX_CONNECTIONS=1
     exec "$runtime/bin/python" -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node=4 \
       scripts/training/sft.py "$config" "$@" ;;
-  *) echo "Usage: bash $recipe/b200.sh {prepare-agents|eval|agent-eval|collect|progress|sft|compare} [arguments]" >&2; exit 2 ;;
+  *) echo "Usage: bash $recipe/b200.sh {prepare-agents|eval|agent-eval|swe-openhands|collect|progress|sft|compare} [arguments]" >&2; exit 2 ;;
 esac

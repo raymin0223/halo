@@ -150,6 +150,14 @@ As of December 3, 2026, Google's Gemma 4 release table and 12B IT model card giv
 
 CoEvoke provides a controlled SWE-bench Verified comparison on all 500 issues with Gemma 4 12B IT and explicit thinking disabled. The single agent solved 11.8% and the multi-agent system solved 17.8%. Both received the same aggregate tool, model-call and token budgets. [CoEvoke, Figure 4a and evaluation design](https://arxiv.org/pdf/2610.14021#page=9)
 
+## 2026-12-03 · Multi-turn SWE evaluation and AppWorld comparison
+
+The base checkpoint uses a single 50-iteration OpenHands trajectory per SWE issue in `base-openhands50`. The agent can search, read and edit an isolated repository and run its existing tests. Git produces its final patch. The prior 4/48 single-generation and 11/48 format-only results are separate development measurements. [SWE protocol and paired diagnostics](SWE.md#openhands-baseline-and-paired-sft-evaluation)
+
+The published AppWorld ReAct comparison used model-generated Python, a persistent interpreter, a worked example and at most 50 steps. Our earlier development run used one JSON API call per turn. A proposed paired ReAct comparison keeps the original dev rows, task grader and competition sampling settings. [AppWorld settings and external reference](APPWORLD.md#gemma-4-12b-and-the-published-react-comparison)
+
+For future multi-turn RL, the independent SWE-smith and AgentWorldModel training pools need executable, resettable fixtures and a grader. Each episode should start from a clean state with the same model-facing action conventions used for evaluation. In Halo environmental GRPO, `max_turns` limits one episode and `num_generations` sets the number of independent training episodes per prompt. The trainer compares terminal rewards within each group and updates the sampled assistant turns. A separate per-episode token budget can bound training cost. The held-out SWE and AppWorld development and final tasks are reserved for evaluation. The current SFT recipe trains on its own demonstrations. [Multi-turn GRPO](../../../agent-docs/training-methods/async-grpo/README.md) · [Episode budgets](../../../agent-docs/training-methods/async-grpo/episodes.md)
+
 ## Adding an entry
 
 Use a dated heading and a distinct run name for each new method or protocol. Record the question being tested, what changed from the preceding run, the checkpoint and data revision, decoding and training settings that changed, and the raw artifact paths. When a run stops early, record its coverage and the reason. When it finishes, add measured results and the decision they informed.

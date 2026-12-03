@@ -1,8 +1,37 @@
 # SWE-bench Verified evaluation
 
-Each checkpoint receives one issue at a time with the same pre-fix repository files retrieved by the public BM25 27K dataset. It generates one unified diff without interactive shell access. The official SWE-bench harness applies the patch to the pinned code revision and runs the issue's regression tests inside its instance container. The endpoint receives the problem statement and retrieved code. The isolated grader reads the reference test patch and the lists of expected test outcomes. [Official evaluation guide](https://www.swebench.com/SWE-bench/guides/evaluation/) · [BM25 data](https://huggingface.co/datasets/princeton-nlp/SWE-bench_bm25_27K) · [Verified data](https://huggingface.co/datasets/princeton-nlp/SWE-bench_Verified)
+The current evaluation runs one OpenHands conversation per issue on a pre-fix worktree. The earlier experiment gave each checkpoint a fixed BM25 context and one opportunity to write a patch. Both use the same 48 development issues and the official SWE-bench grader. [Official evaluation guide](https://www.swebench.com/SWE-bench/guides/evaluation/) · [BM25 data](https://huggingface.co/datasets/princeton-nlp/SWE-bench_bm25_27K) · [Verified data](https://huggingface.co/datasets/princeton-nlp/SWE-bench_Verified)
 
-## Development panel and decoding
+## OpenHands baseline and paired SFT evaluation
+
+Use the same 48 development IDs and pre-fix trees for both checkpoints. OpenHands SDK 1.66.0 runs the model with two guest tools: an explicit file reader and a terminal for repository search, editing and public tests. OpenHands also supplies its finish action. The agent starts from the issue description. It can follow symbols through any source file in the working tree and receives its own tool results on subsequent turns. The workspace has one synthetic Git root commit containing the pinned pre-fix tree. Reference patches, grading data and future Git history are held outside the model workspace. The submitted diff comes from Git against a separate, preserved copy of the initial index. It includes agent-created files and edits the agent committed during the episode. This local SDK configuration is distinct from a reproduction of another team's OpenHands environment.
+
+| Setting | Value |
+| --- | --- |
+| Sampling | BF16 Gemma, native thinking enabled, temperature 1.0, top-p 0.95, top-k 64 |
+| Budgets | 262,144 context tokens, up to 32,768 new tokens per model request, 50 SDK iterations, four hours per issue |
+| Pass@1 | One independent trajectory and one final Git diff per issue, including at a model budget limit |
+| Grader | SWE-bench 4.1.0, matching official image for each issue, 1,800-second grading timeout |
+| Local concurrency | Four single-B200 replicas and 16 issue workspaces, adjustable with `--swe-workers` |
+
+The prepared NHN workspace includes the sealed guest, 48 native images and the pinned model and data. Run from the Halo root. A native Docker host can use the same prepared data and locally cached images. The registry digests and expected image IDs are recorded in [the image manifest](../agents/swe_images.txt).
+
+```bash
+bash competition/gemma12b/agents/setup_openhands.sh
+bash competition/gemma12b/b200.sh swe-openhands --name base-openhands50
+bash competition/gemma12b/b200.sh progress --name base-openhands50
+```
+
+For a trained checkpoint supply `--model CHECKPOINT` with a fresh run name. Completed tasks resume from their single persisted prediction. The driver preserves the event log of a started, interrupted trajectory and identifies it for recovery. The grader accepts a complete prediction file from the recorded checkpoint and panel. For each issue, `patches/<id>.json` records the official image ID, confirmed explicit file reads, final changed paths, turn count and stop reason. Shell commands and their observations are also logged. A shell command can read files indirectly, so the explicit reader gives a lower bound on file access. After grading, run the comparison against the archived development baseline:
+
+```bash
+python competition/gemma12b/agents/swe_openhands_report.py \
+  --run private_record/phase1/runs/base-openhands50-extended.agents/swe
+```
+
+The comparison reports official passes, gains and losses relative to the 11 format-corrected baseline resolutions, and how often the agent read a reference file and solved the issue among the 28 tasks whose original BM25 context omitted all reference files. These retrospective labels are read only after generation.
+
+## Original BM25 development panel and decoding
 
 The development panel contains 48 issues covering ten repositories. An additional 48 distinct issues are reserved for final evaluation. The training source, benchmark, and retrieval revisions are pinned in [sources.json](../sources.json). The source label “27K” describes the upstream retrieval configuration. The measurements below use the actual Gemma processor and the native thinking template over the complete local development prompts, including the issue text and formatting instructions.
 
