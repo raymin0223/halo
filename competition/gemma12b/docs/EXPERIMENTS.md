@@ -136,6 +136,8 @@ The frozen Gemma 4 12B IT completed all 414 development tasks at 06:51 UTC on De
 | SWE-bench Verified | 48/48 | 4 | 8.33% resolved |
 | AppWorld | 48/48 | 1 | 2.08% task goal completion |
 
+The SWE format-only replay uses these archived answers to measure the effect of correcting patch headers. The SWE record also breaks down results by whether retrieval supplied a file later modified by the reference patch. [SWE replay and retrieval analysis](SWE.md#replaying-the-rejected-patches-with-corrected-diff-headers)
+
 ### Published references for AgentHop, SWE-bench Verified and AppWorld
 
 As of December 3, 2026, Google's Gemma 4 release table and 12B IT model card give no scores for these three benchmarks. [Gemma technical report, Table 5](https://arxiv.org/html/2607.02770v2#S2.T5) · [Google model card](https://huggingface.co/google/gemma-4-12B-it)
