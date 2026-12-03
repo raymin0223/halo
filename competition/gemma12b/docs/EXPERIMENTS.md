@@ -84,7 +84,10 @@ SWE generation used the single-patch prompt requesting a fenced unified diff wit
 
 | Dataset | Completed tasks | Primary score | Output-limit hits |
 | --- | ---: | ---: | ---: |
-| ScreenSpot-v2 Mobile | 64 | 49/64 in-box points (76.56%) | 13/64 |
+| AIME 2026 | 30 | 24/30 exact matches (80.00%) | 3/30 |
+| MMLU-Pro five-shot | 112 | 88/112 exact matches (78.57%) | 0/112 |
+| ScreenSpot-v2 Mobile, 1,024-token cap | 64 | 49/64 in-box points (76.56%) | 13/64 |
+| τ²-bench | 48 | 32.98% mean domain success; airline 2/10, retail 7/19, telecom 8/19 | — |
 
 **ScreenSpot-v2 Mobile comparison.** Liquid AI reports 93.0 for Gemma 4 12B and 92.2 for its own LFM3-VL-2B. They enabled reasoning, used vLLM 0.27.1 and specified the recommended sampling policy for each model. The report and card give no Gemma-specific output allowance, prompt, target list, trial count or image token budget for this row. Our run used vLLM 0.26.0, temperature 1.0, top-p 0.95, top-k 64, one sample per item and 1,024 output tokens shared by thinking and the final coordinate. We selected 32 text and 32 icon targets from 501 mobile annotations (290 text, 211 icon), each with a distinct screenshot. The prompt requests the center on a 0–1000 grid, and the point must fall inside the annotated box. [Liquid AI benchmark table](https://huggingface.co/LiquidAI/LFM3-VL-2B#evaluation) · [LFM3 technical report, vision evaluation setup and Table 43](https://arxiv.org/html/2612.00514v1)
 
@@ -94,7 +97,7 @@ Of 51 naturally stopped replies, 49 clicked inside the box and two outside (96.0
 
 The participant selected a new default of 4,096 output tokens for ScreenSpot-v2 Mobile after the 1,024-token base evaluation recorded 13 truncated replies. Apply the new budget to every one of the 64 fixed targets for the base and SFT evaluations. Each target receives one fresh generation at its original seed. Keep the original 1,024-token run and compare paired outcomes per target. Both protocols use thinking, temperature 1.0, top-p 0.95, top-k 64, the same checkpoint, prompt, images and scorer. AIME, MMLU-Pro and the 208 environment tasks retain their existing data and output allowances. A budget comparison on the base model measures an inference setting; SFT gains require both checkpoints at the 4,096-token budget.
 
-All 64 fresh 4,096-token rollouts completed. Accuracy increased from 49/64 (76.56%) to 53/64 (82.81%), a gain of 6.25 percentage points. Seven previous errors became correct and three previous correct answers became errors. All seven gains occurred among the 13 replies that reached the original budget. The new run had zero length-limited replies; the longest used 3,887 tokens. The remaining eleven misses comprised ten out-of-box points and one answer that reported the target could not be located. Text targets scored 29/32 and icon targets 24/32. The per-target comparison records the same image prompt lengths and seeds and both outcomes in `private_record/phase1/runs/base-5shot-b200-screenspot-1024-vs-4096.json`.
+The canonical 206-item report is `private_record/phase1/runs/base-5shot-b200-4k-extended.summary.json`. It retains the 30 AIME and 112 MMLU-Pro responses and links the same 208 environment tasks. All 64 fresh 4,096-token rollouts completed. Accuracy increased from 49/64 (76.56%) to 53/64 (82.81%), a gain of 6.25 percentage points. Seven previous errors became correct and three previous correct answers became errors. All seven gains occurred among the 13 replies that reached the original budget. The new run had zero length-limited replies; the longest used 3,887 tokens. The remaining eleven misses comprised ten out-of-box points and one answer that reported the target could not be located. Text targets scored 29/32 and icon targets 24/32. The per-target comparison records the same image prompt lengths and seeds and both outcomes in `private_record/phase1/runs/base-5shot-b200-screenspot-1024-vs-4096.json`.
 
 ## Adding an entry
 
