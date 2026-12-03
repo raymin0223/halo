@@ -129,7 +129,7 @@ async def run(output, model, base_url, workers=16):
         max_turns=20,
         max_total_tokens=200000,
     )
-    protocol = asdict(cfg)
+    protocol = {**asdict(cfg), "disabled_tools": list(cfg.disabled_tools)}
     del protocol["api_key"]
     protocol.update(
         seed=42,
@@ -148,9 +148,19 @@ async def run(output, model, base_url, workers=16):
             raise ValueError(f"Endpoint does not serve {model}")
         protocol["served_context_tokens"] = getattr(info, "max_model_len", None)
     config_path = output / "protocol.json"
-    if config_path.exists() and json.loads(config_path.read_text()) != protocol:
-        raise ValueError("Existing AgentHop run uses different settings, weights, or questions.")
-    save(config_path, protocol)
+    if config_path.exists():
+        saved = json.loads(config_path.read_text())
+        if saved != protocol:
+            review = output / "recovery/compatible-adapters.json"
+            approved = json.loads(review.read_text()) if review.exists() else {}
+            if (
+                approved.get("recorded_sha256") != saved.get("adapter")
+                or approved.get("resumed_sha256") != protocol["adapter"]
+                or saved != {**protocol, "adapter": saved.get("adapter")}
+            ):
+                raise ValueError("Existing AgentHop run uses different settings, weights, or questions.")
+    else:
+        save(config_path, protocol)
     samples = {s["id"]: s for s in load_agenthop(DATA) if s["id"] in protocol["ids"]}
     labels = evaluate.load_recall_labels(DATA)
     if len(samples) != len(compare) or set(samples) - labels.keys():
@@ -180,14 +190,21 @@ async def run(output, model, base_url, workers=16):
             nonlocal done
             item = task["id"]
             path = item_dir / f"{item}.json"
+            failed = item_dir / f"{item}.error.json"
             if path.exists():
                 trajectory = json.loads(path.read_text())
             else:
-                async with gate:
-                    trajectory = asdict(await harness.run_sample(samples[item], cfg))
-                if trajectory["terminated_by"] == "error" or trajectory["api_error_count"]:
-                    save(item_dir / f"{item}.error.json", trajectory)
+                trajectory = json.loads(failed.read_text()) if failed.exists() else {}
+                # Old adapters rejected a recovered API error even after a native answer or budget termination.
+                completed = {"answer", "max_turns", "budget", "token_limit"}
+                if trajectory.get("terminated_by") not in completed:
+                    async with gate:
+                        trajectory = asdict(await harness.run_sample(samples[item], cfg))
+                if trajectory["terminated_by"] not in completed:
+                    save(failed, trajectory)
                     raise RuntimeError(f"AgentHop endpoint failure at {item}. Inspect the .error.json and resume.")
+                if trajectory["sample_id"] != item or trajectory["model"] != model:
+                    raise ValueError(f"Mismatched AgentHop trajectory at {item}")
                 save(path, trajectory)
             done += 1
             print(f"AgentHop {done}/{len(compare)} {item}", flush=True)
@@ -195,7 +212,14 @@ async def run(output, model, base_url, workers=16):
                 raise ValueError(f"Mismatched AgentHop trajectory: {path}")
             return trajectory
 
-        trajectories = await asyncio.gather(*(episode(task) for task in compare))
+        trajectories = await asyncio.gather(*(episode(task) for task in compare), return_exceptions=True)
+        failures = {
+            task["id"]: failure
+            for task, failure in zip(compare, trajectories, strict=True)
+            if isinstance(failure, BaseException)
+        }
+        if failures:
+            raise RuntimeError(f"Incomplete AgentHop tasks: {sorted(failures)}") from next(iter(failures.values()))
     report = evaluate.build_evaluation(trajectories, samples, labels, protocol, QA_HASH)
     save(output / "official-report.json", report)
     total = len(trajectories)

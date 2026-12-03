@@ -33,3 +33,11 @@ Setup checks the SHA-256 of each harness module and the dataset, including the r
     --model "$MODEL" --workers 16 --base-url http://127.0.0.1:18760/v1 \
     --output private_record/phase1/runs/base-agents/research
 ```
+
+If a request fails during an episode and the upstream harness proceeds to a native answer or budget termination, the adapter preserves that original graded trajectory and its error counters. A terminal endpoint error leaves that item pending while other episodes finish. Resuming with the same protocol reuses every saved completed item.
+
+## 2026-12-03 base run
+
+The original Gemma checkpoint scored 34/64 (53.125%), with 18/32 correct on single-target questions and 16/32 on multi-target questions. It submitted an answer on 54/64 (84.375%) and reached the official cumulative token limit on the other ten. The 64 graded trajectories contain 503,736 generated tokens. One submitted trajectory included a request timeout followed by the harness's own recovery. Its original answer was retained. Five in-flight items had no persisted trajectory when the first client exited and restarted with the same seed, question, and tool configuration. Each of the 64 task IDs contributed exactly one completed trajectory to the score. The upstream report, per-item traces, and adapter recovery record are under `private_record/phase1/runs/base-5shot-b200-extended.agents/research/`.
+
+In the authors' full 1,011-question evaluation, Gemma 4 26B-A4B scored 23.6%. The authors report that 37.0% of its runs hit the token limit, 6.9% hit the turn limit and 0.3% exhausted the tool budget. Together these account for 44.2% of tasks ending without a submission. The corresponding rate for Gemma 4 31B was 2.5%, with 64.8% overall accuracy. Our 12B submitted on 54/64 tasks and answered 34/54 of those correctly (62.96%). Its 53.13% overall accuracy is a development-panel measurement. The authors' public code and dataset did not provide the larger models' per-item predictions for a comparison on these specific 64 IDs. [AgentHop, Table 2](https://arxiv.org/html/2609.34428v1#S4.T2) · [Authors' repository](https://github.com/JohnnyNLP/agenthop) · [Released dataset](https://huggingface.co/datasets/nlpai-lab/agenthop)

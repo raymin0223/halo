@@ -22,3 +22,11 @@ private_record/.venv-appworld/bin/python competition/gemma12b/agents/app.py run 
 The orchestration supplies `HALO_EVAL_CHECKPOINT_SHA256`. Each of the 16 worker processes runs one official environment at a time. Every task has a separate directory for its simulated world. The runner saves completed trials atomically and checks the protocol before resuming. `scores.json` is written when the full selected panel has completed. Select `--split blind_final` only after checkpoint selection has finished.
 
 On 2026-12-03, the base checkpoint ran three diagnostic turns in one official dev environment. The model corrected a malformed first action and successfully queried two simulated documentation APIs. The evaluator ran both task tests on the final database state. The diagnostic used a 1,024-token response cap. Its evidence is saved at `private_record/phase1/b200-setup/appworld-three-turns.json`.
+
+## Base checkpoint results
+
+On December 3, 2026, the Gemma 4 12B IT base checkpoint passed every official requirement on **1 of 48 tasks (2.08% TGC)**. The model called `supervisor.complete_task` in 33 episodes. The other 15 reached the 100-turn cap and were graded in their final state. Across all tasks, 107 of 246 individual assertions passed. Eighteen tasks missed exactly one assertion.
+
+The local JSON action interface received 3,272 model responses. Of these, 1,311 had empty visible text, including 1,297 that ended with a normal stop. The runner returned action-format feedback 1,433 times and the simulated APIs returned execution errors on 673 turns. There were 29 generation-length stops. The trace retains visible responses and token usage. It cannot establish why a given response had no visible text.
+
+The per-task traces, per-task scores, checkpoint hash and generation settings are under `private_record/phase1/runs/base-5shot-b200-extended.agents/app/`. Each binary score matches the official test counts recorded for its task. [Development panel results](EXPERIMENTS.md#extended-base-checkpoint-results)

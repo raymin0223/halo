@@ -124,7 +124,7 @@ Use this customer protocol for paired base and SFT evaluations. The original 48-
 
 ### Extended base checkpoint results
 
-Development panel as of 06:30 UTC on December 3. The frozen Gemma 4 12B IT completed 412 of 414 tasks. Each task contributes one rollout. The selected checkpoint will be evaluated separately on the reserved final panel.
+The frozen Gemma 4 12B IT completed all 414 development tasks at 06:51 UTC on December 3. Each task contributes one rollout under the recorded protocol. The selected checkpoint will be evaluated separately on the reserved final panel.
 
 | Benchmark | Scored / planned | Successful | Benchmark metric |
 | --- | ---: | ---: | --- |
@@ -134,7 +134,7 @@ Development panel as of 06:30 UTC on December 3. The frozen Gemma 4 12B IT compl
 | τ² customer support | 48/48 | 25 | 51.75% equal-weight domain mean |
 | AgentHop | 64/64 | 34 | 53.13% answer accuracy |
 | SWE-bench Verified | 48/48 | 4 | 8.33% resolved |
-| AppWorld | 46/48 | 1 | 2.17% task goal completion on scored tasks, provisional |
+| AppWorld | 48/48 | 1 | 2.08% task goal completion |
 
 ### Published references for AgentHop, SWE-bench Verified and AppWorld
 

@@ -64,7 +64,7 @@ wait_ssh
 # Verify rootless host access is confined to the guest. Model weights and host directories are never mounted.
 "${ssh_guest[@]}" 'docker info >/dev/null && ! curl --noproxy "*" -sfS --connect-timeout 2 --max-time 4 http://10.0.2.2:18760/v1/models >/dev/null && ! curl --noproxy "*" -sfS --connect-timeout 2 --max-time 4 https://example.com/ >/dev/null'
 # Snapshot the mutable registry tags as content-addressed image IDs, for both checkpoints.
-"${ssh_guest[@]}" 'xargs -r docker image inspect --format "{{json .RepoTags}} {{json .RepoDigests}} {{.Id}}" < /tmp/swe-images.txt' > "$output/official-image-digests.tmp"
+"${ssh_guest[@]}" 'xargs -r docker image inspect --format "{{json .RepoTags}} {{json .RepoDigests}} {{.Id}}"' < "$vm/images.txt" > "$output/official-image-digests.tmp"
 [[ $(wc -l < "$output/official-image-digests.tmp") -eq 48 ]]
 mv "$output/official-image-digests.tmp" "$output/official-image-digests.txt"
 status "Guest sealed; waiting for 48 generated patches"
