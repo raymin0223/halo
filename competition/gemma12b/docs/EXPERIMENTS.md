@@ -2,6 +2,22 @@
 
 Track `ft-gemma`. Record each change of method and each completed or interrupted run here in English. Raw predictions, checkpoints, and training logs live under `private_record/phase1/`. The [recipe](../README.md) contains the commands.
 
+## Selected pre-SFT development baseline
+
+On December 3 the participant retained the OpenHands limit of 50 turns for SWE checkpoint comparisons. The table uses one sampled answer or trajectory per task from Gemma 4 12B IT, across 414 development tasks. The reserved blind final panel is pending checkpoint selection.
+
+| Benchmark and selected protocol | Successful / evaluated | Primary metric |
+| --- | ---: | ---: |
+| AIME 2026, no tools | 24/30 | 80.00% exact answers |
+| MMLU-Pro, five examples per subject | 88/112 | 78.57% accuracy |
+| ScreenSpot-v2 Mobile, 32K output | 57/64 | 89.06% point-in-box accuracy |
+| τ²-bench, revised customer confirmation | 25/48 | 51.75% mean success across the three domains |
+| AgentHop | 34/64 | 53.13% answer accuracy |
+| SWE-bench Verified, OpenHands, up to 50 turns | 16/48 | 33.33% resolved |
+| AppWorld dev, Python ReAct, up to 50 steps | 28/48 | 58.33% task goal completion |
+
+The τ² domain counts were 5/10 airline, 12/19 retail and 8/19 telecom. Pooling the tasks gives 52.08%. The SWE count includes the verified Sphinx-9711 pass. The AppWorld count was independently reproduced from all 48 saved final worlds. [SWE verification](SWE.md#why-the-openhands-scores-can-differ) · [AppWorld verification](APPWORLD.md#full-development-results-on-december-3)
+
 ## 2026-12-03 · Training and evaluation smoke test
 
 Completed on the NHN B200 node. Halo ran one full-parameter BF16 update across four GPUs on eight training rows with warm-up disabled. The reported training loss was 2.265. The base and one-step checkpoints then ran on one B200 each. Each generated one MMLU-Pro answer and one ScreenSpot-v2 answer with greedy decoding and an eight-token output limit. Neither checkpoint produced a correct final answer on either item. Both scored all 16 held-out demonstrations. This run verified training, checkpoint loading, multimodal generation, and scoring.
