@@ -9,6 +9,7 @@ import os
 import re
 import subprocess
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
@@ -248,6 +249,7 @@ def run(args):
         "checkpoint_sha256": os.environ["HALO_EVAL_CHECKPOINT_SHA256"],
         "simulator_base_revision": "43c9d014b231474fa7212dbb48a762566c2b255d",
         "llm_args": settings,
+        "workers": args.workers,
         "max_steps": 200,
         "max_errors": 10,
         "trials": 1,
@@ -260,37 +262,48 @@ def run(args):
         if manifest.exists() and read(manifest) != protocol:
             raise ValueError("Support protocol or weights changed. Choose a new output directory.")
         write(manifest, protocol)
+
+        def episode(domain, task, key):
+            path = args.output / "support-trials" / f"{sha(key)}.json"
+            if not path.exists():
+                result = run_task(
+                    domain=domain,
+                    task=task,
+                    agent="llm_agent",
+                    user="user_simulator",
+                    llm_agent=f"openai/{args.model}",
+                    llm_args_agent=dict(settings["agent"]),
+                    llm_user=f"openai/{user_model}",
+                    llm_args_user=dict(settings["simulator"]),
+                    max_steps=200,
+                    max_errors=10,
+                    seed=42,
+                )
+                if result.termination_reason.value == "user_error":
+                    raise RuntimeError(f"Simulator failure on {key}; retry with a working simulator.")
+                write(path, result.model_dump(mode="json"))
+            trial = read(path)
+            reward = trial["reward_info"]["reward"]
+            if trial["task_id"] != task.id or reward not in (0, 1):
+                raise ValueError(f"Invalid official reward for {key}")
+            return key, domain, int(reward)
+
         scores, totals = {}, Counter()
-        for domain, count in COUNTS.items():
-            expected = {r["task_id"]: r for r in rows if r["domain"] == domain}
-            for task in get_tasks(domain, "test", list(expected)):
-                key = expected[task.id]["id"]
-                path = args.output / "support-trials" / f"{sha(key)}.json"
-                if not path.exists():
-                    result = run_task(
-                        domain=domain,
-                        task=task,
-                        agent="llm_agent",
-                        user="user_simulator",
-                        llm_agent=f"openai/{args.model}",
-                        llm_args_agent=dict(settings["agent"]),
-                        llm_user=f"openai/{user_model}",
-                        llm_args_user=dict(settings["simulator"]),
-                        max_steps=200,
-                        max_errors=10,
-                        seed=42,
-                    )
-                    if result.termination_reason.value == "user_error":
-                        raise RuntimeError(f"Simulator failure on {key}; retry with a working simulator.")
-                    write(path, result.model_dump(mode="json"))
-                trial = read(path)
-                reward = trial["reward_info"]["reward"]
-                if trial["task_id"] != task.id or reward not in (0, 1):
-                    raise ValueError(f"Invalid official reward for {key}")
-                scores[key] = int(reward)
-                totals[domain] += int(reward)
-            if len(expected) != count:
-                raise ValueError("Unexpected τ² panel count")
+        with ThreadPoolExecutor(max_workers=args.workers) as pool:
+            jobs = []
+            for domain, count in COUNTS.items():
+                expected = {r["task_id"]: r for r in rows if r["domain"] == domain}
+                if len(expected) != count:
+                    raise ValueError("Unexpected τ² panel count")
+                jobs.extend(
+                    pool.submit(episode, domain, task, expected[task.id]["id"])
+                    for task in get_tasks(domain, "test", list(expected))
+                )
+            for job in as_completed(jobs):
+                key, domain, outcome = job.result()
+                scores[key] = outcome
+                totals[domain] += outcome
+                print(f"τ² {len(scores)}/{len(rows)} {key} score={outcome}", flush=True)
         if set(scores) != {r["id"] for r in rows}:
             raise ValueError("Incomplete τ² results")
         metrics = {d: totals[d] / n for d, n in COUNTS.items()}
@@ -303,6 +316,7 @@ if __name__ == "__main__":
     subs = parser.add_subparsers(dest="action", required=True)
     subs.add_parser("prepare")
     cmd = subs.add_parser("run")
+    cmd.add_argument("--workers", type=int, choices=range(1, 49), default=16, metavar="1..48")
     cmd.add_argument("--base-url", required=True)
     cmd.add_argument("--model", required=True)
     cmd.add_argument("--output", required=True, type=Path)

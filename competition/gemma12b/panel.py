@@ -9,6 +9,8 @@ import json
 import re
 import zipfile
 from collections import defaultdict
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pyarrow.parquet as pq
 from fetch import ASSETS, SOURCES, directory
@@ -48,7 +50,13 @@ def parquet(source, split):
 
 
 def choices(r):
-    return r["question"] + "\n" + "\n".join(f"{chr(65 + i)}. {s}" for i, s in enumerate(r["options"]))
+    options = [s for s in r["options"] if s != "N/A"]
+    return (
+        "Question:\n"
+        + r["question"]
+        + "\nOptions:\n"
+        + "\n".join(f"{chr(65 + i)}. {s}" for i, s in enumerate(options))
+    )
 
 
 def build():
@@ -84,9 +92,9 @@ def build():
         raise ValueError("Expected 30 distinct AIME problems")
 
     validation, test = parquet("mmlu", "validation"), parquet("mmlu", "test")
-    examples = {}
-    for r in ordered(validation, lambda r: r["question_id"]):
-        examples.setdefault(r["category"], r)
+    examples = defaultdict(list)
+    for r in validation:
+        examples[r["category"]].append(r)
     excluded = {normalized(r["question"]) for r in validation}
     by_stem = defaultdict(list)
     for r in test:
@@ -98,8 +106,12 @@ def build():
     if len(by_subject) != 14:
         raise ValueError("Expected 14 MMLU-Pro subjects")
     for subject, subset in sorted(by_subject.items()):
-        ex = examples[subject]
-        fewshot = f"Example:\n{choices(ex)}\nAnswer: {ex['answer']}\n\n"
+        demos = examples[subject]
+        if len(demos) != 5 or any(not d["cot_content"].strip() for d in demos):
+            raise ValueError(f"Expected five official worked validation examples for {subject}")
+        fewshot = f"The following are multiple choice questions with worked answers about {subject}.\n\n" + "".join(
+            f"{choices(d)}\nAnswer: {d['cot_content'].removeprefix('A: ').strip()}\n\n" for d in demos
+        )
         if len(subset) < 8:
             raise ValueError(f"Insufficient unique questions for {subject}")
         for i, r in enumerate(ordered(subset, lambda r: r["question_id"])[:8]):
@@ -149,8 +161,21 @@ def build():
             if count != 32:
                 raise ValueError(f"Insufficient unique screenshots for {kind}")
     OUT.mkdir(exist_ok=True)
-    for name, records in [("panel", rows), ("references", refs)]:
-        (OUT / f"{name}.jsonl").write_text(lines(records))
+    panel_path = OUT / "panel.jsonl"
+    if panel_path.exists() and panel_path.read_text() != lines(rows):
+        old = read_lines(panel_path)
+        quick = [r for r in old if r["quick"]]
+        smoke = [next(r for r in quick if r["source"] == name) for name in ("mmlu", "screenspot")]
+        history = OUT / "panels"
+        history.mkdir(exist_ok=True)
+        for subset in (old, quick, smoke):
+            serialized = lines(subset)
+            (history / f"{digest(serialized)}.jsonl").write_text(serialized)
+    with TemporaryDirectory(dir=OUT) as tmp:
+        for name, records in [("panel", rows), ("references", refs)]:
+            staged = Path(tmp) / f"{name}.jsonl"
+            staged.write_text(lines(records))
+            staged.replace(OUT / staged.name)
     print(f"Prepared {len(rows)} paired questions, including {sum(r['quick'] for r in rows)} quick questions.")
 
 

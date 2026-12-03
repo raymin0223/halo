@@ -27,7 +27,19 @@ def final_text(decoded):
     return re.split(r"<turn\|>|<eos>", decoded.rsplit("<channel|>", 1)[-1], maxsplit=1)[0].strip()
 
 
-def correct(source, output, reference):
+def mmlu_pro_answer(output):
+    final = final_text(output)
+    for pattern in (r"(?i:\banswer is)\s*\(?([A-J])\b", r"(?i:\banswer:)\s*\(?([A-J])\b"):
+        match = re.search(pattern, final)
+        if match:
+            return match.group(1)
+    letters = re.findall(r"\b[A-J]\b", final)
+    return letters[-1] if letters else None
+
+
+def correct(source, output, reference, mmlu_pro_extraction=False):
+    if source == "mmlu" and mmlu_pro_extraction:
+        return mmlu_pro_answer(output) == reference
     final = final_text(output).splitlines()
     if not final:
         return False
@@ -123,6 +135,7 @@ def run_locked(args, out):
         "seed": SEED,
         "thinking": True,
         "sampling": config.do_sample,
+        "mmlu_pro_extraction": True,
         "temperature": config.temperature,
         "top_p": config.top_p,
         "top_k": config.top_k,
@@ -207,7 +220,10 @@ def compare(before, after):
         raise ValueError("Incompatible protocols")
     rows = selected(a["protocol"]["panel"])
     if digest(lines(rows)) != a["protocol"]["questions"]:
-        raise ValueError("Evaluation panel changed")
+        archived = OUT / "panels" / f"{a['protocol']['questions']}.jsonl"
+        if not archived.exists() or digest(archived.read_text()) != a["protocol"]["questions"]:
+            raise ValueError("Evaluation panel changed and its original inputs are unavailable")
+        rows = read_lines(archived)
     if hashlib.sha256((OUT / "references.jsonl").read_bytes()).hexdigest() != a["protocol"]["references"]:
         raise ValueError("Reference answers changed")
     refs = {r["id"]: r["answer"] for r in read_lines(OUT / "references.jsonl")}
@@ -217,7 +233,10 @@ def compare(before, after):
     totals = {}
     for r in rows:
         key, source = r["id"], r["source"]
-        x, y = [correct(source, run["predictions"][key], refs[key]) for run in (a, b)]
+        x, y = [
+            correct(source, run["predictions"][key], refs[key], a["protocol"].get("mmlu_pro_extraction", False))
+            for run in (a, b)
+        ]
         tally = totals.setdefault(source, Counter(n=0, before=0, after=0, gained=0, lost=0))
         tally.update(n=1, before=int(x), after=int(y), gained=int(y and not x), lost=int(x and not y))
         if "token_usage" in a and "token_usage" in b:

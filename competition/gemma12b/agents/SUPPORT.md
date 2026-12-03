@@ -8,17 +8,17 @@ Run from the Halo checkout after preparing the pilot SFT provenance. The setup s
 bash competition/gemma12b/agents/setup_support.sh
 ```
 
-The candidate and user simulator each require a local OpenAI-compatible chat endpoint with native Gemma thinking and tool calls. Serve the candidate with a 131,072-token context. Serve the frozen original Gemma 4 12B IT (revision `43c9d014b231474fa7212dbb48a762566c2b255d`) for the user in both evaluations. The default simulator alias is `gemma-base` at `http://127.0.0.1:8001/v1`. The local simulator choice affects absolute scores. The upstream release defaults to GPT-4.1 for the user. Select a new run directory whenever changing participants, runtime, or decoding.
+The candidate and user simulator each require a local OpenAI-compatible chat endpoint with native Gemma thinking and tool calls. The base run used the native 262,144-token context for both participants. The runner verifies the served models and records their context windows. Serve the frozen original Gemma 4 12B IT (revision `43c9d014b231474fa7212dbb48a762566c2b255d`) for the user in both evaluations. On the base run both participants used `gemma-base` at `http://127.0.0.1:18760/v1`. On a fine-tuned run the user continues to use the frozen base endpoint. The local simulator choice affects absolute scores. The upstream release defaults to GPT-4.1 for the user. Select a new run directory whenever changing participants, runtime, or decoding.
 
 ```bash
 export HALO_TAU2_USER_MODEL=gemma-base
-export HALO_TAU2_USER_BASE_URL=http://127.0.0.1:8001/v1
+export HALO_TAU2_USER_BASE_URL=http://127.0.0.1:18760/v1
 # The suite launcher sets HALO_EVAL_CHECKPOINT_SHA256 to the evaluated weights digest.
 private_record/phase1/agent-envs/tau2-venv/bin/python competition/gemma12b/agents/support.py run \
-  --model gemma-base --base-url http://127.0.0.1:8000/v1 --output private_record/phase1/agent-runs/base/support
+  --model gemma-base --workers 16 --base-url http://127.0.0.1:18760/v1 --output private_record/phase1/agent-runs/base/support
 ```
 
-Sierra's `run_task` constructs a new environment and uses its regular tool-calling agent, user simulator, and official evaluator. One full trial per task uses seed 42, up to 200 orchestration steps and 10 errors. Each agent generation permits 32,768 output tokens with thinking, temperature 1.0, top-p 0.95, and top-k 64. The frozen user uses thinking, temperature 0, and the same output allowance. The context window applies to each participant's rendered history for a request. Long-context endpoint failure interrupts the run and preserves its completed trajectories.
+Sierra's `run_task` constructs a new environment and uses its regular tool-calling agent, user simulator, and official evaluator. Sixteen separate environments can proceed concurrently. One full trial per task uses seed 42, up to 200 orchestration steps and 10 errors. Each agent generation permits 32,768 output tokens with thinking, temperature 1.0, top-p 0.95, and top-k 64. The frozen user uses thinking, temperature 0, and the same output allowance. The context window applies to each participant's rendered history for a request. Long-context endpoint failure interrupts the run and preserves its completed trajectories.
 
 Airline and retail reward correct database state and required information communicated to the user. Telecom rewards environment assertions and, on designated tasks, required actions. The completed report contains one binary reward per task, the mean in each domain, and the equal-weight mean of the three domain success rates. Trials and their native reward breakdowns are saved as each finishes. Model-server and evaluator exceptions interrupt the run. The aggregate requires all 48 task IDs.
 

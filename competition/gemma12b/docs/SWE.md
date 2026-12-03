@@ -23,3 +23,18 @@ The evaluation endpoint uses a 131,072-token context and permits up to 32,768 ge
 - Verified the installed Python 3.12.3 environment and SWE-bench 4.1.0 parser on fixture outputs. A complete native test pass, a regression, an empty model patch, and a missing report exercise different grading paths. The adapter checks per-instance native reports. Fixtures confirmed that environment reset failures, missing test markers, and missing reports leave the score pending. A retry archives the incomplete native report and can recover that issue. An empty model patch, an unapplicable model patch, and a completed native regression each score zero.
 
 The inspected NHN node had no accessible Docker socket. Patch generation can run there using the SWE adapter's `--generate-only` option. Full model results require completing Docker grading on a capable host. The fixture outputs above measure the integration only.
+
+## NHN local run
+
+The baseline uses 16 concurrent requests to the shared local Gemma service. Each completed patch, including an empty output, is saved atomically to `patches/<instance_id>.json`. The file `generation-progress.json` lists the completed IDs. Repeating the generation command with the same run directory resumes the missing instances.
+
+```bash
+RUN=private_record/phase1/runs/base-5shot-b200-extended.agents/swe
+export HALO_EVAL_CHECKPOINT_SHA256=ba5d5862a8b94ce4fffd162ef9e378f1a1ee1692ea1a3bec58f73b834d93d475
+private_record/.venv-swe/bin/python competition/gemma12b/agents/swe.py run \
+  --generate-only --workers 16 --model gemma-base --base-url http://127.0.0.1:18760/v1 --output "$RUN"
+```
+
+On this node, an unprivileged QEMU guest runs Ubuntu 24.04 and Docker 29.1.3 under software emulation. The guest has its own writable disk. During preparation it pulls the official SWE-bench instance images. The grading queue restarts the guest with outbound networking restricted before submitting any model patches. The official Python harness controls guest Docker through a local, access-controlled SSH tunnel. The guest receives the benchmark tests and generated patches. Model weights, provider credentials and the host checkout stay on the host. Once scores exist the queue shuts down the guest.
+
+The persistent prep image, disk overlay, public image list and guest launch scripts live under `private_record/phase1/swe-vm/`. On this prepared NHN checkout, run `bash competition/gemma12b/agents/grade_swe_vm.sh "$RUN"` to restart a stopped queue. The queue owns one file lock per run. Inspect `grade-status.txt`, `grade-queue.log`, and `logs/run_evaluation/paired/gemma/<instance_id>/` in the run directory. On an ordinary Docker-capable worker, copy the prepared inputs and run directory and invoke `private_record/.venv-swe/bin/python competition/gemma12b/agents/swe.py grade --output "$RUN"` directly.

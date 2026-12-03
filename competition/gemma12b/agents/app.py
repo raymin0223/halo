@@ -8,7 +8,9 @@ import json
 import os
 import re
 from collections import Counter
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from importlib.metadata import version
+from multiprocessing import get_context
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from urllib.parse import urlparse
@@ -23,7 +25,6 @@ SPLIT_HASHES = {
     "dev": "9fa976589300ea8905708257144d801d1604b06d85fb0181e381df8a3ba85001",
     "test_normal": "c3af41497b6f2f0860a2ff8c09b335dca527e2cf48e59b4aabdb301b6b68db8f",
 }
-CONTEXT = 131_072
 OUTPUT = 32_768
 MAX_STEPS = 100
 SYSTEM = (
@@ -205,6 +206,26 @@ def episode(world, args, session, row):
     }
 
 
+def run_one(args, row):
+    import requests
+
+    output = args.output.resolve()
+    key = row["id"]
+    dest = output / "tasks" / f"{key}.json"
+    if not dest.exists():
+        root = output / "worlds" / key
+        root.mkdir(parents=True, exist_ok=True)
+        factory = world_runtime(root)
+        with requests.Session() as session, factory(key, experiment_name="halo") as world:
+            session.trust_env = False
+            result = episode(world, args, session, row)
+        save(dest, result)
+    result = json.loads(dest.read_text())
+    if result["id"] != key or result["score"] not in (0, 1):
+        raise ValueError(f"Invalid saved AppWorld result: {dest}")
+    return key, result["score"]
+
+
 def run(args):
     import requests
 
@@ -214,13 +235,21 @@ def run(args):
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     rows = prepare()[0 if args.split == "compare" else 1]
+    with requests.Session() as session:
+        session.trust_env = False
+        response = session.get(args.base_url.rstrip("/") + "/models", timeout=(10, 30), allow_redirects=False)
+        response.raise_for_status()
+        info = next((entry for entry in response.json()["data"] if entry["id"] == args.model), None)
+        if info is None:
+            raise ValueError(f"Endpoint does not serve {args.model}")
     config = {
         "protocol_sha256": checksum(Path(__file__)),
         "checkpoint_sha256": os.environ.get("HALO_EVAL_CHECKPOINT_SHA256"),
         "model": args.model,
         "appworld": APPWORLD,
         "data_sha256": BUNDLE,
-        "context": CONTEXT,
+        "context": info.get("max_model_len"),
+        "workers": args.workers,
         "max_new_tokens": OUTPUT,
         "max_turns": MAX_STEPS,
         "temperature": 1.0,
@@ -233,25 +262,20 @@ def run(args):
     }
     evidence = output / "tasks"
     evidence.mkdir(exist_ok=True)
-    with (output / "run.lock").open("a") as lock, requests.Session() as session:
+    with (output / "run.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        session.trust_env = False
         protocol = output / "protocol.json"
         if protocol.exists() and json.loads(protocol.read_text()) != config:
             raise ValueError("AppWorld protocol or checkpoint changed. Select a new output directory.")
         save(protocol, config)
-        factory = world_runtime(output)
         scores = {}
-        for row in rows:
-            dest = evidence / (row["id"] + ".json")
-            if not dest.exists():
-                with factory(row["id"], experiment_name="halo") as world:
-                    result = episode(world, args, session, row)
-                save(dest, result)
-            result = json.loads(dest.read_text())
-            if result["id"] != row["id"] or result["score"] not in (0, 1):
-                raise ValueError(f"Invalid saved AppWorld result: {dest}")
-            scores[row["id"]] = result["score"]
+        # AppWorld keeps process-global app/database state. Each worker owns one world at a time.
+        with ProcessPoolExecutor(max_workers=args.workers, mp_context=get_context("spawn")) as pool:
+            jobs = [pool.submit(run_one, args, row) for row in rows]
+            for job in as_completed(jobs):
+                key, score = job.result()
+                scores[key] = score
+                print(f"AppWorld {len(scores)}/{len(rows)} {key} score={score}", flush=True)
         accuracy = sum(scores.values()) / len(scores)
         save(output / "scores.json", {"scores": scores, "metrics": {"tgc": accuracy}})
 
@@ -285,6 +309,7 @@ if __name__ == "__main__":
     sub.add_parser("verify")
     gen = sub.add_parser("run")
     gen.add_argument("--model", required=True)
+    gen.add_argument("--workers", type=int, choices=range(1, 49), default=16, metavar="1..48")
     gen.add_argument("--base-url", required=True)
     gen.add_argument("--output", type=Path, required=True)
     gen.add_argument("--split", choices=("compare", "blind_final"), default="compare")

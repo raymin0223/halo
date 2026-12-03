@@ -6,7 +6,7 @@ The [experiment journal](docs/EXPERIMENTS.md) records protocol changes, run stat
 
 ## Compare before and after SFT
 
-On the NHN four-B200 server, use the launcher below from the checkout root. It uses the shared `private_record/.venv-b200` Python installation, local weights, and a single-node PyTorch distributed launch. The three standalone benchmarks use one B200. The agent model uses GPUs 0 and 1. The τ² user simulator runs the frozen base on GPUs 2 and 3. Each evaluator saves completed items for resumption with the same weights and protocol. Use the same GPU type and runtime for both measurements.
+On the NHN four-B200 server, use the launcher below from the checkout root. It uses the shared `private_record/.venv-b200` Python installation, local weights, and a single-node PyTorch distributed launch. The extended evaluation uses local vLLM with four independent BF16 Gemma replicas, continuous batching (up to 32 active sequences per GPU), prefix caching and native Gemma reasoning and tool parsers. The three standalone datasets and four environment benchmarks submit requests concurrently. For the base run, the candidate and greedy τ² user share the original weights. For a tuned candidate, GPUs 0–2 serve the candidate and GPU 3 serves the frozen original τ² user. Each evaluator saves completed items for resumption with the same weights and protocol. Use the same GPU type and runtime for both measurements.
 
 ```bash
 RUN=competition/gemma12b/b200.sh
@@ -31,7 +31,7 @@ Inside a separately installed Halo trainer runtime, the equivalent training entr
 | Dataset | Extended (default) | Quick | Max new tokens | Scoring |
 | --- | ---: | ---: | ---: | --- |
 | AIME 2026 | 30 | 4 | 32,768 | Final integer, exact match |
-| MMLU-Pro test | 112 | 14 | 32,768 | One fixed validation example per subject, exact final letter |
+| MMLU-Pro test | 112 | 14 | 32,768 | Five official worked validation examples per subject in dataset order, upstream-style final-letter extraction |
 | ScreenSpot-v2 mobile | 64 | 8 | 1,024 | Equal text/icon counts, unique screenshots, predicted point inside the target box |
 
 The standalone part of the extended suite covers all 206 prepared questions. Use `--panel quick` for the fixed 26-question subset. Both panels use the pinned base processor with `enable_thinking=True`, `do_sample=True`, `temperature=1.0`, `top_p=0.95`, and `top_k=64`. The evaluator derives each item’s seed from seed 42 and its ID, so resuming a run preserves its sampling stream.
@@ -49,15 +49,17 @@ The scorer reads a separate reference file. An absent or malformed final answer 
 | [AgentHop](docs/AGENTHOP.md) | 64 questions | 64 other questions | Correct submitted answers / all questions, plus submission rate and generated tokens | 20 turns, 30 tool points, 200,000 cumulative input + output tokens |
 | [AppWorld](docs/APPWORLD.md) | 48 dev tasks | 168 test_normal tasks | Task Goal Completion from official environment tests | 100 model calls, one simulated API action per call |
 
-Each candidate gets one trial, a 131,072-token input-plus-output window per call, up to 32,768 new tokens including reasoning, and Gemma thinking with temperature 1.0, top-p 0.95 and top-k 64. The seed is 42 or is derived from 42 for a task/turn as documented by its adapter. The τ² user has its own fixed greedy base-model endpoint on both sides of the comparison.
+Each candidate gets one trial, the native 262,144-token input-plus-output window per call, up to 32,768 new tokens including reasoning, and Gemma thinking with temperature 1.0, top-p 0.95 and top-k 64. The seed is 42 or is derived from 42 for a task/turn as documented by its adapter. The τ² user always uses the original base-model weights and greedy decoding.
 
 From an existing prepared pilot checkout, install the domain environments with `bash competition/gemma12b/agents/setup_agents.sh`. To rebuild the ID reservations alone, run `bash "$RUN" prepare-agents`. The manifests live in `private_record/phase1/agent-panels/{compare,blind_final}.json`. Only the development panel runs in the default command. The separate 64-item training-domain quick-development panel and 48 LiveCodeBench problems in the original proposal are pending.
 
-The runner saves per-task evidence under `private_record/phase1/runs/<name>-extended.agents/`. The paired report requires all four official domain scores. SWE-bench grading needs a reachable Docker daemon with space for the benchmark images. On this NHN node the runner can save all 48 patches and run the other domains. The status file records missing SWE grades. On a Docker-enabled machine with the same mounted assets, grade the saved patches and rerun the aggregation:
+During an extended run, `bash "$RUN" progress --name base` reports completed items per dataset and the number of officially graded SWE issues. Dataset totals include the fixed development items only.
+
+The runner saves per-task evidence under `private_record/phase1/runs/<name>-extended.agents/`. The paired report requires all four official domain scores. SWE-bench grading needs a reachable Docker daemon with space for the benchmark images. On this NHN node a prepared, isolated QEMU guest hosts the Docker grader. The launcher releases the GPU model servers before waiting for SWE tests. For the base run, an independent grading queue prepares the guest while inference runs. The status file records missing grades. On a Docker-enabled machine with the same mounted assets, grade the saved patches and rerun the aggregation:
 
 ```bash
 private_record/.venv-swe/bin/python competition/gemma12b/agents/swe.py grade --output "$RUNS/base-extended.agents/swe"
-bash "$RUN" agent-eval --name base
+bash "$RUN" collect --name base
 ```
 
 For selected environments use `bash "$RUN" agent-eval --name base --domains support research app`. For the three standalone benchmarks only, use `eval --generation-only` with a distinct run name. Use `--include-nll` to add the legacy diagnostic on 16 held-out assistant turns; the smoke panel includes it for setup checks. That diagnostic measures the likelihood of a recorded answer. The four task metrics above measure outcomes from the candidate's own answers and actions.

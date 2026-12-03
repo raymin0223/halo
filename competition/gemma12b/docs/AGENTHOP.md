@@ -6,9 +6,9 @@ The adapter calls the pinned upstream `run_sample` and `build_evaluation` functi
 
 | Scope | Settings |
 | --- | --- |
-| One model call | One sampled answer, seed 42, temperature 1.0, top-p 0.95, top-k 64, native thinking enabled, up to 32,768 new tokens including thinking. The local server supplies the per-request context window. |
+| One model call | One sampled answer, seed 42, temperature 1.0, top-p 0.95, top-k 64, native thinking enabled, up to 32,768 new tokens including thinking. The base run served 262,144 context tokens per request. The recorded `served_context_tokens` comes from the local endpoint. |
 | One question | Up to 20 agent turns and 30 tool points. The original harness checks a cumulative 200,000-token allowance after each response. The OpenAI-compatible backend excludes prompt tokens reported as cache reads from this allowance. |
-| Panel and outputs | One episode per question. The adapter writes per-item trajectories and the native breakdown in `official-report.json`. `scores.json` appears after all 64 tasks finish. |
+| Panel and outputs | One episode per question, with 16 independent episodes in flight. The adapter writes per-item trajectories and the native breakdown in `official-report.json`. `scores.json` appears after all 64 tasks finish. |
 
 ## Training overlap audit
 
@@ -30,6 +30,6 @@ Setup checks the SHA-256 of each harness module and the dataset, including the r
 
 ```bash
 "$ENV/bin/python" competition/gemma12b/agents/research.py run \
-    --model "$MODEL" --base-url http://127.0.0.1:8000/v1 \
+    --model "$MODEL" --workers 16 --base-url http://127.0.0.1:18760/v1 \
     --output private_record/phase1/runs/base-agents/research
 ```

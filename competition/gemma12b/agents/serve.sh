@@ -54,10 +54,18 @@ print(json.dumps({"text_config": updates} if updates else {}))
 PYCONFIG
 )
 IFS=, read -r -a devices <<< "$gpus"
+replicas=${HALO_EVAL_REPLICAS:-1}
+if ! [[ $replicas =~ ^[1-9][0-9]*$ ]] || (( ${#devices[@]} % replicas != 0 )); then
+    echo "The replica count must divide the number of GPUs." >&2
+    exit 2
+fi
+images=${HALO_EVAL_IMAGES:-0}
 exec "$runtime/bin/vllm" serve "$model" --tokenizer "$base" --chat-template "$base/chat_template.jinja" \
     --hf-overrides "$overrides" --generation-config "$base" --override-generation-config '{"max_new_tokens":32768}' \
     --host 127.0.0.1 --port "$port" --served-model-name "$alias_name" \
     --default-chat-template-kwargs '{"enable_thinking":true}' --tool-call-parser gemma4 \
     --enable-auto-tool-choice --reasoning-parser gemma4 --dtype bfloat16 \
-    --tensor-parallel-size "${#devices[@]}" --max-model-len 131072 --max-num-seqs 4 \
-    --gpu-memory-utilization 0.72 --enforce-eager --limit-mm-per-prompt '{"image":0,"audio":0,"video":0}'
+    --tensor-parallel-size "$(( ${#devices[@]} / replicas ))" --data-parallel-size "$replicas" --api-server-count 1 \
+    --max-model-len "${HALO_EVAL_CONTEXT:-131072}" --max-num-seqs "${HALO_EVAL_BATCH:-4}" \
+    --gpu-memory-utilization 0.80 --enforce-eager --enable-prefix-caching --disable-uvicorn-access-log \
+    --limit-mm-per-prompt "{\"image\":$images,\"audio\":0,\"video\":0}"

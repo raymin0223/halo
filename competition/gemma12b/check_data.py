@@ -9,7 +9,7 @@ from collections import Counter
 import torch
 from datasets import load_from_disk
 from fetch import directory
-from panel import OUT, digest, read_lines
+from panel import OUT, choices, digest, parquet, read_lines
 from transformers import AutoConfig, AutoProcessor, GenerationConfig
 
 from halo.data.collators.vlm import VLMDataCollator
@@ -51,9 +51,36 @@ def batches(processor, split):
         yield meta, batch
 
 
+def check_mmlu_examples(panel):
+    validation = parquet("mmlu", "validation")
+    test = {f"mmlu-{r['question_id']}": r for r in parquet("mmlu", "test")}
+    subjects = Counter()
+    for row in panel:
+        if row["source"] != "mmlu":
+            continue
+        target = test[row["id"]]
+        subject = target["category"]
+        subjects[subject] += 1
+        demos = [d for d in validation if d["category"] == subject]
+        if len(demos) != 5 or target["question"] in {d["question"] for d in demos}:
+            raise ValueError(f"Invalid five-shot set for {row['id']}")
+        prompt, rest = row["prompt"], 0
+        for example in demos:
+            worked = choices(example) + "\nAnswer: " + example["cot_content"].removeprefix("A: ").strip()
+            if prompt.count(worked) != 1:
+                raise ValueError(f"Missing or repeated MMLU-Pro demonstration in {row['id']}")
+            rest = prompt.index(worked, rest) + len(worked)
+        if target["question"] not in prompt[rest:]:
+            raise ValueError(f"MMLU-Pro test question must follow all five demonstrations: {row['id']}")
+    if len(subjects) != 14 or set(subjects.values()) != {8}:
+        raise ValueError("Expected eight test questions in each of 14 MMLU-Pro subjects")
+
+
 if __name__ == "__main__":
     processor = AutoProcessor.from_pretrained(directory("model"), local_files_only=True)
-    seen = {r["group"] for r in read_lines(OUT / "panel.jsonl")}
+    panel = read_lines(OUT / "panel.jsonl")
+    check_mmlu_examples(panel)
+    seen = {r["group"] for r in panel}
     counts, tokens = Counter(), Counter()
     for split in ("train", "test"):
         for meta, batch in batches(processor, split):

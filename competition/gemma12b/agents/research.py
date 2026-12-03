@@ -104,7 +104,7 @@ def save(path, obj):
             tmp.unlink(missing_ok=True)
 
 
-async def run(output, model, base_url):
+async def run(output, model, base_url, workers=16):
     from openai import AsyncOpenAI
 
     endpoint = urlsplit(base_url)
@@ -118,6 +118,7 @@ async def run(output, model, base_url):
     compare, _ = prepare()
     cfg = harness.HarnessConfig(
         model=model,
+        workers=workers,
         api_key="local",
         base_url=base_url,
         temperature=1.0,
@@ -141,6 +142,11 @@ async def run(output, model, base_url):
     )
     if not protocol["checkpoint"]:
         raise ValueError("Set HALO_EVAL_CHECKPOINT_SHA256 to the identity of the served checkpoint.")
+    async with AsyncOpenAI(api_key="local", base_url=base_url, max_retries=0, timeout=30) as probe:
+        info = next((entry for entry in (await probe.models.list()).data if entry.id == model), None)
+        if info is None:
+            raise ValueError(f"Endpoint does not serve {model}")
+        protocol["served_context_tokens"] = getattr(info, "max_model_len", None)
     config_path = output / "protocol.json"
     if config_path.exists() and json.loads(config_path.read_text()) != protocol:
         raise ValueError("Existing AgentHop run uses different settings, weights, or questions.")
@@ -151,7 +157,8 @@ async def run(output, model, base_url):
         raise ValueError("Incomplete AgentHop sample or annotation coverage")
     item_dir = output / "trajectories"
     item_dir.mkdir(exist_ok=True)
-    trajectories = []
+    gate = asyncio.Semaphore(workers)
+    done = 0
     schemas = harness._make_openai_tools(cfg.strategy, cfg.disabled_tools)
     async with AsyncOpenAI(api_key="local", base_url=base_url, max_retries=0, timeout=1800) as client:
         # Upstream exposes top-k but has no per-request controls for Gemma thinking or the seed.
@@ -168,21 +175,27 @@ async def run(output, model, base_url):
             )
 
         harness.call_openai_async = local_chat
-        for task in compare:
+
+        async def episode(task):
+            nonlocal done
             item = task["id"]
             path = item_dir / f"{item}.json"
             if path.exists():
                 trajectory = json.loads(path.read_text())
             else:
-                trajectory = asdict(await harness.run_sample(samples[item], cfg))
+                async with gate:
+                    trajectory = asdict(await harness.run_sample(samples[item], cfg))
                 if trajectory["terminated_by"] == "error" or trajectory["api_error_count"]:
                     save(item_dir / f"{item}.error.json", trajectory)
                     raise RuntimeError(f"AgentHop endpoint failure at {item}. Inspect the .error.json and resume.")
                 save(path, trajectory)
-                print(f"AgentHop {len(trajectories) + 1}/{len(compare)} {item}", flush=True)
+            done += 1
+            print(f"AgentHop {done}/{len(compare)} {item}", flush=True)
             if trajectory["sample_id"] != item or trajectory["model"] != model:
                 raise ValueError(f"Mismatched AgentHop trajectory: {path}")
-            trajectories.append(trajectory)
+            return trajectory
+
+        trajectories = await asyncio.gather(*(episode(task) for task in compare))
     report = evaluate.build_evaluation(trajectories, samples, labels, protocol, QA_HASH)
     save(output / "official-report.json", report)
     total = len(trajectories)
@@ -207,6 +220,7 @@ if __name__ == "__main__":
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("setup")
     cli = sub.add_parser("run")
+    cli.add_argument("--workers", type=int, choices=range(1, 65), default=16, metavar="1..64")
     cli.add_argument("--output", type=Path, required=True)
     cli.add_argument("--model", required=True)
     cli.add_argument("--base-url", required=True)
@@ -217,4 +231,4 @@ if __name__ == "__main__":
         args.output.mkdir(exist_ok=True, parents=True)
         with (args.output / ".lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            asyncio.run(run(args.output, args.model, args.base_url))
+            asyncio.run(run(args.output, args.model, args.base_url, args.workers))

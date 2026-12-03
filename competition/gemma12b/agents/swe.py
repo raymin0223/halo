@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 from collections import defaultdict
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from fractions import Fraction
 from importlib.metadata import version
 from pathlib import Path
@@ -176,23 +177,27 @@ def run(args):
     answers = output / "patches"
     answers.mkdir(exist_ok=True)
     selected = {r["id"]: r for r in rows}
-    session = requests.Session()
-    session.trust_env = False
-    for item in records("swe_retrieval", ["instance_id", "repo", "base_commit", "problem_statement", "text"]):
+
+    def generate(item):
         key = item["instance_id"]
-        if key not in selected or (answers / f"{key}.json").exists():
-            continue
         if digest(normalized(item["problem_statement"])) != selected[key]["issue_sha256"]:
             raise ValueError(f"Retrieval issue mismatch for {key}")
         seed = int(digest("42:" + key)[:8], 16)
-        response = session.post(
-            args.base_url.rstrip("/") + "/chat/completions",
-            json={**opts, "model": args.model, "messages": [{"role": "user", "content": prompt(item)}], "seed": seed},
-            timeout=(15, 7200),
-            allow_redirects=False,
-        )
-        response.raise_for_status()
-        result = response.json()
+        with requests.Session() as session:
+            session.trust_env = False
+            response = session.post(
+                args.base_url.rstrip("/") + "/chat/completions",
+                json={
+                    **opts,
+                    "model": args.model,
+                    "messages": [{"role": "user", "content": prompt(item)}],
+                    "seed": seed,
+                },
+                timeout=(15, 7200),
+                allow_redirects=False,
+            )
+            response.raise_for_status()
+            result = response.json()
         choice = result["choices"][0]
         raw = choice["message"].get("content") or ""
         write_json(
@@ -207,6 +212,42 @@ def run(args):
                 "usage": result.get("usage"),
             },
         )
+        return key
+
+    completed = set()
+    for key in selected:
+        path = answers / f"{key}.json"
+        if path.exists():
+            record = json.loads(path.read_text())
+            if record["instance_id"] != key or not isinstance(record["model_patch"], str):
+                raise ValueError(f"Invalid saved prediction for {key}")
+            completed.add(key)
+
+    def checkpoint():
+        write_json(output / "generation-progress.json", {"total": len(selected), "completed_ids": sorted(completed)})
+        print(f"SWE-bench generated {len(completed)}/{len(selected)}", flush=True)  # noqa: T201
+
+    checkpoint()
+    unseen = set(selected) - completed
+    columns = ["instance_id", "repo", "base_commit", "problem_statement", "text"]
+    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+        pending = set()
+        for item in records("swe_retrieval", columns):
+            key = item["instance_id"]
+            if key not in unseen:
+                continue
+            unseen.remove(key)
+            pending.add(pool.submit(generate, item))
+            if len(pending) == args.workers:
+                done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                completed.update(future.result() for future in done)
+                checkpoint()
+        while pending:
+            done, pending = wait(pending, return_when=FIRST_COMPLETED)
+            completed.update(future.result() for future in done)
+            checkpoint()
+    if completed != set(selected):
+        raise ValueError("Incomplete SWE-bench patch generation")
     if not args.generate_only:
         grade(output, rows)
 
@@ -291,6 +332,7 @@ if __name__ == "__main__":
     grading = sub.add_parser("grade")
     grading.add_argument("--output", required=True, type=Path)
     agent = sub.add_parser("run")
+    agent.add_argument("--workers", type=int, default=2, choices=range(1, 33), help="concurrent local requests")
     agent.add_argument("--model", required=True)
     agent.add_argument("--base-url", required=True)
     agent.add_argument("--output", required=True, type=Path)
