@@ -1,0 +1,167 @@
+{
+  "model": {
+    "repo": "google/gemma-4-12B-it",
+    "revision": "43c9d014b231474fa7212dbb48a762566c2b255d",
+    "files": {
+      "config.json": {
+        "bytes": 4423,
+        "git_blob": "324c841b79e36f42e27f08c572c327533469c859"
+      },
+      "generation_config.json": {
+        "bytes": 260,
+        "git_blob": "d09dccf1b9aee197ef72a6e88a1ceff74b842ff3"
+      },
+      "chat_template.jinja": {
+        "bytes": 18683,
+        "git_blob": "4741bf6e4132ba23a5537f9d6e74e9a6d613d7cd"
+      },
+      "processor_config.json": {
+        "bytes": 1382,
+        "git_blob": "b889adcd78015bf5a0139438c5fb0b7067529a61"
+      },
+      "tokenizer_config.json": {
+        "bytes": 3089,
+        "git_blob": "6520cdc25462a5eba96fdac6d8cf3caa461feb35"
+      },
+      "tokenizer.json": {
+        "bytes": 32157161,
+        "sha256": "9788bdb6a021b3170357cd3587b5d622b1177561ad3c5bf43d73728fd71aeacb"
+      },
+      "model.safetensors": {
+        "bytes": 23919549408,
+        "sha256": "5a84cb313260ac447237b890387116dfa8682e49a6b44bc585ae8353abbff18d"
+      }
+    }
+  },
+  "swe_smith": {
+    "repo": "SWE-bench/SWE-smith-trajectories",
+    "revision": "08e109b4a59eaeebf80e4675cd125d42e7ac99a4",
+    "files": {
+      "data/train-00000-of-00008.parquet": {
+        "bytes": 102759501,
+        "sha256": "b2ed3306388214a938193f22bcc945dfed299f5c61009a6c7594a1af38ebf081"
+      }
+    }
+  },
+  "swe_gym": {
+    "repo": "SWE-Gym/OpenHands-SFT-Trajectories",
+    "revision": "4aaa5a4a4b5861f4799d2336908760c190ac3b17",
+    "files": {
+      "data/train.success.oss-00000-of-00001.parquet": {
+        "bytes": 10379409,
+        "sha256": "ea4bf37de020e165c5210bedddeef523d8834a89a35a8c65fec24f76f0eae4f1"
+      }
+    }
+  },
+  "tau_sft": {
+    "repo": "inclusionAI/AReaL-tau2-data",
+    "revision": "86971dc03da6e7c1a7933295e05b84aab8215386",
+    "files": {
+      "tau2_sft_train.jsonl": {
+        "bytes": 874041865,
+        "sha256": "24bc4d479799ef5d5efec7a5388ea2de6bf5dc5ab7c2c83e9b5ee26fa5813804"
+      }
+    }
+  },
+  "seeker": {
+    "repo": "RUC-AIBOX/0.8k-data-SimpleDeepSearcher",
+    "revision": "2f3b900a078201a6ba0e2e96debeff1a7947189f",
+    "files": {
+      "0.8k_train_data.json": {
+        "bytes": 79107369,
+        "sha256": "638dac3e6cb9012d1d4498795195da16f89cefa0bbb42f554c606b2d872d659d"
+      }
+    }
+  },
+  "toolace": {
+    "repo": "Team-ACE/ToolACE",
+    "revision": "6bda777c88d21e5a204703c1ee45597a8fa4f734",
+    "files": {
+      "data.json": {
+        "bytes": 37154735,
+        "sha256": "ba12c083fca7e8da48c67ad5b895e495447da7c66e39a2e19742c082e6cb537e"
+      }
+    }
+  },
+  "swe_verified": {
+    "repo": "princeton-nlp/SWE-bench_Verified",
+    "revision": "c104f840cc67f8b6eec6f759ebc8b2693d585d4a",
+    "files": {
+      "data/test-00000-of-00001.parquet": {
+        "bytes": 2096679,
+        "sha256": "a45b1fe4e2f0c8390b2b2938ac83e92ed5979000856808f3679c07812e9e6dcd"
+      }
+    }
+  },
+  "aime": {
+    "repo": "MathArena/aime_2026",
+    "revision": "d61f486805306e6e6b5913504c07763a99e1b112",
+    "files": {
+      "data/train-00000-of-00001.parquet": {
+        "bytes": 10062,
+        "sha256": "ae72853349a46c5f08666feb42db2d09fb4ac4fd4768c726b29702df21c7768e"
+      }
+    }
+  },
+  "mmlu": {
+    "repo": "TIGER-Lab/MMLU-Pro",
+    "revision": "b189ec765aa7ed75c8acfea42df31fdae71f97be",
+    "files": {
+      "data/test-00000-of-00001.parquet": {
+        "bytes": 4144185,
+        "sha256": "0e24a191921c2f453518a537a8b2117bd137e7714d4ef1565e9ba06c1ecb9ad8"
+      },
+      "data/validation-00000-of-00001.parquet": {
+        "bytes": 42857,
+        "sha256": "139423c23722e480c807ac4a191409a710cfce4eba744c1d641cf88e730e2078"
+      }
+    }
+  },
+  "screenspot": {
+    "repo": "OS-Copilot/ScreenSpot-v2",
+    "revision": "5efbb1f1b5463a575f2eb7bc30fe29e49c15f93c",
+    "files": {
+      "screenspot_mobile_v2.json": {
+        "bytes": 119098,
+        "git_blob": "f615a8d8f8d0a69835a73736ecbb42c6560e1cb5"
+      },
+      "screenspotv2_image.zip": {
+        "bytes": 1331012233,
+        "sha256": "750555b8b06e3898634c610cd904600feb7ec7ca530e625a00c1416a73d829ee"
+      }
+    }
+  },
+  "agenthop": {
+    "repo": "nlpai-lab/agenthop",
+    "revision": "24e7076425ead02de2f858d8963846dc981ef9e3",
+    "files": {
+      "qa/full.jsonl": {
+        "bytes": 3532374,
+        "git_blob": "a40bacbf810b9aefece5104eece0106ec299559f"
+      },
+      "paper_pool/papers.jsonl": {
+        "bytes": 380551254,
+        "sha256": "cf86f1ef81dc1d7693ad1412083aa5f45a05f8d539ef45b60b7df2504354f3af"
+      },
+      "graphs/full.jsonl": {
+        "bytes": 496530776,
+        "sha256": "48bfc5cc1ac580bcd0a92b7a12752047455b58dbb901ccd864b222ad1ab5b572"
+      }
+    }
+  },
+  "android": {
+    "repo": "leosltl/Android-Control",
+    "revision": "ca530e89dfc3b1a4c3d9bd30fd36be94536563b1",
+    "files": {
+      "android_control-00000-of-00020": {
+        "bytes": 2492987829,
+        "sha256": "f10735f88e6e4b607fef1b1748ca3fc9c1b8e223be5a22ec1c18d78b12ed343b"
+      },
+      "splits.json": {
+        "bytes": 98603,
+        "sha256": "aa0943b0b4eb354796f3daf4a6e36836918c71254db2d4060b45ae98213ad2b6",
+        "url": "https://storage.googleapis.com/gresearch/android_control/splits.json?generation=1717536900388589"
+      }
+    }
+  }
+}

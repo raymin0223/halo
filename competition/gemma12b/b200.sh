@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Launch the Phase 1 recipe in the private NHN GPU environment.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+runtime="$PWD/private_record/.venv-b200"
+if [[ ! -x "$runtime/bin/python" ]]; then
+  echo "Run bash competition/gemma12b/setup_gpu.sh first." >&2
+  exit 1
+fi
+site="$runtime/lib/python3.12/site-packages"
+# The host exports an older libtorch. Put the matching PyTorch and CUDA wheels first.
+for lib in "$site"/nvidia/*/lib "$site/torch/lib"; do
+  export LD_LIBRARY_PATH="$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+done
+export PATH="$runtime/bin:$PATH" PYTHONPATH="$PWD" PYTHONNOUSERSITE=1
+export HF_HOME="$PWD/private_record/cache/huggingface"
+export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1 WANDB_MODE=disabled
+export TOKENIZERS_PARALLELISM=false TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=0
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}"
+recipe=competition/gemma12b
+action=${1:-}
+if (( $# )); then shift; fi
+case "$action" in
+  eval) exec "$runtime/bin/python" "$recipe/evaluate.py" run "$@" ;;
+  compare) exec "$runtime/bin/python" "$recipe/evaluate.py" compare "$@" ;;
+  sft)
+    config=$recipe/sft.yaml
+    if [[ ${1:-} == *.yaml ]]; then config=$1; shift; fi
+    export HALO_DATASET_NUM_PROC="${HALO_DATASET_NUM_PROC:-8}"
+    export CUDA_DEVICE_MAX_CONNECTIONS=1
+    exec "$runtime/bin/python" -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node=4 \
+      scripts/training/sft.py "$config" "$@" ;;
+  *) echo "Usage: bash $recipe/b200.sh {eval|sft|compare} [arguments]" >&2; exit 2 ;;
+esac

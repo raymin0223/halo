@@ -1,0 +1,40 @@
+# Phase 1 pilot, launched with torchrun on four B200 GPUs.
+model_name_or_path: ./private_record/models/gemma-4-12B-it
+dataset:
+  - ./private_record/phase1/sft
+conversation_field: messages
+images_field: images
+assistant_message_template: "<|turn>model\n"
+train_on_completions_only: true
+max_length: 8192
+packing: false
+padding_free: false
+attn_implementation: sdpa
+use_liger_kernel: false
+loss_type: nll
+use_peft: false
+bf16: true
+fsdp_reshard_after_forward: true
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 2
+num_train_epochs: 1
+learning_rate: 1.0e-5
+lr_scheduler_type: cosine
+warmup_steps: 1
+weight_decay: 0.01
+max_grad_norm: 1.0
+seed: 42
+data_seed: 42
+output_dir: ./private_record/phase1/checkpoints
+eval_strategy: epoch
+save_strategy: epoch
+save_total_limit: 1
+save_only_model: true
+logging_steps: 1
+report_to: none
+push_to_hub: false
+remove_unused_columns: false
