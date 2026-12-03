@@ -319,7 +319,7 @@ def customer_turns(r):
     return messages
 
 
-def support(renderer):
+def support(renderer, *, quotas=None, existing=(), accept=None, write_outputs=True):
     tokenizer = renderer.tokenizer
     for rel, spec in META["tau_sft"]["files"].items():
         verify_file(DATA / "tau_sft" / rel, spec["sha256"])
@@ -329,7 +329,13 @@ def support(renderer):
     blocked_actions = defaultdict(set)
     rejected = Counter()
     domains = ("airline", "retail", "telecom")
-    quotas = dict(zip(domains, (334, 333, 333), strict=True))
+    if quotas is None:
+        quotas = dict(zip(domains, (334, 333, 333), strict=True))
+    old_ids = {row["id"] for row in existing}
+    old_dialogs = {row["source_dialog_id"] for row in existing}
+    old_targets = {
+        (row["group"], digest(json.dumps(row["messages"][-1], sort_keys=True, ensure_ascii=False))) for row in existing
+    }
     held = {d: Requests() for d in domains}
     blocked_faults = set()
     blocked_tasks = set()
@@ -402,12 +408,14 @@ def support(renderer):
     with path.open("rb") as f:
         for d in domains:
             count = 0
-            seen_targets = set()
+            seen_targets = old_targets.copy()
             candidates = []
             for did, offsets in pool[d].items():
                 for depth, (turn, off) in enumerate(sorted(offsets, reverse=True)):
-                    candidates.append((depth, rank(did), did, turn, off))
+                    candidates.append((depth, (did in old_dialogs, rank(did)), did, turn, off))
             for _, __, did, turn, off in sorted(candidates):
+                if f"{did}/{turn}" in old_ids:
+                    continue
                 f.seek(off)
                 r = json.loads(f.readline())
                 m = r["metadata"]
@@ -468,6 +476,8 @@ def support(renderer):
                     "source_parent": task or m.get("scenario_id") or group,
                     "source_turn_index": turn,
                 }
+                if accept is not None and not accept(row):
+                    continue
                 selected.append(row)
                 seen_targets.add((group, tg))
                 count += 1
@@ -475,6 +485,8 @@ def support(renderer):
                     break
             if count != quotas[d]:
                 raise ValueError(f"{d}: only {count} of {quotas[d]} eligible targets; {len(pool[d])} dialogs")
+    if not write_outputs:
+        return selected
     save(
         "support-rl-reservation.json",
         [

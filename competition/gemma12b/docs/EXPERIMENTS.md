@@ -224,3 +224,23 @@ The December 4 run uses the original Gemma 4 12B IT, full-parameter BF16 Halo FS
 SWE uses 850 SWE-smith and 150 SWE-Gym successful issue trajectories in their published action formats. Support uses 334 airline, 333 retail and 333 telecom correct target turns with prior dialogue as context. Research mixes 250 OpenSeeker, 200 OpenResearcher, 150 SimpleDeepSearcher and 200 SPIQA examples. App and screen use mixes 400 EnvScaler, 200 ALFWorld, 200 WikiTableQuestions and 400 AndroidControl. The EnvScaler success evidence comes from recorded successful mutations and the source agent’s termination signal. The source selection manifests and RL ID reservations are under `private_record/phase1/sft-main-parts/`.
 
 The native output head projects the preceding hidden state for each scored token. The complete prompt remains available to every decoder layer. On real base weights a text and an image sample reproduced the dense projection’s loss within 0.000001 and passed the sampled gradient check. Both the dense and gathered-head four-GPU preflights completed an optimizer update with real training sequences up to 34,013 tokens. The primary run and preflight logs live in `private_record/phase1/jobs/main-sft-dec04/`. [Configuration](../sft-main.yaml) · [Training entry point](../run_main_sft.sh)
+
+The participant stopped the 125-update run after update 55, before its planned evaluation. Its rolling step-32 checkpoint was removed. The original logs and frozen data remain available for comparison.
+
+## Three-epoch SFT on four B200s
+
+The December 4 run restarts from the original Gemma 4 12B IT. Each epoch covers 6,400 sequences, comprising 1,600 software, 1,600 support, 1,280 research and 1,920 app sequences. Each optimizer update uses 32 sequences over four data-parallel ranks and eight accumulation microsteps. The trainer shuffles once per epoch, then groups nearby lengths across the four ranks within each update.
+
+| Domain | Sequences per epoch | Rendered tokens | Supervised tokens | Longest sequence |
+| --- | ---: | ---: | ---: | ---: |
+| Software | 1,600 | 31,512,204 | 6,047,110 | 32,735 |
+| Support | 1,600 | 17,268,420 | 460,564 | 32,638 |
+| Research | 1,280 | 9,200,336 | 2,446,799 | 27,195 |
+| App | 1,920 | 9,414,747 | 5,021,928 | 24,549 |
+| **Total** | **6,400** | **67,395,707** | **13,976,401** | **32,735** |
+
+The software mix contains 1,360 SWE-smith and 240 SWE-Gym issues. Two earlier software rows were replaced during review. The final mix retains 998 of the original 1,000 software rows and the other three domains retain all earlier rows. Four pairs of distinct inherited SWE issues share a canonical reference edit within SFT. None of the added issues introduces another such duplicate. The fixed software and support RL reservations match the originals byte for byte.
+
+AdamW uses a peak learning rate of `1e-5`, a 20-update linear warmup, a plateau through update 540 and a final 60-update linear decay to zero. The model is saved at updates 200, 400, 540 and 600. Checkpoints 540 and 600 also include optimizer, scheduler and random-generator state for exact continuation. Each assistant target retains the existing native Gemma thinking and tool-call format and the 32,768-token per-call limit.
+
+The evaluation launcher uses only checkpoint 600 and the same 414 paired development tasks, with one sampled trajectory per task. The seven scores, paired changes and artifact digests are written to `private_record/phase1/runs/sft-6400-3ep-step600.selected/seven-scores.json`. Training logs live in `private_record/phase1/jobs/sft-6400-3ep/`, and the selected row IDs and measured token counts live in `private_record/phase1/sft-6400/`. [Training configuration](../sft-main.yaml) · [Workflow](../run_main_sft.sh)

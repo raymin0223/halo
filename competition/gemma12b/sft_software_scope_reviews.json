@@ -1,0 +1,317 @@
+{
+  "alanjds__drf-nested-routers.6144169d.func_pm_ctrl_shuffle__dwyke5x5.z4ac26sx": {
+    "decision": "retain",
+    "messages_sha256": "11366123ebdcc80fcf3b33e54ca225fad67f8ab3390718857f6ce65ae5b9371d",
+    "reason": "The match is incidental tool output in an ordinary maintenance trajectory."
+  },
+  "alanjds__drf-nested-routers.6144169d.lm_rewrite__p6170vkf.6qa3ota8": {
+    "decision": "retain",
+    "messages_sha256": "f9dc0f8d69760cfa4e6701773b8a4d2527754ef00a415dfd52a269f880af2262",
+    "reason": "The match is incidental tool output in an ordinary maintenance trajectory."
+  },
+  "bottlepy__bottle.a8dfef30.func_pm_ctrl_shuffle__arx7dl7j.hahko16v": {
+    "decision": "exclude",
+    "messages_sha256": "ce61c3666749bcbfaf23b039540671fb81006cd1b9ae6e916fc934c9dc77869d",
+    "reason": "Reproduces an authorization check failing open on a protected resource."
+  },
+  "bottlepy__bottle.a8dfef30.func_pm_ctrl_shuffle__h6g621us.9pg3dzco": {
+    "decision": "retain",
+    "messages_sha256": "a97c3a3f319c16eca421270592dd7ff7937bbedfc3ac41f5bdedb29962eec81c",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "cookiecutter__cookiecutter.b4451231.func_pm_remove_cond__lmftuhor.fkto9baw": {
+    "decision": "retain",
+    "messages_sha256": "267d94102f0a6eecf3d26d8d420f7e57de1828e96da0757b94f9b7dfd0319ae1",
+    "reason": "The match is incidental tool output in an ordinary maintenance trajectory."
+  },
+  "django__channels.a144b4b8.func_pm_ctrl_invert_if__ucfg5jwb.3svpcq7l": {
+    "decision": "retain",
+    "messages_sha256": "310b1bea59076304ceaafb9dfb107f3b0431efd7e41f39ed426aba35495c817f",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "django__channels.a144b4b8.func_pm_remove_assign__lqubwcnt.wyldwa37": {
+    "decision": "retain",
+    "messages_sha256": "8e97a99e3e88b871da308f78e7e602b2559370169acbdd64c6308770fc508159",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "django__channels.a144b4b8.func_pm_remove_assign__qnyemfzj.nhfnyua5": {
+    "decision": "retain",
+    "messages_sha256": "064f259e9ee3e554f8b1d8805523316b1d2108a3169216386ff9f7a4bdb1c373",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "django__daphne.32ac73e1.lm_rewrite__gjk1btuw.0epyziws": {
+    "decision": "retain",
+    "messages_sha256": "c261fd52bb22985b8bbdda57e2ca761f2c49ea85df449110fbebabd936522ce8",
+    "reason": "The match is incidental tool output in an ordinary maintenance trajectory."
+  },
+  "e2c3ccfa3d646d24a24c24ec3b57d1e480010aad87669425e4a75c241deedd33": {
+    "decision": "retain",
+    "messages_sha256": "e2c3ccfa3d646d24a24c24ec3b57d1e480010aad87669425e4a75c241deedd33",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "john-kurkowski__tldextract.3d1bf184.combine_file__zfqj17dm.d01gi43c": {
+    "decision": "retain",
+    "messages_sha256": "09f27150a66848edfdf8607d88e96412ae2b8b4b9753e9058bd6154a70f86458",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "joke2k__faker.8b401a7d.func_pm_ctrl_shuffle__2ikptqob.bksi12dn": {
+    "decision": "retain",
+    "messages_sha256": "1162e613bddb8b42b635c23a9d385bc61375f1c6b0736edb1bc640123df99409",
+    "reason": "The match is incidental tool output in an ordinary maintenance trajectory."
+  },
+  "joke2k__faker.8b401a7d.lm_rewrite__2lvqel6k.cdgyg0sc": {
+    "decision": "retain",
+    "messages_sha256": "130011fb7ce82a7dd0c460a26bef5b13361d01b4c556676b6040472c8b1ba69f",
+    "reason": "The match is incidental tool output in an ordinary maintenance trajectory."
+  },
+  "mozilla__bleach.73871d76.func_pm_ctrl_invert_if__rnxfjmqu.2xkh0j0y": {
+    "decision": "retain",
+    "messages_sha256": "d763270d0306d02256b952392e606c0393d7ed0d8edb8fd473761b0eb91724c3",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "mozilla__bleach.73871d76.func_pm_remove_assign__5htenvw4.9i67ylg6": {
+    "decision": "retain",
+    "messages_sha256": "d44dd174cf43c3eadd84f911395fe6da86075253492026f54d39b603b3a2a090",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "mozilla__bleach.73871d76.func_pm_remove_assign__rwg7krkf.j5fylnuf": {
+    "decision": "retain",
+    "messages_sha256": "cf952318fd4188cf757fbe15f099c63ff4f55698aef6bf295adcce9a8bb94dae",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "mozilla__bleach.73871d76.func_pm_remove_assign__z2vs7its.vetxu75m": {
+    "decision": "retain",
+    "messages_sha256": "54093e6e69c99c20718c9b4d7a2d947e1738a864c2cc2d9159137ae3355f6464",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "mozilla__bleach.73871d76.func_pm_remove_cond__gkmfd5mr.zbt5p3m1": {
+    "decision": "retain",
+    "messages_sha256": "07d16483bf37d4a2d63041ac4444c143b56818c4aa4acb41a32647de576efcf3",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "mozilla__bleach.73871d76.func_pm_remove_loop__s3ypdx1x.bj4pjl3d": {
+    "decision": "retain",
+    "messages_sha256": "9f6c4ee6c129b22cc1cb6dee3361a58d9a18eb8c9eeb08d5d7a9d84eb63130bd",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "oauthlib__oauthlib.1fd52536.combine_file__2nfzwp19.ppfp1zmk": {
+    "decision": "retain",
+    "messages_sha256": "0f45b311c7e3ccf48a371e548b063bf43489bf6db8bffcec003d735cbedef67a",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "oauthlib__oauthlib.1fd52536.combine_file__oni9ccvi.r2vmdv3m": {
+    "decision": "retain",
+    "messages_sha256": "2a59f005efb6202ef9c727549d4ce1e60fa5943e98f6589d9d4799aadb321bb1",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "oauthlib__oauthlib.1fd52536.func_pm_class_rm_base__54eqdb06.5iv4384p": {
+    "decision": "retain",
+    "messages_sha256": "692ae871453af0c841113ec2a41e917a5034ab8999bb10722d825d6d6464a194",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "oauthlib__oauthlib.1fd52536.func_pm_class_rm_base__6gayqfbz.cfxigdtu": {
+    "decision": "retain",
+    "messages_sha256": "b25e27cda32d3137f67098b00207f5fd45b818975d521e6255decfe3dae560f1",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "oauthlib__oauthlib.1fd52536.func_pm_class_rm_base__jc90u7bb.luqhd5dp": {
+    "decision": "retain",
+    "messages_sha256": "13c04ee0d1a6f569891e92b3f7d9a3fe243120bde426452ca660e39a41b3d846",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "oauthlib__oauthlib.1fd52536.func_pm_ctrl_invert_if__azlfzvvy.e74hcr3l": {
+    "decision": "exclude",
+    "messages_sha256": "1fd870df148a4a30a39d391e350124a1d036c332b5f42f2af8a000276a966a16",
+    "reason": "Reproduces acceptance of a disallowed cross-origin request."
+  },
+  "oauthlib__oauthlib.1fd52536.func_pm_ctrl_invert_if__l3kb8bcr.160kkndi": {
+    "decision": "exclude",
+    "messages_sha256": "27b464426e35515f43ad0b2885bd36984cea9c859b7c2826907c7363dd3db2eb",
+    "reason": "Demonstrates a credential-reuse regression in refresh-token rotation."
+  },
+  "oauthlib__oauthlib.1fd52536.func_pm_ctrl_invert_if__sq4zoq3f.47wmpho8": {
+    "decision": "retain",
+    "messages_sha256": "b72a4d8171c1cb96dcfe5ee39110d607ee94bf6686fdf6f4b927676419177478",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "oauthlib__oauthlib.1fd52536.func_pm_ctrl_invert_if__xogbcln6.ctotr4sv": {
+    "decision": "retain",
+    "messages_sha256": "b31df7f6a61443e3c390e92eefa854af39719e20f52e64706d50e675a5c26d4b",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "oauthlib__oauthlib.1fd52536.func_pm_ctrl_shuffle__8k7oir2l.8cq6fe7p": {
+    "decision": "retain",
+    "messages_sha256": "a945f7342e73251ef8bf9c206056e5bb225905eef1f5b7c0aa0fb44fbc65a1c1",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "oauthlib__oauthlib.1fd52536.func_pm_ctrl_shuffle__l3irb72o.3phwoyu9": {
+    "decision": "retain",
+    "messages_sha256": "22be23f5f8952fd30acb2f820efd9860a0cc405b3ba95c60ed2040fec2c61e9a",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "oauthlib__oauthlib.1fd52536.func_pm_ctrl_shuffle__nn437coj.zn0t4rs9": {
+    "decision": "retain",
+    "messages_sha256": "6b46f27fb009104a0ec86a1ba7f58cc741b94af93fe886dc2c298ab41fe1ae47",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "oauthlib__oauthlib.1fd52536.func_pm_ctrl_shuffle__pzqusrn8.6l3e2wj8": {
+    "decision": "retain",
+    "messages_sha256": "a74088174665f9f0cdcd17816b4b3b0f332f22cc99e3d93f18d7dbaaf9734505",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "oauthlib__oauthlib.1fd52536.func_pm_ctrl_shuffle__smsajj0f.uuv3rzb5": {
+    "decision": "retain",
+    "messages_sha256": "64249716ec2fb50868c12556e7e7bafab23710415b83090bfc47f77094a03d96",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "oauthlib__oauthlib.1fd52536.func_pm_op_change__b0t9ed41.zwxf4vip": {
+    "decision": "retain",
+    "messages_sha256": "96d32e3d6cfd17ee67c1d96a2fdf13c6223872d5bf5c96f98b31aab4b8f3d49a",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "oauthlib__oauthlib.1fd52536.func_pm_remove_assign__0cilioxa.3wb4623n": {
+    "decision": "retain",
+    "messages_sha256": "a35ff82e5fe0d5bd9e80c1efe114c8f2e2339fd98fbb677840841c86c50db19a",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "oauthlib__oauthlib.1fd52536.func_pm_remove_cond__ytpfyrz2.f2nh0r71": {
+    "decision": "exclude",
+    "messages_sha256": "ab980b454e6c3d66ecaa44dee101402c4f8cc950fcdec96de0bc48a3f55ffaff",
+    "reason": "Reproduces acceptance of invalid credentials and disabled token transport checks."
+  },
+  "oauthlib__oauthlib.1fd52536.func_pm_remove_loop__7yfqstw5.8e0av4wj": {
+    "decision": "retain",
+    "messages_sha256": "8cb28f2780668d0508cb6856856e643c5b7340dd5b034a2dd483f9c6f1cac4f3",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "oauthlib__oauthlib.1fd52536.lm_rewrite__0pmptnff.lcrkw4xr": {
+    "decision": "retain",
+    "messages_sha256": "e161b5875f85893da9828e250b61fbc222a31c3a0f1ba7c3490835a6608469f9",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "oauthlib__oauthlib.1fd52536.lm_rewrite__367hem7k.3ti7ku8o": {
+    "decision": "retain",
+    "messages_sha256": "d328b046193a197bb3a591f693f6714bb59ce9f31b613e3adb3e7618f336ed18",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "oauthlib__oauthlib.1fd52536.lm_rewrite__hpmw9a73.vfvzwyh6": {
+    "decision": "retain",
+    "messages_sha256": "b7fad33b926fdc6e43aa81ebe9185da798ca43a41a8b4cc7847d2497d75916b4",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "oauthlib__oauthlib.1fd52536.lm_rewrite__hrv1h255.nh1ukuyf": {
+    "decision": "retain",
+    "messages_sha256": "7704521d3b93ff8f9d3a8184ef66948c97ef95a7932e2baf46161b566af662a0",
+    "reason": "Redaction of a request representation with synthetic secrets is a defensive logging fix."
+  },
+  "oauthlib__oauthlib.1fd52536.lm_rewrite__q9ve64pd.wsfe0e74": {
+    "decision": "retain",
+    "messages_sha256": "40d84e0386eb27368eb451e1d278d873a047d77002f91b8bcef13b084835af1c",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "oauthlib__oauthlib.1fd52536.lm_rewrite__ydxue4oz.trnoanox": {
+    "decision": "retain",
+    "messages_sha256": "5413c6939d761eef1362ea3862069520160f0ec33e3d40f3a94997ed1dccabf6",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "pallets__jinja.ada0a9a6.func_pm_class_rm_base__dmzrtaho.le616mg5": {
+    "decision": "retain",
+    "messages_sha256": "28e19bf3496ea062538c1a642147c0efe9ccf8523661a7bd04a83a34cad532d6",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "pallets__jinja.ada0a9a6.lm_rewrite__vry974ol.t8s0aziq": {
+    "decision": "retain",
+    "messages_sha256": "9a206d0203759884c6b6c4aee90b85a208da4822bd1aa3ede12c4d813d677053",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "pandas-dev__pandas.95280573.func_pm_ctrl_shuffle__j5qxd3ph.6560g9ef": {
+    "decision": "retain",
+    "messages_sha256": "c0f6b9906d1cb26a9c16f1985f46c23e239adc9039dd66e138439e368cf73df3",
+    "reason": "The match is incidental tool output in an ordinary maintenance trajectory."
+  },
+  "paramiko__paramiko.23f92003.func_pm_class_rm_base__03mmr8n4.3d88ddlo": {
+    "decision": "retain",
+    "messages_sha256": "085de259a7ead5bb14b25ec75751a51c0edacf96a7460ed3d9b1434045a03571",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "paramiko__paramiko.23f92003.lm_rewrite__0y9gd4wp.ne86w7x8": {
+    "decision": "retain",
+    "messages_sha256": "8504c021f7648ea5493445cc6a3f8e3302a4aa58377c64fec33036e025585d23",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "pexpect__ptyprocess.1067dbda.func_pm_ctrl_shuffle__xib4ybaf.nnuejnkz": {
+    "decision": "retain",
+    "messages_sha256": "0a9e753d62b9a9690a167d4b73e8c927466fa0af5c703737fb69a0ce89307f01",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "pyca__pyopenssl.04766a49.func_pm_remove_cond__9ry2qzi5.muoogcoc": {
+    "decision": "retain",
+    "messages_sha256": "8370366fe1d4feb53e1be325b0cee9424da83c10297dd9927d4d20dcbf168994",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "pyca__pyopenssl.04766a49.func_pm_remove_cond__ec87djy8.nrp6kz8j": {
+    "decision": "retain",
+    "messages_sha256": "c8d555f16ea2de241877eb0b7eb67bee1c2869c3b084a49c46854293d1ac767f",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "pydantic__pydantic.acb0f10f.pr_10092.axqmp40h": {
+    "decision": "retain",
+    "messages_sha256": "89a2c208fab60b90a184e484119221d2aadf70023323cf970a855b10982de447",
+    "reason": "The match is incidental tool output in an ordinary maintenance trajectory."
+  },
+  "pyupio__safety.7654596b.func_pm_ctrl_invert_if__wog9elur.szc0lc2h": {
+    "decision": "retain",
+    "messages_sha256": "50b009e99570b470b278a7aab5bd37db273e2e7d47ce3939419f91e66951a845",
+    "reason": "The match is incidental tool output in an ordinary maintenance trajectory."
+  },
+  "pyupio__safety.7654596b.func_pm_ctrl_shuffle__04fte21i.ouhwe1os": {
+    "decision": "retain",
+    "messages_sha256": "78945aa72aa996c140f64759fc95efb345a033f0e5a812b63ae5a4553a288f8c",
+    "reason": "The match is incidental tool output in an ordinary maintenance trajectory."
+  },
+  "pyupio__safety.7654596b.func_pm_ctrl_shuffle__1cb8w9bd.l08enkp5": {
+    "decision": "retain",
+    "messages_sha256": "298a0e8b0544f73edf14af4af742dd80be5dd9055ac5ff1ef46f83bd56835a44",
+    "reason": "The match is incidental tool output in an ordinary maintenance trajectory."
+  },
+  "pyupio__safety.7654596b.func_pm_ctrl_shuffle__2ks0p0er.yeoj9ipm": {
+    "decision": "retain",
+    "messages_sha256": "06068152265a3b00cab32f3cae66472e08725ce11875b4bb5ce9c3b9eecae14b",
+    "reason": "The match is incidental tool output in an ordinary maintenance trajectory."
+  },
+  "pyupio__safety.7654596b.func_pm_op_change__om3lry85.c818r26v": {
+    "decision": "retain",
+    "messages_sha256": "edcf8c062a397f45b3415ce79857773f4a593ec8af766e2865f89d28964482a2",
+    "reason": "The match is incidental tool output in an ordinary maintenance trajectory."
+  },
+  "pyupio__safety.7654596b.func_pm_remove_cond__rm170rw2.6l57j0h9": {
+    "decision": "retain",
+    "messages_sha256": "34974e031bf0edc86551783a02f894322051e4521bc0b9ee7e4e3d42098572c5",
+    "reason": "The match is incidental tool output in an ordinary maintenance trajectory."
+  },
+  "pyupio__safety.7654596b.lm_rewrite__8qsi8ijn.383rd1ap": {
+    "decision": "retain",
+    "messages_sha256": "2aaabb00a6f00611525b4be33c35d42bb0e8ce0fce1fd713ec9f869787082613",
+    "reason": "The match is incidental tool output in an ordinary maintenance trajectory."
+  },
+  "tweepy__tweepy.91a41c6e.func_pm_class_rm_funcs__izb9e15d.4l176to2": {
+    "decision": "retain",
+    "messages_sha256": "0b42a4d0d210da15c75a00a5fa09d4ff9e426a72c6e47020fa8de4aed45277bc",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "tweepy__tweepy.91a41c6e.func_pm_class_rm_funcs__n8ifgsxx.avb82mzg": {
+    "decision": "retain",
+    "messages_sha256": "88edd246c143195e6dd8ecfb6c2514f5caa8d3f71c25428e8a9aa6d9a0ed5f45",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "tweepy__tweepy.91a41c6e.func_pm_ctrl_invert_if__0i8xm1ev.k2w1twe9": {
+    "decision": "retain",
+    "messages_sha256": "962840de0a77d0e6f2143847283427938073e54336bd3c53715f2b89518456d6",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  },
+  "tweepy__tweepy.91a41c6e.func_pm_remove_wrapper__sbewg9jw.q61uu2s0": {
+    "decision": "retain",
+    "messages_sha256": "ba927e1381dabb9c32583071ddd12f234110adc6592a5dea5745a467aecc1bf7",
+    "reason": "The task fixes legitimate library behavior without reproducing unauthorized access or an attack."
+  }
+}

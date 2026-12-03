@@ -1,37 +1,36 @@
-"""Order mixed SFT rows for four data-parallel ranks at microbatch size one."""
+"""Sample complete Gemma SFT epochs in length-balanced four-rank microsteps."""
 
 import random
-from hashlib import sha256
 
-from halo.data.pipeline.map_cache_key import carry_cache_key
+from torch.utils.data import Sampler
 
 
-def order_for_four_gpus(dataset, *, seed, max_length, max_steps):
-    """Keep each shuffled 32-row update together and group similar lengths within it.
+class FourRankEpochSampler(Sampler[int]):
+    """Shuffle all rows once per epoch, then balance the four ranks within each 32-row update."""
 
-    With a sequential sampler, Accelerate gives four consecutive rows to four
-    ranks in a microstep. The lengths include image tokens from the processor.
-    """
-    rows_per_update = 32
-    expected_rows = rows_per_update * max_steps
-    if len(dataset) != expected_rows:
-        raise ValueError(
-            f"{max_steps} updates require {expected_rows} selected training sequences, got {len(dataset)}."
-        )
-    lengths = list(dataset["rendered_length"])
-    for index, length in enumerate(lengths):
-        if isinstance(length, bool) or not isinstance(length, int) or not 0 < length <= max_length:
-            raise ValueError(f"Training row {index} has rendered_length={length!r}, expected 1 through {max_length}.")
+    def __init__(self, lengths, seed, max_length):
+        self.lengths = list(lengths)
+        if not self.lengths or len(self.lengths) % 32:
+            raise ValueError("Each Gemma epoch must contain complete 32-sequence optimizer updates.")
+        for index, length in enumerate(self.lengths):
+            if type(length) is not int or not 0 < length <= max_length:
+                raise ValueError(f"Training row {index} has invalid rendered_length={length!r}.")
+        self.seed = seed
+        self.epoch = 0
 
-    rng = random.Random(seed)
-    indices = list(range(len(dataset)))
-    rng.shuffle(indices)
-    order = []
-    for start in range(0, len(indices), rows_per_update):
-        update = sorted(indices[start : start + rows_per_update], key=lengths.__getitem__)
-        for offset in range(0, len(update), 4):
-            microstep = update[offset : offset + 4]
-            rng.shuffle(microstep)
-            order.extend(microstep)
-    order_id = sha256(",".join(map(str, order)).encode("ascii")).hexdigest()
-    return carry_cache_key(dataset, dataset.select(order), f"gemma_sft_order_{order_id}")
+    def set_epoch(self, epoch):
+        self.epoch = epoch
+
+    def __len__(self):
+        return len(self.lengths)
+
+    def __iter__(self):
+        rng = random.Random(self.seed + self.epoch)
+        indices = list(range(len(self)))
+        rng.shuffle(indices)
+        for start in range(0, len(indices), 32):
+            update = sorted(indices[start : start + 32], key=self.lengths.__getitem__)
+            for offset in range(0, 32, 4):
+                microstep = update[offset : offset + 4]
+                rng.shuffle(microstep)
+                yield from microstep

@@ -77,21 +77,21 @@ For selected environments use `bash "$RUN" agent-eval --name base --domains supp
 
 Each pilot example contains a single supervised assistant turn. Earlier agent messages and tool observations stay in the prompt. Android examples use official train episode IDs and omit step instructions. The training subset contains 16 Android screenshots. The mixed dataset embeds image bytes so paths remain valid inside a container.
 
-## First common SFT run
+## Three-epoch common SFT run
 
-The main run starts from the original Gemma 4 12B IT weights and uses **125 optimizer updates of 32 sequences**. The frozen dataset contains 4,000 sequences with 40,436,933 rendered tokens and 8,185,258 supervised tokens. Source counts, split membership, image hashes and lengths are recorded in the local training manifest under `private_record/phase1/sft-main/`. [Training data and protocol](docs/EXPERIMENTS.md#first-common-sft-on-four-b200s)
+The main run starts from the original Gemma 4 12B IT weights and uses **600 optimizer updates of 32 sequences**. Each of the three epochs covers all 6,400 selected sequences once. The data mix contains 1,600 software, 1,600 customer support, 1,280 research and 1,920 app sequences. The local manifest under `private_record/phase1/sft-6400/` records source IDs, group membership, hashes and measured lengths. [Training protocol](docs/EXPERIMENTS.md#three-epoch-sft-on-four-b200s)
 
 | Setting | Main recipe |
 | --- | --- |
-| Batch and memory | Four B200s, one sequence per GPU, eight gradient accumulation microsteps. BF16 full-parameter Halo FSDP2 with SDPA, forward resharding and gradient checkpointing. Group similar rendered lengths across the four ranks within each seeded, shuffled 32-sequence update. |
-| Optimizer | AdamW, peak LR `1e-5`, five linear warmup updates, a plateau through update 112 and a 13-update linear cooldown reaching zero after update 125. Weight decay 0.01 and gradient norm clipping at 1.0. |
+| Batch and memory | Four B200s, one sequence per GPU, eight gradient accumulation microsteps. BF16 full-parameter Halo FSDP2 with SDPA, forward resharding and gradient checkpointing. Group similar rendered lengths across the four ranks within each 32-sequence update. Reshuffle all rows with seed 42 plus the epoch index. |
+| Optimizer | AdamW, peak LR `1e-5`, 20 linear warmup updates, a plateau through update 540 and a 60-update linear cooldown reaching zero after update 600. Weight decay 0.01 and gradient norm clipping at 1.0. |
 | Supervision | Render with the pinned Gemma processor and native thinking and tool syntax. Supervise supplied assistant reasoning, tool calls and answers. Keep user messages, tool observations and images as context. For a prefix target or a window with repeated history, select only the new assistant target turns. Export the original processor with the checkpoint for paired evaluation. |
 | Length | Cap each supervised assistant call at 32,768 tokens, including its reasoning and answer or action. The serving window is 262,144 tokens for input and output together. The SFT configuration sets this as an admission ceiling and uses dynamic batch lengths. Measure the memory limit for training on the actual hardware. |
-| Checkpoint | Primary comparison at update 125. The main run writes resumable checkpoints under `private_record/phase1/checkpoints-main/` at steps 32, 64, 96, 112 and 125. Each completed intermediate save replaces the previous one. The final two retained checkpoints are 112 and 125. |
+| Checkpoint | Save the model at updates 200, 400, 540 and 600 under `private_record/phase1/checkpoints-6400-3ep/`. Updates 540 and 600 include all four optimizer shards and RNG files. Evaluate only update 600. |
 
 AppWorld task `4fab96f_1` passed after 30 model calls. Its longest completion used 32,768 tokens and its completions totaled 84,929 tokens. Preserve multi-turn examples of this kind when preparing SFT data. AgentHop applies an additional episode-wide input/output budget. [AppWorld evaluation](docs/APPWORLD.md) · [AgentHop budget](docs/AGENTHOP.md)
 
-The assembler writes a `train`/`test` DatasetDict to `private_record/phase1/sft-main` with `messages`, tool schemas in `tools` and embedded images in `images` as applicable. Measure `rendered_length` using the training renderer and vision processor, including image expansion. A missing or null `supervised_assistant_turns` selects every assistant response. For a single AReaL target or a window with repeated history, supply a list of zero-based assistant indices. For example, `[2]` trains the third assistant response and keeps the two earlier ones as context.
+The assembler writes a `train`/`test` DatasetDict to `private_record/phase1/sft-6400` with `messages`, tool schemas in `tools` and embedded images in `images` as applicable. Measure `rendered_length` using the training renderer and vision processor, including image expansion. A missing or null `supervised_assistant_turns` selects every assistant response. For a single AReaL target or a window with repeated history, supply a list of zero-based assistant indices. For example, `[2]` trains the third assistant response and keeps the two earlier ones as context.
 
 When a target contains both visible commentary and a structured call, use its prefix ending at that assistant message. The renderer can then place both outputs before the tool observation. During preparation the recipe verifies each selected response against the 32,768-token limit, including its generated stop token. With the local processor installed, run `python -m unittest competition.gemma12b.test_sft_thinking` in the B200 environment to check native labels and cap boundaries on CPU.
 
@@ -99,9 +99,9 @@ The training history retains recorded reasoning from older turns. For AReaL pref
 
 The data builders freeze the source selections and record evaluation and RL exclusions. A four-GPU preflight completed a backward pass and optimizer step on sequences up to 34,013 tokens. The 128-row pilot remains available via `b200.sh sft`.
 
-From the prepared checkout, run `bash competition/gemma12b/run_main_sft.sh` to assemble the selected shards, train and evaluate checkpoint 125. The launcher writes the current phase to `private_record/phase1/jobs/main-sft-dec04/stage`. It resumes from a fully saved checkpoint. For training alone use `bash competition/gemma12b/b200.sh sft-main`. [Training configuration](sft-main.yaml) · [Training renderer](sft_thinking.py)
+From the prepared checkout, run `bash competition/gemma12b/run_main_sft.sh` to assemble the selected shards, train and evaluate checkpoint 600. The launcher writes the current phase to `private_record/phase1/jobs/sft-6400-3ep/stage`. A relaunch resumes optimizer state at update 540, or begins evaluation when all four saves are complete. For training alone use `bash competition/gemma12b/b200.sh sft-main`. [Training configuration](sft-main.yaml) · [Training renderer](sft_thinking.py)
 
-Run `bash competition/gemma12b/b200.sh selected-eval --preflight` to verify the seven baseline scores and reserved development IDs on CPU. Once checkpoint 125 has finished, the workflow invokes `bash competition/gemma12b/b200.sh selected-eval`. The evaluator records stage times and exit codes in `private_record/phase1/runs/sft-main-step125.selected/stages.json` and writes the paired results to `seven-scores.json` in that directory.
+Run `bash competition/gemma12b/b200.sh selected-eval --preflight` to verify the seven baseline scores and reserved development IDs on CPU. Once checkpoint 600 has finished, the workflow invokes `bash competition/gemma12b/b200.sh selected-eval`. The evaluator records stage times and exit codes in `private_record/phase1/runs/sft-6400-3ep-step600.selected/stages.json` and writes the paired results to `seven-scores.json` in that directory.
 
 To rebuild the four source shards from the prepared competition assets, run the following from the checkout root. The app and research selectors fetch their pinned public sources. The app selector uses the data-preparation environment with Android TFRecord support.
 
@@ -112,7 +112,11 @@ PY=private_record/.venv-b200/bin/python
 "$PY" -m competition.gemma12b.sft_software_support_rows support
 "$PY" competition/gemma12b/sft_research_rows.py
 private_record/.venv/bin/python competition/gemma12b/sft_app_rows.py
-"$PY" -m competition.gemma12b.assemble_sft
+"$PY" -m competition.gemma12b.sft_software_support_6400 software
+"$PY" -m competition.gemma12b.sft_software_support_6400 support
+"$PY" competition/gemma12b/sft_research_extend.py
+private_record/.venv/bin/python competition/gemma12b/sft_app_extend.py
+"$PY" -m competition.gemma12b.assemble_sft --expanded
 ```
 
 ## Rebuild or validate inputs

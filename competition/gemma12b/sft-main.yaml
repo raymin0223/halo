@@ -1,7 +1,7 @@
-# First common SFT. Data preparation writes the final mixed train/test DatasetDict here.
+# Three-epoch common SFT. Data preparation writes the final mixed train/test DatasetDict here.
 model_name_or_path: ./private_record/models/gemma-4-12B-it
 dataset:
-  - ./private_record/phase1/sft-main
+  - ./private_record/phase1/sft-6400
 conversation_field: messages
 tools_field: tools
 images_field: images
@@ -24,24 +24,25 @@ per_device_train_batch_size: 1
 per_device_eval_batch_size: 1
 gradient_accumulation_steps: 8
 train_sampling_strategy: sequential
-max_steps: 125
+num_train_epochs: 3
+max_steps: 600
 optim: adamw_torch
 learning_rate: 1.0e-5
 lr_scheduler_type: warmup_stable_decay
 lr_scheduler_kwargs:
-  num_decay_steps: 13
+  num_decay_steps: 60
   decay_type: linear
   min_lr_ratio: 0.0
-warmup_steps: 5
+warmup_steps: 20
 weight_decay: 0.01
 max_grad_norm: 1.0
 seed: 42
 data_seed: 42
-output_dir: ./private_record/phase1/checkpoints-main
+output_dir: ./private_record/phase1/checkpoints-6400-3ep
 eval_strategy: "no"
 save_strategy: steps
-save_steps: 32
-save_total_limit: 1
+save_steps: 200
+save_total_limit: 4
 save_only_model: false
 logging_steps: 1
 report_to: none

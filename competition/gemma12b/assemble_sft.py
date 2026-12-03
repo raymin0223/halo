@@ -27,7 +27,8 @@ ROOT = Path(__file__).resolve().parents[2]
 PHASE = ROOT / "private_record/phase1"
 MODEL = ROOT / "private_record/models/gemma-4-12B-it"
 PARTS = PHASE / "sft-main-parts"
-QUOTAS = {"software": 1000, "support": 1000, "research": 800, "app": 1200}
+BASE_QUOTAS = {"software": 1000, "support": 1000, "research": 800, "app": 1200}
+QUOTAS = {"software": 1600, "support": 1600, "research": 1280, "app": 1920}
 FEATURES = datasets.Features(
     {
         "messages": datasets.Value("string"),
@@ -81,18 +82,18 @@ def measure(item):
     return size, sum(b - a for a, b in ranges), len(selected)
 
 
-def read_part(domain):
-    path = PARTS / f"{domain}.jsonl"
+def read_part(domain, parts_dir=PARTS, quotas=BASE_QUOTAS):
+    path = parts_dir / f"{domain}.jsonl"
     content = path.read_bytes()
     digest = hashlib.sha256(content).hexdigest()
     rows = [dict(json.loads(line), domain=domain) for line in content.splitlines() if line.strip()]
-    quota = QUOTAS[domain]
+    quota = quotas[domain]
     if len(rows) != quota or len({(r["source"], r["id"]) for r in rows}) != quota:
         raise ValueError(f"{domain} needs {quota} uniquely identified sequences, got {len(rows)}")
     return rows, digest
 
 
-def measure_part(domain, rows, source_digest, workers):
+def measure_part(domain, rows, source_digest, workers, parts_dir=PARTS):
     # Reuse only the exact inputs and renderer used by the CPU length and label audit.
     key = hashlib.sha256(source_digest.encode())
     for path in (
@@ -108,7 +109,7 @@ def measure_part(domain, rows, source_digest, workers):
     for row in rows:
         if row.get("image_path"):
             key.update(hashlib.sha256(Path(row["image_path"]).read_bytes()).digest())
-    cache = PARTS / f"{domain}.{key.hexdigest()}.measurements.json"
+    cache = parts_dir / f"{domain}.{key.hexdigest()}.measurements.json"
     if cache.exists():
         return json.loads(cache.read_text())
     measurements = []
@@ -116,7 +117,7 @@ def measure_part(domain, rows, source_digest, workers):
         measurements.append(result)
         if len(measurements) % 250 == 0:
             print(f"Validated {domain} {len(measurements)}/{len(rows)}", flush=True)
-    with tempfile.NamedTemporaryFile("w", dir=PARTS, delete=False) as f:
+    with tempfile.NamedTemporaryFile("w", dir=parts_dir, delete=False) as f:
         json.dump(measurements, f)
     os.replace(f.name, cache)
     return measurements
@@ -126,17 +127,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--measure-part", choices=QUOTAS)
+    parser.add_argument("--expanded", action="store_true", help="assemble the 6,400-sequence training set")
     args = parser.parse_args()
+    parts_dir = PHASE / "sft-6400-parts" if args.expanded else PARTS
+    quotas = QUOTAS if args.expanded else BASE_QUOTAS
     if args.measure_part:
-        records, digest = read_part(args.measure_part)
+        records, digest = read_part(args.measure_part, parts_dir, quotas)
         with multiprocessing.get_context("fork").Pool(args.workers, initializer=init_worker) as workers:
-            measure_part(args.measure_part, records, digest, workers)
+            measure_part(args.measure_part, records, digest, workers, parts_dir)
         return
-    target = PHASE / "sft-main"
+    target = PHASE / ("sft-6400" if args.expanded else "sft-main")
     items, part_digests = [], {}
     parts = {}
-    for domain in QUOTAS:
-        parts[domain], part_digests[domain] = read_part(domain)
+    for domain in quotas:
+        parts[domain], part_digests[domain] = read_part(domain, parts_dir, quotas)
         items.extend(parts[domain])
     if target.exists():
         if json.loads((target / "selection.json").read_text())["part_sha256"] != part_digests:
@@ -167,7 +171,9 @@ def main():
         rows = {"train": [], "test": []}
         audit = []
         with multiprocessing.get_context("fork").Pool(args.workers, initializer=init_worker) as workers:
-            results = [measure_part(domain, rows, part_digests[domain], workers) for domain, rows in parts.items()]
+            results = [
+                measure_part(domain, rows, part_digests[domain], workers, parts_dir) for domain, rows in parts.items()
+            ]
             results.append(list(workers.imap(measure, heldout, chunksize=1)))
             for i, (item, (length, supervised, turns)) in enumerate(
                 zip(items, chain.from_iterable(results), strict=True)
@@ -204,7 +210,7 @@ def main():
         data = datasets.DatasetDict({k: datasets.Dataset.from_list(v, features=FEATURES) for k, v in rows.items()})
         data.save_to_disk(str(output))
         summary = {}
-        for domain in QUOTAS:
+        for domain in quotas:
             selected = [v for v in audit if v["domain"] == domain]
             lens = sorted(v["rendered_tokens"] for v in selected)
             summary[domain] = {

@@ -14,7 +14,7 @@ from pathlib import Path
 from transformers import TrainerCallback
 from transformers.processing_utils import ProcessorMixin
 
-from competition.gemma12b.sft_batch_order import order_for_four_gpus
+from competition.gemma12b.sft_batch_order import FourRankEpochSampler
 from competition.gemma12b.sft_targets import END, MAX_RESPONSE_TOKENS, START, SelectedTargetCollator, bake_targets
 from halo.data.collators.vlm import VLMDataCollator
 from halo.data.completion_spans import resolve_span_bounds
@@ -191,10 +191,8 @@ def prepare_thinking_vlm_data(
             raise ValueError("Four-rank sequential SFT requires training rows measured with rendered_length.")
         if is_presharded_dataset_load_across_ranks(args.dataset, 4):
             raise ValueError("Four-rank sequential batch ordering requires the full training split on each rank.")
-        seed = training_config.data_seed if training_config.data_seed is not None else training_config.seed
-        ds["train"] = order_for_four_gpus(
-            ds["train"], seed=seed, max_length=training_config.max_length, max_steps=training_config.max_steps
-        )
+        if len(ds["train"]) * training_config.num_train_epochs != 32 * training_config.max_steps:
+            raise ValueError("The selected rows, epochs and optimizer step budget disagree.")
     logging.getLogger(__name__).info(
         "Using all-turn Gemma reasoning for raw SFT; export template %s.", TEMPLATE_SHA256
     )
@@ -208,7 +206,7 @@ def prepare_thinking_vlm_data(
         training_config.max_length,
         num_proc,
         eos_token_ids=resolve_eos_token_ids(tokenizer, hf_config, generation_config),
-        keep=("supervised_assistant_turns",),
+        keep=("supervised_assistant_turns", "rendered_length"),
         desc="Processing Gemma trajectory dataset",
     )
     if {split: len(data) for split, data in ds.items()} != sizes:
@@ -240,16 +238,15 @@ def prepare_thinking_vlm_data(
 
 
 class CooldownCheckpoints(TrainerCallback):
-    """Rotate each rolling save after it completes. Retain the cooldown boundary and final save."""
+    """Save weights at epoch boundaries and resumable state at cooldown start and completion."""
 
     def on_step_end(self, args, state, control, **kwargs):
         boundary = state.max_steps - args.lr_scheduler_kwargs["num_decay_steps"]
-        if state.global_step == boundary:
-            control.should_save = True
-        if state.global_step > boundary:
-            # The final save follows the boundary directly with this schedule.
-            control.should_save = state.global_step == state.max_steps
-        args.save_total_limit = 2 if state.global_step == state.max_steps else 1
+        control.should_save = state.global_step % args.save_steps == 0 or state.global_step in (
+            boundary,
+            state.max_steps,
+        )
+        args.save_only_model = state.global_step < boundary
         return control
 
 
@@ -270,6 +267,17 @@ def main():
     original_run = sft.run_trainer
 
     def run_with_checkpoints(trainer, context, **kwargs):
+        args = trainer.args
+        layout = context.parallelism_config
+        if (
+            args.train_sampling_strategy == "sequential"
+            and layout.data_parallel_size == layout.world_size == 4
+            and args.per_device_train_batch_size == 1
+            and args.gradient_accumulation_steps == 8
+        ):
+            seed = args.data_seed if args.data_seed is not None else args.seed
+            sampler = FourRankEpochSampler(trainer.train_dataset["rendered_length"], seed, args.max_length)
+            trainer._get_train_sampler = lambda train_dataset=None: sampler
         if trainer.args.lr_scheduler_type == "warmup_stable_decay" and trainer.args.save_strategy == "steps":
             trainer.add_callback(CooldownCheckpoints())
         return original_run(trainer, context, **kwargs)

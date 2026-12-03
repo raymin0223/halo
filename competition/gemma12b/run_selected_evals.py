@@ -1,4 +1,4 @@
-"""Evaluate checkpoint-125 against all 414 selected development tasks; resume using the same run name."""
+"""Evaluate the final checkpoint against all 414 selected development tasks; resume using the same run name."""
 
 # ruff: noqa: T201
 import argparse
@@ -311,9 +311,11 @@ def run_jobs(commands, dest, env, state):
 
 def run(args):
     model = args.checkpoint.resolve(strict=True)
+    state = read(model / "trainer_state.json")
+    final_step = state["global_step"]
     require(
-        model.name == "checkpoint-125" and read(model / "trainer_state.json")["global_step"] == 125,
-        "Only the completed checkpoint-125 is eligible for the selected comparison",
+        model.name == f"checkpoint-{final_step}" and final_step > 0 and final_step == state["max_steps"],
+        "The selected evaluation requires a completed final training checkpoint",
     )
     require(
         re.fullmatch(r"[A-Za-z0-9_-]+", args.name) and not args.name.startswith("base"),
@@ -332,7 +334,7 @@ def run(args):
         identity = {
             "name": args.name,
             "checkpoint": str(model),
-            "global_step": 125,
+            "global_step": final_step,
             "weights_sha256": weights,
             "baseline_weights_sha256": BASE_WEIGHTS,
             "compare_panel_sha256": sha(OUT / "agent-panels/compare.json"),
@@ -472,8 +474,8 @@ def run(args):
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("--checkpoint", type=Path, default=OUT / "checkpoints-main/checkpoint-125")
-    cli.add_argument("--name", default="sft-main-step125")
+    cli.add_argument("--checkpoint", type=Path, default=OUT / "checkpoints-6400-3ep/checkpoint-600")
+    cli.add_argument("--name", default="sft-6400-3ep-step600")
     cli.add_argument(
         "--preflight", action="store_true", help="check all baseline scores and local dependencies before training"
     )
