@@ -34,6 +34,10 @@ BASE_DOMAINS = {
 SWE_EXPORTER = "c86e75eb8afc57b38e9bb78f50421a5248279fbd4d507729483e187262234ab4"
 
 
+class IncompleteStages(RuntimeError):
+    """A native worker exited before its evaluation artifacts were complete."""
+
+
 def read(path):
     return json.loads(path.read_bytes())
 
@@ -431,10 +435,8 @@ def run(args):
             errors += run_jobs(
                 {"swe-named": [python_for("swe"), AGENTS / "swe_selected_grade.py", "--output", swe]}, dest, env, state
             )
-        require(
-            not errors,
-            f"Unfinished evaluation stages {errors}. Inspect {dest}/stages.json and component logs; rerun the same command.",
-        )
+        if errors:
+            raise IncompleteStages(f"Unfinished evaluation stages {errors}. See {dest}/stages.json and component logs.")
         scores, artifacts = load_scores(args.name, folders, weights, model)
         result = {}
         for key, after in scores.items():
@@ -485,4 +487,9 @@ if __name__ == "__main__":
             raise KeyboardInterrupt
 
         signal.signal(signal.SIGTERM, stop)
-        run(params)
+        try:
+            run(params)
+        except IncompleteStages as exc:
+            # The native runners retain completed trials and resume missing artifacts with the same seed.
+            print(f"{exc} Resuming once from the saved progress.", flush=True)
+            run(params)
