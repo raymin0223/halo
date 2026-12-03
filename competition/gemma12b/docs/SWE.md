@@ -64,6 +64,18 @@ Eleven of the original 48 OpenHands episodes ended at the 50-iteration limit. On
 
 The runner saves the worktree just before iteration 51 using the isolated grading index. If an episode ends by iteration 50, its final patch also represents its 50-turn result. The grader scores changed nonempty snapshots with SWE-bench and reuses a final result only when the two patches for that issue are byte-identical. This gives a within-trajectory comparison without drawing another sample. [Generation](../agents/swe_openhands_capped.py) · [Final-patch grading](../agents/swe_capped_grade.py) · [Turn-50 grading](../agents/swe_capped_snapshots.py)
 
+| Evaluation of the same 11 issues | Resolved |
+| --- | ---: |
+| Original 50-turn run | 1/11 (9.09%) |
+| Fresh run, worktree at 50 turns or earlier termination | 2/11 (18.18%) |
+| Same fresh run, final worktree with up to 100 turns | 2/11 (18.18%) |
+
+The two fresh wins were `django__django-12708` at 27 turns and `django__django-12050` at 34. The sole original win, `django__django-15569`, failed at both the 50-turn boundary and its final turn (75) in the fresh run. Five episodes exceeded 50 turns, reaching 53–88. Only two of their final patches differed from their own 50-turn snapshots, for `django__django-15569` and `sphinx-doc__sphinx-9258`. Both patches failed at both times. Every issue had the same outcome at the boundary and at termination.
+
+Carrying forward the other 37 verified outcomes gives **17/48 (35.42%)**, up from 16/48 (33.33%). This total combines the fresh trials for eleven issues with the original trials for the other 37. For comparing SFT checkpoints under a single fixed 50-turn protocol, the verified baseline remains 16/48. The issue-level results are in `comparison.md` and `turn50-grade/comparison.md` in the follow-up run directory.
+
+Generation started at 21:10:05 KST and sealed the eleven predictions at 21:49:15. Both grading stages and the paired score checks finished at 22:16:11, a total of 1 h 6 min 6 s from generation start. A separate audit checked the eight unresolved nonempty final-patch reports and both unresolved midpoint regrades for discrepancies between test output and parsed outcomes. It found none. The audit is recorded in `diagnostics/named-outcome-audit/report.md`.
+
 ### Sphinx patch export in the base run
 
 The original exporter stopped on `sphinx-doc__sphinx-8595` after the model finished its 50 turns. Git had included non-UTF-8 bytes from a generated `docs/repro/objects.inv` file in a text hunk. To recover the submission, we replayed the 29 terminal calls recorded in that episode in its pinned image. All exit codes matched. The recovery used no additional model calls.
