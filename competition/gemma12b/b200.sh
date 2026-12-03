@@ -27,6 +27,7 @@ case "$action" in
   collect|progress) exec "$runtime/bin/python" "$recipe/agent_eval.py" "$action" "$@" ;;
   agent-eval) exec "$runtime/bin/python" "$recipe/agent_eval.py" agents "$@" ;;
   swe-openhands) exec "$runtime/bin/python" "$recipe/agent_eval.py" agents --domains swe "$@" ;;
+  app-react) exec "$runtime/bin/python" "$recipe/app_react_eval.py" "$@" ;;
   compare) exec "$runtime/bin/python" "$recipe/evaluate.py" compare "$@" ;;
   sft)
     config=$recipe/sft.yaml
@@ -35,5 +36,5 @@ case "$action" in
     export CUDA_DEVICE_MAX_CONNECTIONS=1
     exec "$runtime/bin/python" -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node=4 \
       scripts/training/sft.py "$config" "$@" ;;
-  *) echo "Usage: bash $recipe/b200.sh {prepare-agents|eval|agent-eval|swe-openhands|collect|progress|sft|compare} [arguments]" >&2; exit 2 ;;
+  *) echo "Usage: bash $recipe/b200.sh {prepare-agents|eval|agent-eval|swe-openhands|app-react|collect|progress|sft|compare} [arguments]" >&2; exit 2 ;;
 esac

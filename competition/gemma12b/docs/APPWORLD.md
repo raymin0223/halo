@@ -40,3 +40,18 @@ Their ReAct baseline used the upstream agent, up to 50 steps, with complete obse
 Our 48 development episodes used data v0.1.0 and one JSON API action per turn. Of 3,272 turns, 1,433 returned an action format or validation error (43.8%), and 29 generations reached the output limit. The median episode used 69.5 turns. The model declared completion in 33 episodes, and 32 of those failed at least one official requirement. These counts establish where the agent spent turns. Measuring the effect of the interface requires running the model on the same tasks with the new action format.
 
 For a paired development comparison, use the upstream worked prompt and Python ReAct loop for one fresh trajectory per original dev ID, cap at 50 model calls, and score the resulting world with the same data v0.1.0 evaluator. Retain the competition decoding settings of native thinking, temperature 1.0, top-p 0.95, top-k 64 and 32,768 output tokens per call. Preserve public history up to the 262,144-token model limit and record any context-limit termination. Report TGC, paired gains and losses, turns, and termination reasons under a separate run name. This proposed experiment changes the prompt, action interface and step cap together. Keep Test Normal reserved for final checkpoint evaluation and identify Test Challenge separately in any subsequent comparison.
+
+On December 3, a CPU preflight on an official train task ran two documentation API calls in one Python action. The next action accessed both saved return values, and the official evaluator returned all task checks. This preflight used fixed Python actions. The live-model check below exercised the same path with Gemma's own code.
+
+## Running the paired Python ReAct evaluation
+
+Run from the checkout root. The pilot selects four distinct development scenarios by hashing task IDs before sampling. It scores each with the same 50-step budget as the full panel. The first stage exits after these four. The full stage in the same directory reuses the four recorded results and scores the remaining 44.
+
+```bash
+bash competition/gemma12b/b200.sh app-react --name base-appworld-react50 --stage pilot
+bash competition/gemma12b/b200.sh app-react --name base-appworld-react50 --stage full
+```
+
+The launcher uses four independent B200 Gemma replicas with vLLM prefix caching. The pilot uses four concurrent worlds, and the full panel can use 16. Each world has a persistent Python process that can call the official public simulated APIs. The official AppWorld process owns the task databases and grades their final state. The Python process can use its preloaded libraries and Pendulum. It has no host filesystem or network access. The adapter validates public API arguments and caps a cell's output at 1 MiB. This execution layer can differ from the upstream IPython environment for unsupported imports, magics and large outputs.
+
+Each model response is recorded under its exact request hash. A resume can replay these actions without drawing another sample. An interrupted request with an unknown outcome is flagged for investigation. Task scores, failed requirement names and visible action traces are in `private_record/phase1/runs/base-appworld-react50/tasks/`. The train smoke is stored separately. On the first run Gemma issued executable actions in both train steps, and the second model request included the first execution result.

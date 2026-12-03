@@ -12,7 +12,7 @@ mkdir -p "$APPWORLD_ROOT" "$APPWORLD_CACHE"
 if [[ ! -x "$runtime/bin/python" ]]; then
     uv --no-config venv --python python3.12 "$runtime"
 fi
-uv --no-config pip install --python "$runtime/bin/python" 'appworld==0.1.3.post1'
+uv --no-config pip install --python "$runtime/bin/python" 'appworld==0.1.3.post1' 'Jinja2==3.1.6'
 if [[ ! -f "$runtime/lib/python3.12/site-packages/appworld/apps/spotify/models.py" ]]; then
     "$runtime/bin/appworld" install
 fi
