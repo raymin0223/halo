@@ -6,12 +6,12 @@ The [experiment journal](docs/EXPERIMENTS.md) records protocol changes, run stat
 
 ## Compare before and after SFT
 
-On the NHN four-B200 server, use the launcher below from the checkout root. It uses the shared `private_record/.venv-b200` Python installation, local weights, and a single-node PyTorch distributed launch. Evaluation uses one B200. Each run saves answers after every item and resumes with the same arguments and weights. Use the same GPU type and runtime for both measurements.
+On the NHN four-B200 server, use the launcher below from the checkout root. It uses the shared `private_record/.venv-b200` Python installation, local weights, and a single-node PyTorch distributed launch. The three standalone benchmarks use one B200. The agent model uses GPUs 0 and 1. The τ² user simulator runs the frozen base on GPUs 2 and 3. Each evaluator saves completed items for resumption with the same weights and protocol. Use the same GPU type and runtime for both measurements.
 
 ```bash
 RUN=competition/gemma12b/b200.sh
 
-# A. Base model, 206 generated answers and 16 held-out demonstrations.
+# A. Base model, 206 standalone questions and 208 environment-scored tasks.
 bash "$RUN" eval --name base
 
 # B. Full-parameter SFT across four B200s, then evaluate the saved checkpoint.
@@ -34,13 +34,33 @@ Inside a separately installed Halo trainer runtime, the equivalent training entr
 | MMLU-Pro test | 112 | 14 | 32,768 | One fixed validation example per subject, exact final letter |
 | ScreenSpot-v2 mobile | 64 | 8 | 1,024 | Equal text/icon counts, unique screenshots, predicted point inside the target box |
 
-The default covers all 206 prepared questions. Use `--panel quick` for the fixed 26-question subset. Both panels use the pinned base processor with `enable_thinking=True`, `do_sample=True`, `temperature=1.0`, `top_p=0.95`, and `top_k=64`. The evaluator derives each item’s seed from seed 42 and its ID, so resuming a run preserves its sampling stream.
+The standalone part of the extended suite covers all 206 prepared questions. Use `--panel quick` for the fixed 26-question subset. Both panels use the pinned base processor with `enable_thinking=True`, `do_sample=True`, `temperature=1.0`, `top_p=0.95`, and `top_k=64`. The evaluator derives each item’s seed from seed 42 and its ID, so resuming a run preserves its sampling stream.
 
 Each request uses its full processed input, including screenshot tokens, with the full output allowance on top. Reasoning and the final answer share that allowance. An input that would exceed the checkpoint's native context window with this allowance raises an error. Each run saves prompt length, generated length, and whether the model exhausted its output budget before a stop token.
 
 The scorer reads a separate reference file. An absent or malformed final answer scores zero. The paired report gives correct counts, gains, losses, percentage-point changes, and output-limit hits for each benchmark. The fixed local subsets and prompts support comparisons between our own checkpoints.
 
-Both runs also measure token-weighted assistant negative log-likelihood on four held-out demonstrations per domain. Lower values mean the model assigns more probability to the recorded next step. Evaluating end-to-end agent task success requires the SWE-bench, τ², AgentHop and AppWorld environments. Those harnesses, LiveCodeBench, and the blind final panel belong to the larger evaluation plan.
+### Agent tasks in the default extended run
+
+| Benchmark | Development | Reserved final | Task metric | Episode limit |
+| --- | ---: | ---: | --- | --- |
+| [SWE-bench Verified](docs/SWE.md) | 48 test issues | 48 other test issues | Fraction of patches resolving the issue under the official tests | One patch from public BM25-retrieved repository context, up to 1,800 s to run the grader per issue |
+| [τ²-bench text](agents/SUPPORT.md) | 48 test tasks | 48 other test tasks | Unweighted mean of airline, retail and telecom success rates | One trial, up to 200 orchestration steps or 10 errors |
+| [AgentHop](docs/AGENTHOP.md) | 64 questions | 64 other questions | Correct submitted answers / all questions, plus submission rate and generated tokens | 20 turns, 30 tool points, 200,000 cumulative input + output tokens |
+| [AppWorld](docs/APPWORLD.md) | 48 dev tasks | 168 test_normal tasks | Task Goal Completion from official environment tests | 100 model calls, one simulated API action per call |
+
+Each candidate gets one trial, a 131,072-token input-plus-output window per call, up to 32,768 new tokens including reasoning, and Gemma thinking with temperature 1.0, top-p 0.95 and top-k 64. The seed is 42 or is derived from 42 for a task/turn as documented by its adapter. The τ² user has its own fixed greedy base-model endpoint on both sides of the comparison.
+
+From an existing prepared pilot checkout, install the domain environments with `bash competition/gemma12b/agents/setup_agents.sh`. To rebuild the ID reservations alone, run `bash "$RUN" prepare-agents`. The manifests live in `private_record/phase1/agent-panels/{compare,blind_final}.json`. Only the development panel runs in the default command. The separate 64-item training-domain quick-development panel and 48 LiveCodeBench problems in the original proposal are pending.
+
+The runner saves per-task evidence under `private_record/phase1/runs/<name>-extended.agents/`. The paired report requires all four official domain scores. SWE-bench grading needs a reachable Docker daemon with space for the benchmark images. On this NHN node the runner can save all 48 patches and run the other domains. The status file records missing SWE grades. On a Docker-enabled machine with the same mounted assets, grade the saved patches and rerun the aggregation:
+
+```bash
+private_record/.venv-swe/bin/python competition/gemma12b/agents/swe.py grade --output "$RUNS/base-extended.agents/swe"
+bash "$RUN" agent-eval --name base
+```
+
+For selected environments use `bash "$RUN" agent-eval --name base --domains support research app`. For the three standalone benchmarks only, use `eval --generation-only` with a distinct run name. Use `--include-nll` to add the legacy diagnostic on 16 held-out assistant turns; the smoke panel includes it for setup checks. That diagnostic measures the likelihood of a recorded answer. The four task metrics above measure outcomes from the candidate's own answers and actions.
 
 ## What the pilot trains on
 

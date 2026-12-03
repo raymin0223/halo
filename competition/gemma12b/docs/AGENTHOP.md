@@ -1,0 +1,35 @@
+# AgentHop research evaluation
+
+The development panel contains 32 single-target and 32 multi-target questions. Another 32 of each are reserved for the final comparison. The selection ranks source IDs deterministically with seed 42 and reserves the seed, gold-target, and bridge paper identifiers of each accepted question. The panels share zero such papers. Both use the authors' published corpus and citation graph.
+
+The adapter calls the pinned upstream `run_sample` and `build_evaluation` functions. The agent receives the original direct prompt, its starting paper, question, choices, and seven tool schemas. It can navigate references, search and read paper sections, deliberate, and submit one A/B/C/D answer. The primary metric is correct submissions divided by all 64 questions. A budget or turn timeout counts as incorrect. The report also includes the share that called `submit_answer`, generated tokens, and the authors' retrieval and tool-use breakdown. An endpoint failure interrupts the run for repair and resumption. [Official harness and resource caps](https://github.com/JohnnyNLP/agenthop/tree/419407e1b06f95f6baa0a6d2c12da43fc53045c2#resource-caps) · [Pinned data](https://huggingface.co/datasets/nlpai-lab/agenthop/tree/24e7076425ead02de2f858d8963846dc981ef9e3)
+
+| Scope | Settings |
+| --- | --- |
+| One model call | One sampled answer, seed 42, temperature 1.0, top-p 0.95, top-k 64, native thinking enabled, up to 32,768 new tokens including thinking. The local server supplies the per-request context window. |
+| One question | Up to 20 agent turns and 30 tool points. The original harness checks a cumulative 200,000-token allowance after each response. The OpenAI-compatible backend excludes prompt tokens reported as cache reads from this allowance. |
+| Panel and outputs | One episode per question. The adapter writes per-item trajectories and the native breakdown in `official-report.json`. `scores.json` appears after all 64 tasks finish. |
+
+## Training overlap audit
+
+A normalized full-question comparison and a five-word-shingle Jaccard test at 0.8 both returned zero matches for the 128 reserved questions against all 90,447 HotpotQA fullwiki training questions, 28,299 ChartQA training questions, and 871 SimpleDeepSearcher source questions. These checks cover the pinned source questions. Translations, rewrites, shared scientific facts, future synthesized prompts, and pretraining require separate consideration. Recheck the final RL and mining manifests once they exist. [HotpotQA source](https://huggingface.co/datasets/hotpotqa/hotpot_qa/tree/1908d6afbbead072334abe2965f91bd2709910ab/fullwiki) · [ChartQA source](https://github.com/vis-nlp/ChartQA/tree/044eabfc306abfe9340c5741f0093aefc5973d06/ChartQA%20Dataset/train)
+
+## Reproducing the setup
+
+The runner uses Python 3.12 and the OpenAI client for the local endpoint. From the repository root:
+
+```bash
+ENV=private_record/phase1/agent-envs/research
+uv --no-config venv --python python3.12 "$ENV"
+uv --no-config pip install --python "$ENV/bin/python" 'openai==2.15.0'
+"$ENV/bin/python" competition/gemma12b/agents/research.py setup
+private_record/.venv/bin/python competition/gemma12b/agents/research_overlap.py
+```
+
+Setup checks the SHA-256 of each harness module and the dataset, including the released section-recall annotations. The overlap audit stores counts under `private_record/phase1/agenthop-overlap.json`. With the local Gemma endpoint running and `HALO_EVAL_CHECKPOINT_SHA256` set to the served weights' digest, run the following from the same checkout. Substitute the checkpoint's served model name for `$MODEL` and use a distinct output directory for each set of weights.
+
+```bash
+"$ENV/bin/python" competition/gemma12b/agents/research.py run \
+    --model "$MODEL" --base-url http://127.0.0.1:8000/v1 \
+    --output private_record/phase1/runs/base-agents/research
+```

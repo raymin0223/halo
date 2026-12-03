@@ -17,6 +17,8 @@ from fetch import SOURCES, directory
 from panel import OUT, SEED, digest, lines, read_lines
 
 BUDGET = {"aime": 32_768, "mmlu": 32_768, "screenspot": 1_024}
+AGENT_TASK_COUNTS = {"swe": 48, "support": 48, "research": 64, "app": 48}
+AGENT_PRIMARY_METRICS = {"swe": "resolved_rate", "support": "macro_success_at_1", "research": "accuracy", "app": "tgc"}
 
 
 def final_text(decoded):
@@ -88,6 +90,8 @@ def save(path, result):
 def run(args):
     if not re.fullmatch(r"[A-Za-z0-9_-]+", args.name):
         raise ValueError("Use a simple run name")
+    if args.agent_suite and args.panel != "extended":
+        raise ValueError("The four-domain agent suite requires the extended panel.")
     out = OUT / "runs" / f"{args.name}-{args.panel}.json"
     out.parent.mkdir(exist_ok=True)
     with out.with_suffix(".lock").open("a") as lock:
@@ -98,7 +102,6 @@ def run(args):
 def run_locked(args, out):
     import torch
     import transformers
-    from check_data import batches
     from transformers import AutoModelForImageTextToText, AutoProcessor
 
     if not torch.cuda.is_available():
@@ -111,6 +114,8 @@ def run_locked(args, out):
     text_config = transformers.AutoConfig.from_pretrained(path, local_files_only=True).get_text_config()
     protocol = {
         "panel": args.panel,
+        "agent_suite": args.agent_suite,
+        "include_nll": args.include_nll or args.panel == "smoke",
         "questions": digest(lines(rows)),
         "base_revision": SOURCES["model"]["revision"],
         "transformers": transformers.__version__,
@@ -131,7 +136,8 @@ def run_locked(args, out):
         "evaluator": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
     }
     protocol["references"] = hashlib.sha256((OUT / "references.jsonl").read_bytes()).hexdigest()
-    protocol["demonstrations"] = hashlib.sha256((OUT / "sft-provenance.jsonl").read_bytes()).hexdigest()
+    if protocol["include_nll"]:
+        protocol["demonstrations"] = hashlib.sha256((OUT / "sft-provenance.jsonl").read_bytes()).hexdigest()
     model_hash = weights_digest(path)
     if out.exists():
         result = json.loads(out.read_text())
@@ -144,8 +150,9 @@ def run_locked(args, out):
             "protocol": protocol,
             "predictions": {},
             "token_usage": {},
-            "held_out_loss": {},
         }
+        if protocol["include_nll"]:
+            result["held_out_loss"] = {}
     torch.manual_seed(SEED)
     model = AutoModelForImageTextToText.from_pretrained(
         path, local_files_only=True, dtype=torch.bfloat16, device_map={"": "cuda:0"}, attn_implementation="sdpa"
@@ -174,6 +181,10 @@ def run_locked(args, out):
             }
             save(out, result)
             print(f"{len(result['predictions'])}/{len(rows)} {row['id']}", flush=True)
+        if not protocol["include_nll"]:
+            return out
+        from check_data import batches
+
         for meta, batch in batches(processor, "test"):
             if meta["group"] in result["held_out_loss"]:
                 continue
@@ -216,6 +227,23 @@ def compare(before, after):
             )
     for tally in totals.values():
         tally["change_percentage_points"] = round(100 * (tally["after"] - tally["before"]) / tally["n"], 2)
+    summary = {
+        "runs": {
+            label: {"file": path.name, "weights_sha256": run["weights_sha256"]}
+            for label, path, run in (("before", before, a), ("after", after, b))
+        },
+        "protocol": a["protocol"],
+        "generation_accuracy": totals,
+    }
+    if a["protocol"].get("agent_suite"):
+        summary["agent_tasks"] = compare_agents(before, after, a["weights_sha256"], b["weights_sha256"])
+    # Historical reports collected the held-out diagnostic unconditionally.
+    if a["protocol"].get("include_nll", "demonstrations" in a["protocol"]):
+        summary["held_out_assistant_nll"] = compare_nll(a, b)
+    return summary
+
+
+def compare_nll(a, b):
     if hashlib.sha256((OUT / "sft-provenance.jsonl").read_bytes()).hexdigest() != a["protocol"]["demonstrations"]:
         raise ValueError("Held-out demonstrations changed")
     expected = {r["group"] for r in read_lines(OUT / "sft-provenance.jsonl") if r["split"] == "test"}
@@ -238,19 +266,56 @@ def compare(before, after):
         if (source, n) != (other, m):
             raise ValueError("Held-out target spans differ")
         accum[domains[source]].update(tokens=n, before_sum=n * x, after_sum=n * y)
-    nll = {
+    return {
         d: {"tokens": t["tokens"], "before": t["before_sum"] / t["tokens"], "after": t["after_sum"] / t["tokens"]}
         for d, t in sorted(accum.items())
     }
-    return {
-        "runs": {
-            label: {"file": path.name, "weights_sha256": run["weights_sha256"]}
-            for label, path, run in (("before", before, a), ("after", after, b))
-        },
-        "protocol": a["protocol"],
-        "generation_accuracy": totals,
-        "held_out_assistant_nll": nll,
-    }
+
+
+def compare_agents(before, after, before_weights, after_weights):
+    reports = []
+    for path, expected_weights in ((before, before_weights), (after, after_weights)):
+        sidecar = path.with_suffix(".agents") / "summary.json"
+        run = json.loads(sidecar.read_text())
+        if run.get("checkpoint_sha256") != expected_weights:
+            raise ValueError(f"Agent run checkpoint differs from {path.name}")
+        if set(run["domains"]) != set(AGENT_TASK_COUNTS) or not run.get("protocol"):
+            raise ValueError(f"Incomplete four-domain agent report: {sidecar}")
+        reports.append(run)
+    a, b = reports
+    if a["protocol"] != b["protocol"]:
+        raise ValueError("Incompatible agent evaluation protocols")
+    domains = {}
+    for name, size in AGENT_TASK_COUNTS.items():
+        x, y = a["domains"][name], b["domains"][name]
+        xs, ys = x["scores"], y["scores"]
+        if len(xs) != size or xs.keys() != ys.keys():
+            raise ValueError(f"Incomplete or mismatched agent tasks for {name}")
+        if any(v not in (0, 1) for scores in (xs, ys) for v in scores.values()):
+            raise ValueError(f"Invalid task outcome for {name}")
+        xm, ym = x["metrics"], y["metrics"]
+        if xm.keys() != ym.keys() or AGENT_PRIMARY_METRICS[name] not in xm:
+            raise ValueError(f"Missing or mismatched native metrics for {name}")
+        metrics = {}
+        for key, start in xm.items():
+            end = ym[key]
+            if any(not isinstance(v, (int, float)) or not 0 <= v <= 1 for v in (start, end)):
+                raise ValueError(f"Invalid fractional agent metric {name}/{key}")
+            metrics[key] = {
+                "before": start,
+                "after": end,
+                "delta": end - start,
+                "change_percentage_points": round(100 * (end - start), 4),
+            }
+        domains[name] = {
+            "n": size,
+            "before": sum(xs.values()),
+            "after": sum(ys.values()),
+            "gained": sum(ys[k] > v for k, v in xs.items()),
+            "lost": sum(ys[k] < v for k, v in xs.items()),
+            "metrics": metrics,
+        }
+    return {"protocol": a["protocol"], "domains": domains}
 
 
 if __name__ == "__main__":
@@ -260,6 +325,8 @@ if __name__ == "__main__":
     gen.add_argument("--model", type=Path, default=directory("model"))
     gen.add_argument("--name", required=True)
     gen.add_argument("--panel", choices=("extended", "quick", "smoke"), default="extended", help="default: extended")
+    gen.add_argument("--include-nll", action="store_true", help="also score the 16 held-out assistant responses")
+    gen.add_argument("--agent-suite", action="store_true", help=argparse.SUPPRESS)
     report = subs.add_parser("compare")
     report.add_argument("before", type=Path)
     report.add_argument("after", type=Path)

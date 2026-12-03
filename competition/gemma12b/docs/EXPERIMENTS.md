@@ -19,7 +19,7 @@ Each value is the mean negative log-probability of the reference assistant token
 
 ## 2026-12-03 · Extended baseline and SFT comparison
 
-**Status:** Inputs validated. Baseline generation, the 128-row SFT run, and post-SFT evaluation are pending. The comparison will test whether one epoch of mixed-domain SFT improves held-out assistant likelihood and how it affects math, subject knowledge, and mobile UI grounding.
+The initial pilot paired the standalone generation panel with a held-out likelihood diagnostic. The later protocol entry below adds task outcomes. The base run, 128-row SFT run and post-SFT run are pending.
 
 **Model and decoding.** Both evaluations use the base processor and native thinking template from `google/gemma-4-12B-it` at `43c9d014b231474fa7212dbb48a762566c2b255d`. Generate one sampled answer per item on one B200 with BF16 and SDPA. Use `temperature=1.0`, `top_p=0.95`, `top_k=64`, and `do_sample=True`. Derive each item’s seed from the first 64 bits of SHA-256 over `42:<item_id>` so both checkpoints start that item with the same seed.
 
@@ -29,7 +29,7 @@ Each value is the mean negative log-probability of the reference assistant token
 | MMLU-Pro test, 8 per subject across 14 subjects | 112 | 1,205 | 32,768 | 33,973 |
 | ScreenSpot-v2 mobile, 32 text and 32 icon targets | 64 | 327 | 1,024 | 1,351 |
 
-Input lengths were measured with the actual processor over all 206 prompts, including the MMLU-Pro example and ScreenSpot image tokens. The native context window is 262,144 tokens. Each request keeps the entire input and can generate up to its dataset allowance, counting reasoning and final-answer tokens together. The last column describes this panel and grows with longer inputs. Alongside generation, score token-weighted assistant negative log-likelihood on 16 held-out demonstrations, four per domain. Their longest complete sequence is 6,610 tokens.
+Input lengths were measured with the actual processor over all 206 prompts, including the MMLU-Pro example and ScreenSpot image tokens. The native context window is 262,144 tokens. Each request keeps the entire input and can generate up to its dataset allowance, counting reasoning and final-answer tokens together. The last column describes this panel and grows with longer inputs. The optional likelihood diagnostic scores 16 held-out demonstrations, four per domain. Their longest complete sequence is 6,610 tokens.
 
 **ScreenSpot reference.** Liquid AI reports 93.0 on ScreenSpot-v2 Mobile for Gemma 4 12B with reasoning enabled. Google's release benchmark table does not list ScreenSpot-v2. Our paired score uses 64 distinct mobile screenshots and checks whether the predicted point lies inside the labeled box. The Liquid AI figure is an external reference. [Liquid AI benchmark table](https://huggingface.co/LiquidAI/LFM3-VL-2B#evaluation) · [Google model card](https://gemma.ai/models/gemma-4/model-card/#benchmark-results)
 
@@ -48,7 +48,21 @@ The pilot measures how much probability the model assigns to a recorded assistan
 | Research | Four SimpleDeepSearcher reference answers. Provide the question and retrieved summaries. | AgentHop, 64 questions split equally between single- and multi-target. Measure answer accuracy after tool use and record submission rate and token use. |
 | App | Two ToolACE responses after tool results and two AndroidControl next actions from screenshots and prior steps. | AppWorld, 48 dev tasks. Measure Task Goal Completion (TGC) in the environment. |
 
-The four end-to-end benchmarks account for 208 planned tasks. Their harnesses are pending. SWE-bench Verified source data and the AgentHop corpus, graph, and questions are available locally. The original 462-item development plan also includes the 206 active generation questions and 48 planned LiveCodeBench v6 problems. The 16 held-out demonstrations are an additional pilot diagnostic.
+At this point in the pilot the task harnesses were still pending. The following entry records their implementation.
+
+## 2026-12-03 · Environment-scored baseline protocol
+
+The default `eval` command now covers 414 tasks per checkpoint. The 208 agent tasks use the metrics in the table above. The three other benchmarks contribute 206 single-sample questions. NLL is opt-in. Base and post-SFT runs use the same task IDs, serving protocol and frozen τ² user. A paired result requires complete coverage from both checkpoints. The extra 48 LiveCodeBench items would bring the original plan to 462.
+
+Development and blind panels are fixed at SWE 48/48, support 48/48, research 64/64, and app 48/168. The AppWorld counts cover 16/56 whole scenario triplets. The AgentHop panels share no seed, bridge, or target paper. The 208 development tasks provide repeated checkpoint comparisons. The 328 final tasks stay reserved until checkpoint selection finishes. A separate 64-item quick-development split from training sources is still planned.
+
+Two independent preparations produced the same SHA-256 digests for the saved ID manifests. The development digest is `477961ec4999bd9f2a78907cefd352131097e395399e1debd22cfba811d7a727`. The blind digest is `b937fc2573d6faf2f85ad3208cf2251dd329363528efa9cf15afb86efd5bc188`.
+
+Before training, apply the reservations to the final RL manifest. The current checks cover pinned source pools. SWE checked 59,136 SWE-smith candidates, research checked HotpotQA and ChartQA questions, and app checked 10,000 AgentWorldModel tasks. For support, four of 1,982 AReaL RL tasks share a reserved telecom fault configuration; preparation writes the 1,978 eligible IDs to `private_record/phase1/tau2-rl-reservation.json`. Source-pool audits cannot certify the contents of future generated trajectories. [SWE audit](SWE.md) · [τ² audit](../agents/SUPPORT.md) · [AgentHop audit](AGENTHOP.md) · [AppWorld audit](APPWORLD.md)
+
+Candidate decoding uses the Gemma native thinking and tool parsers, a 131,072-token serving window, and 32,768 new tokens per call. Sampling uses temperature 1.0, top-p 0.95 and top-k 64. The episode budgets and setup commands are in the [recipe](../README.md#agent-tasks-in-the-default-extended-run).
+
+Validation used the official AppWorld task evaluator, the τ² simulator and scorer, and the AgentHop tools and scorer. Controlled local responses exercised the adapters. All 48 SWE inputs fit the serving window with the full output allowance. Native SWE patch-test execution requires a Docker daemon, which this node does not expose. The pinned base and one-update checkpoint both served on B200s with the native reasoning and tool parsers. The checkpoint accepted a 32,768-token allowance. A three-turn base-model AppWorld diagnostic exercised two valid app actions and the official evaluator. Evidence is under `private_record/phase1/b200-setup/`. Formal Gemma baseline and post-SFT task scores are pending.
 
 ## Adding an entry
 

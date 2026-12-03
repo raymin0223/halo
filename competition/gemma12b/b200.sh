@@ -21,7 +21,9 @@ recipe=competition/gemma12b
 action=${1:-}
 if (( $# )); then shift; fi
 case "$action" in
-  eval) exec "$runtime/bin/python" "$recipe/evaluate.py" run "$@" ;;
+  eval) exec "$runtime/bin/python" "$recipe/agent_eval.py" eval "$@" ;;
+  prepare-agents) exec "$runtime/bin/python" "$recipe/agent_eval.py" prepare "$@" ;;
+  agent-eval) exec "$runtime/bin/python" "$recipe/agent_eval.py" agents "$@" ;;
   compare) exec "$runtime/bin/python" "$recipe/evaluate.py" compare "$@" ;;
   sft)
     config=$recipe/sft.yaml
@@ -30,5 +32,5 @@ case "$action" in
     export CUDA_DEVICE_MAX_CONNECTIONS=1
     exec "$runtime/bin/python" -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node=4 \
       scripts/training/sft.py "$config" "$@" ;;
-  *) echo "Usage: bash $recipe/b200.sh {eval|sft|compare} [arguments]" >&2; exit 2 ;;
+  *) echo "Usage: bash $recipe/b200.sh {prepare-agents|eval|agent-eval|sft|compare} [arguments]" >&2; exit 2 ;;
 esac
