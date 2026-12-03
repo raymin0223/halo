@@ -11,6 +11,7 @@ from copy import copy
 from functools import partial
 from pathlib import Path
 
+from transformers import TrainerCallback
 from transformers.processing_utils import ProcessorMixin
 
 from competition.gemma12b.sft_batch_order import order_for_four_gpus
@@ -230,7 +231,26 @@ def prepare_thinking_vlm_data(
         },
     )
     training_config.remove_unused_columns = False
-    return ds["train"], ds["test"], None, SelectedTargetCollator(native)
+    gather = (
+        hf_config.model_type == "gemma4_unified"
+        and training_config.per_device_train_batch_size == training_config.per_device_eval_batch_size == 1
+        and parallelism.data_parallel_size == parallelism.world_size
+    )
+    return ds["train"], ds["test"], None, SelectedTargetCollator(native, project_targets_only=gather)
+
+
+class CooldownCheckpoints(TrainerCallback):
+    """Rotate each rolling save after it completes. Retain the cooldown boundary and final save."""
+
+    def on_step_end(self, args, state, control, **kwargs):
+        boundary = state.max_steps - args.lr_scheduler_kwargs["num_decay_steps"]
+        if state.global_step == boundary:
+            control.should_save = True
+        if state.global_step > boundary:
+            # The final save follows the boundary directly with this schedule.
+            control.should_save = state.global_step == state.max_steps
+        args.save_total_limit = 2 if state.global_step == state.max_steps else 1
+        return control
 
 
 def main():
@@ -247,11 +267,19 @@ def main():
 
     # Only this competition entrypoint selects the renderer. Retain Halo's full setup, training and teardown.
     original_data = sft._prepare_vlm_data
+    original_run = sft.run_trainer
+
+    def run_with_checkpoints(trainer, context, **kwargs):
+        if trainer.args.lr_scheduler_type == "warmup_stable_decay" and trainer.args.save_strategy == "steps":
+            trainer.add_callback(CooldownCheckpoints())
+        return original_run(trainer, context, **kwargs)
+
+    sft.run_trainer = run_with_checkpoints
     sft.load_policy_model = load_policy
     try:
         sft.with_distributed_teardown(sft.main)()
     finally:
-        sft.load_policy_model, sft._prepare_vlm_data = load_policy_model, original_data
+        sft.load_policy_model, sft._prepare_vlm_data, sft.run_trainer = load_policy_model, original_data, original_run
 
 
 if __name__ == "__main__":

@@ -128,8 +128,9 @@ def bake_targets(row, *, native):
 class SelectedTargetCollator:
     """Intersect Halo labels with the previously verified generated response spans, checking the actual batch IDs."""
 
-    def __init__(self, native):
+    def __init__(self, native, *, project_targets_only=False):
         self.native = native
+        self.project_targets_only = project_targets_only
 
     def __call__(self, examples):
         batch = self.native(examples)
@@ -149,4 +150,15 @@ class SelectedTargetCollator:
                 previous_end = past
                 indices = positions[first:past]
                 labels[indices] = ids[indices]
+        if self.project_targets_only:
+            if len(examples) != 1:
+                raise ValueError("The gathered Gemma output projection requires a single sequence per rank.")
+            # Hidden states at j-1 predict the supervised token at j. The final extra
+            # position is ignored by the native next-token loss and Halo's shifted metrics.
+            labels = batch["labels"][0]
+            targets = torch.nonzero(labels[1:] != -100).flatten() + 1
+            if not targets.numel() or labels[0] != -100:
+                raise ValueError("Expected generated targets preceded by a prompt.")
+            batch["logits_to_keep"] = torch.cat((targets - 1, targets.new_tensor([len(labels) - 1])))
+            batch["labels"] = torch.cat((labels[:1], labels[targets])).unsqueeze(0)
         return batch

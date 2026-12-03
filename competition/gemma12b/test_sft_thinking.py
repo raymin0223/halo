@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import torch
 from PIL import Image
 from transformers import AutoConfig, AutoProcessor, GenerationConfig
 
@@ -67,6 +68,31 @@ class ThinkingTargets(unittest.TestCase):
         messages[4] = {"role": "assistant", "content": "OK"}
         b = SelectedTargetCollator(self.native)([self.example(messages, [1])])
         self.assertEqual(self.tok.decode(b["labels"][0][b["labels"][0] != -100].tolist()), "<channel|>OK<turn|>")
+
+    def test_gathered_projection_predicts_the_same_tokens(self):
+        messages = [
+            {"role": "user", "content": "Count."},
+            {"role": "assistant", "reasoning": "Count both objects.", "content": "Two."},
+            {"role": "user", "content": "Then add one."},
+            {"role": "assistant", "content": "Three."},
+        ]
+        row = self.example(messages, None)
+        full = SelectedTargetCollator(self.native)([row])
+        gathered = SelectedTargetCollator(self.native, project_targets_only=True)([row])
+        self.assertTrue(torch.equal(full["input_ids"], gathered["input_ids"]))
+        states = torch.randn(full["input_ids"].shape[1], 8, generator=torch.Generator().manual_seed(42))
+        head = torch.nn.Linear(8, 64, bias=False)
+
+        def loss(hidden, labels):
+            labels = torch.where(labels == -100, -100, labels % 64)
+            return torch.nn.functional.cross_entropy(head(hidden)[:-1], labels[0, 1:])
+
+        dense_loss = loss(states, full["labels"])
+        target_loss = loss(states[gathered["logits_to_keep"]], gathered["labels"])
+        torch.testing.assert_close(dense_loss, target_loss)
+        torch.testing.assert_close(
+            torch.autograd.grad(dense_loss, head.weight)[0], torch.autograd.grad(target_loss, head.weight)[0]
+        )
 
     def test_response_limit_and_export(self):
         prompt = [{"role": "user", "content": "Count"}]

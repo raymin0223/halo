@@ -27,7 +27,11 @@ train_sampling_strategy: sequential
 max_steps: 125
 optim: adamw_torch
 learning_rate: 1.0e-5
-lr_scheduler_type: constant_with_warmup
+lr_scheduler_type: warmup_stable_decay
+lr_scheduler_kwargs:
+  num_decay_steps: 13
+  decay_type: linear
+  min_lr_ratio: 0.0
 warmup_steps: 5
 weight_decay: 0.01
 max_grad_norm: 1.0
@@ -37,7 +41,7 @@ output_dir: ./private_record/phase1/checkpoints-main
 eval_strategy: "no"
 save_strategy: steps
 save_steps: 32
-save_total_limit: 2
+save_total_limit: 1
 save_only_model: false
 logging_steps: 1
 report_to: none

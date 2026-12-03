@@ -208,3 +208,19 @@ For future multi-turn RL, the independent SWE-smith and AgentWorldModel training
 ## Adding an entry
 
 Use a dated heading and a distinct run name for each new method or protocol. Record the question being tested, what changed from the preceding run, the checkpoint and data revision, decoding and training settings that changed, and the raw artifact paths. When a run stops early, record its coverage and the reason. When it finishes, add measured results and the decision they informed.
+
+## First common SFT on four B200s
+
+The December 4 run uses the original Gemma 4 12B IT, full-parameter BF16 Halo FSDP2 and one sequence per GPU with eight accumulation microsteps. Each of the 125 optimizer updates sees 32 training sequences. AdamW warms up for five updates at a peak LR of `1e-5`, holds the plateau to update 112, and linearly decays to zero over the last 13 updates. Checkpoints 32, 64 and 96 rotate. The last retained pair is 112 (before the cooldown) and 125. Only checkpoint 125 is passed to the seven-benchmark evaluation on the same 414 development tasks.
+
+| Domain | Sequences | Rendered tokens | Supervised tokens | Longest sequence |
+| --- | ---: | ---: | ---: | ---: |
+| Software | 1,000 | 19,052,833 | 3,646,245 | 32,735 |
+| Support | 1,000 | 10,877,677 | 288,839 | 32,638 |
+| Research | 800 | 4,840,099 | 1,314,903 | 26,674 |
+| App | 1,200 | 5,666,324 | 2,935,271 | 22,468 |
+| **Total** | **4,000** | **40,436,933** | **8,185,258** | **32,735** |
+
+SWE uses 850 SWE-smith and 150 SWE-Gym successful issue trajectories in their published action formats. Support uses 334 airline, 333 retail and 333 telecom correct target turns with prior dialogue as context. Research mixes 250 OpenSeeker, 200 OpenResearcher, 150 SimpleDeepSearcher and 200 SPIQA examples. App and screen use mixes 400 EnvScaler, 200 ALFWorld, 200 WikiTableQuestions and 400 AndroidControl. The EnvScaler success evidence comes from recorded successful mutations and the source agent’s termination signal. The source selection manifests and RL ID reservations are under `private_record/phase1/sft-main-parts/`.
+
+The native output head projects the preceding hidden state for each scored token. The complete prompt remains available to every decoder layer. On real base weights a text and an image sample reproduced the dense projection’s loss within 0.000001 and passed the sampled gradient check. Both the dense and gathered-head four-GPU preflights completed an optimizer update with real training sequences up to 34,013 tokens. The primary run and preflight logs live in `private_record/phase1/jobs/main-sft-dec04/`. [Configuration](../sft-main.yaml) · [Training entry point](../run_main_sft.sh)
