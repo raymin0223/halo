@@ -16,7 +16,7 @@ from tempfile import TemporaryDirectory
 from fetch import SOURCES, directory
 from panel import OUT, SEED, digest, lines, read_lines
 
-BUDGET = {"aime": 32_768, "mmlu": 32_768, "screenspot": 1_024}
+BUDGET = {"aime": 32_768, "mmlu": 32_768, "screenspot": 4_096}
 AGENT_TASK_COUNTS = {"swe": 48, "support": 48, "research": 64, "app": 48}
 AGENT_PRIMARY_METRICS = {"swe": "resolved_rate", "support": "macro_success_at_1", "research": "accuracy", "app": "tgc"}
 
@@ -219,6 +219,8 @@ def compare(before, after):
     if a["protocol"] != b["protocol"]:
         raise ValueError("Incompatible protocols")
     rows = selected(a["protocol"]["panel"])
+    if source := a["protocol"].get("source"):
+        rows = [r for r in rows if r["source"] == source]
     if digest(lines(rows)) != a["protocol"]["questions"]:
         archived = OUT / "panels" / f"{a['protocol']['questions']}.jsonl"
         if not archived.exists() or digest(archived.read_text()) != a["protocol"]["questions"]:

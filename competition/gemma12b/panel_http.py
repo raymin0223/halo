@@ -92,6 +92,12 @@ def run(args):
     if advertised_path != path:
         raise ValueError(f"Served model root {advertised_path} differs from requested checkpoint {path}")
     rows = selected(args.panel)
+    if args.source:
+        if args.agent_suite:
+            raise ValueError("Use a full panel for comparisons with the agent suite.")
+        rows = [row for row in rows if row["source"] == args.source]
+        if not rows:
+            raise ValueError(f"No {args.source} questions in {args.panel}.")
     refs_path = OUT / "references.jsonl"
     refs = {r["id"]: r["answer"] for r in read_lines(refs_path)}
     protocol = {
@@ -116,6 +122,8 @@ def run(args):
         "context_policy": "full processed prompt plus the source generation budget, no truncation",
         "evaluator": digest(Path(__file__).read_text() + Path(__file__).with_name("evaluate.py").read_text()),
     }
+    if args.source:
+        protocol["source"] = args.source
     out = OUT / "runs" / f"{args.name}-{args.panel}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     with out.with_suffix(".lock").open("a") as lock:
@@ -196,6 +204,7 @@ if __name__ == "__main__":
     parser.add_argument("--checkpoint", type=Path, default=directory("model"))
     parser.add_argument("--name", required=True)
     parser.add_argument("--workers", type=int, default=48)
+    parser.add_argument("--source", choices=tuple(BUDGET), help="only generate this benchmark")
     parser.add_argument("--panel", choices=("extended", "quick", "smoke"), default="extended")
     parser.add_argument(
         "--agent-suite", action="store_true", help="include the separately run agent suite in comparisons"
