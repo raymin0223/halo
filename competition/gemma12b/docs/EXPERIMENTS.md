@@ -138,6 +138,22 @@ The frozen Gemma 4 12B IT completed all 414 development tasks at 06:51 UTC on De
 
 The SWE format-only replay uses these archived answers to measure the effect of correcting patch headers. The SWE record also breaks down results by whether retrieval supplied a file later modified by the reference patch. [SWE replay and retrieval analysis](SWE.md#replaying-the-rejected-patches-with-corrected-diff-headers)
 
+#### Elapsed time on the local four-B200 server
+
+The first logged model-server launch was at 13:19:47 KST on December 3. The combined scores for all 414 tasks were saved at 15:51:53, after 2 h 32 min. Model serving, simulation and CPU grading overlapped. These are wall-clock intervals and include queueing and any recovery within an interval.
+
+| Scored configuration | Interval (KST) | Elapsed |
+| --- | --- | ---: |
+| AIME 2026 | 13:22:02–14:04:59 | 42 min 57 s |
+| MMLU-Pro, five-shot | 13:22:02–14:04:05 | 42 min 03 s |
+| ScreenSpot-v2 Mobile, 32K output | 14:11:16–14:18:56 | 7 min 40 s |
+| τ², revised customer instructions | 15:09:27–15:19:17 | 9 min 50 s |
+| AgentHop, including a resume | 13:21:45–14:12:37 | 50 min 52 s |
+| AppWorld, JSON actions | 13:21:46–15:51:41 | 2 h 29 min 55 s |
+| SWE, single diff through official grading | 13:21:47–14:50:52 | 1 h 29 min 05 s |
+
+AIME and MMLU-Pro share a batch. Both elapsed times start at the shared batch lock and end at each dataset's last saved response. ScreenSpot uses its separate 32K run, and τ² uses the revised 48-task run. The SWE header-only replay took a further 40 min 41 s for the 33 previously rejected submissions. The subsequent OpenHands run took 1 h 26 min 07 s from its 17:29:05 launch to the last model-generated patch at 18:55:12. Both recovered Sphinx exports were included in the 48 predictions sealed at 18:55:46. Official grading for these predictions started separately.
+
 ### Published references for AgentHop, SWE-bench Verified and AppWorld
 
 As of December 3, 2026, Google's Gemma 4 release table and 12B IT model card give no scores for these three benchmarks. [Gemma technical report, Table 5](https://arxiv.org/html/2607.02770v2#S2.T5) · [Google model card](https://huggingface.co/google/gemma-4-12B-it)
