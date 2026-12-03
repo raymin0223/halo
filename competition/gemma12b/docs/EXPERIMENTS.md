@@ -18,6 +18,19 @@ On December 3 the participant retained the OpenHands limit of 50 turns for SWE c
 
 The τ² domain counts were 5/10 airline, 12/19 retail and 8/19 telecom. Pooling the tasks gives 52.08%. The SWE count includes the verified Sphinx-9711 pass. The AppWorld count was independently reproduced from all 48 saved final worlds. [SWE verification](SWE.md#why-the-openhands-scores-can-differ) · [AppWorld verification](APPWORLD.md#full-development-results-on-december-3)
 
+### How the baseline changed
+
+The Gemma weights and evaluation IDs stayed fixed across the comparisons below. Candidate decoding used native thinking, temperature 1.0, top-p 0.95 and top-k 64. The selected configuration uses a 262,144-token context and a 32,768-token output allowance per call.
+
+| Benchmark | Observed change | Decision for the SFT comparison |
+| --- | --- | --- |
+| ScreenSpot-v2 Mobile | 49/64 at 1,024 output tokens, 53/64 at 4,096, and 57/64 at 32,768. The shortest run hit the cap on 13 items. | Use 32,768 output tokens on the same 64 targets. |
+| τ²-bench | After the simulated customer was instructed to wait for the agent after approving a change, pooled successes rose from 17/48 to 25/48. The domain mean rose from 32.98% to 51.75%. | Retain the revised instructions and the frozen greedy customer. |
+| SWE-bench Verified | Single-response patches solved 4/48. Correcting diff headers in those same outputs raised the count to 11/48. OpenHands scored 15/48 on the first grading pass and 16/48 after verifying Sphinx-9711. | Use one OpenHands trajectory of up to 50 turns. In the separate 11-issue rerun, the same two issues passed at turn 50 and at the end of the 100-turn allowance. |
+| AppWorld | The 100-call JSON agent solved 1/48. The 50-step Python ReAct agent solved 28/48, retaining the original win and gaining 27. | Use the worked prompt and persistent Python interpreter. This run changed the prompt, action format and step limit together. |
+
+To trace the table back to individual outcomes, start in `private_record/phase1/runs/`. The standalone scores are in `base-5shot-b200-32k-confirmation-extended.summary.json`. The sibling `.agents/` directory holds the τ² and AgentHop scores in `support/scores.json` and `research/scores.json`. The selected SWE results are in `base-openhands50-extended.agents/swe/adjudicated-scores.json` and the selected AppWorld results in `base-appworld-react50/scores.json`.
+
 ## 2026-12-03 · Training and evaluation smoke test
 
 Completed on the NHN B200 node. Halo ran one full-parameter BF16 update across four GPUs on eight training rows with warm-up disabled. The reported training loss was 2.265. The base and one-step checkpoints then ran on one B200 each. Each generated one MMLU-Pro answer and one ScreenSpot-v2 answer with greedy decoding and an eight-token output limit. Neither checkpoint produced a correct final answer on either item. Both scored all 16 held-out demonstrations. This run verified training, checkpoint loading, multimodal generation, and scoring.

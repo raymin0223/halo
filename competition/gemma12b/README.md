@@ -2,7 +2,7 @@
 
 Run from the root of the Halo checkout. The pinned base is `google/gemma-4-12B-it` at `43c9d014b231474fa7212dbb48a762566c2b255d`. The checkpoint, prepared data, original planning notes, and experiment outputs live under the Git-ignored `private_record/` directory. The commands use the persistent NHN filesystem. A new machine needs access to that directory and a compatible Python and GPU runtime.
 
-The [experiment journal](docs/EXPERIMENTS.md) records protocol changes, run status, and measured results in English.
+The experiment journal records the selected results for all 414 pre-SFT development tasks and the settings to reuse after training. [Baseline scorecard](docs/EXPERIMENTS.md#selected-pre-sft-development-baseline) · [Protocol changes and their measured effects](docs/EXPERIMENTS.md#how-the-baseline-changed)
 
 ## Compare before and after SFT
 
@@ -47,9 +47,11 @@ The scorer reads a separate reference file. An absent or malformed final answer 
 | [SWE-bench Verified](docs/SWE.md) | 48 test issues | 48 other test issues | Fraction of final Git patches resolving the issue under the official tests | One OpenHands episode, up to 50 iterations and four hours per issue |
 | [τ²-bench text](agents/SUPPORT.md) | 48 test tasks | 48 other test tasks | Unweighted mean of airline, retail and telecom success rates | One trial, up to 200 orchestration steps or 10 errors |
 | [AgentHop](docs/AGENTHOP.md) | 64 questions | 64 other questions | Correct submitted answers / all questions, plus submission rate and generated tokens | 20 turns, 30 tool points, 200,000 cumulative input + output tokens |
-| [AppWorld](docs/APPWORLD.md) | 48 dev tasks | 168 test_normal tasks | Task Goal Completion from official environment tests | 100 model calls, one simulated API action per call |
+| [AppWorld](docs/APPWORLD.md) | 48 dev tasks | 168 test_normal tasks | Task Goal Completion from official environment tests | Extended runner uses 100 JSON calls. Selected baseline uses the separate Python ReAct launcher with up to 50 steps. |
 
 Each candidate gets one trial, the native 262,144-token input-plus-output window per call, up to 32,768 new tokens including reasoning, and Gemma thinking with temperature 1.0, top-p 0.95 and top-k 64. The seed is 42 or is derived from 42 for a task/turn as documented by its adapter. The τ² user always uses the original base-model weights and greedy decoding.
+
+For the selected AppWorld result, use `bash "$RUN" app-react --name base-appworld-react50 --stage full`. To evaluate the SFT checkpoint, give that run its own name and pass `--model private_record/phase1/checkpoints/checkpoint-16`. Read `scores.json` in the corresponding ReAct run directory. [AppWorld protocol and recorded results](docs/APPWORLD.md#running-the-paired-python-react-evaluation)
 
 From an existing prepared pilot checkout, install the domain environments with `bash competition/gemma12b/agents/setup_agents.sh`. To rebuild the ID reservations alone, run `bash "$RUN" prepare-agents`. The manifests live in `private_record/phase1/agent-panels/{compare,blind_final}.json`. Only the development panel runs in the default command. The separate 64-item training-domain quick-development panel and 48 LiveCodeBench problems in the original proposal are pending.
 
