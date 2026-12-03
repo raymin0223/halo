@@ -64,7 +64,22 @@ mkdir -m 0700 /run/halo-original
 cp -R --no-preserve=ownership /testbed/.git /run/halo-original/git
 git --git-dir=/run/halo-original/git --work-tree=/testbed config core.hooksPath /dev/null
 """
-GIT = ["git", "-c", "safe.directory=/testbed", "--git-dir=/run/halo-original/git", "--work-tree=/testbed"]
+TRUSTED_GIT = "/run/halo-original/git"
+GIT = ["git", "-c", "safe.directory=/testbed", f"--git-dir={TRUSTED_GIT}", "--work-tree=/testbed"]
+DIFF = ["diff", "--cached", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-renames"]
+# A disposable Git directory applies the highest-priority attributes without changing
+# the snapshot or worktree. Both renders read the same index, objects and original commit.
+BINARY_DIFF = r"""
+original=$1
+shift
+scratch=$(mktemp -d "$(dirname "$original")/binary.XXXXXXXX")
+trap 'rm -rf -- "$scratch"' EXIT
+git init --bare -q "$scratch"
+printf '%s\n' '* -diff' > "$scratch/info/attributes"
+export GIT_INDEX_FILE="$original/index" GIT_OBJECT_DIRECTORY="$original/objects"
+base=$(git --git-dir="$original" rev-parse HEAD)
+git -c safe.directory="$PWD" --git-dir="$scratch" --work-tree="$PWD" "$@" "$base" --
+"""
 
 
 def _ssh():
@@ -275,19 +290,32 @@ class Workspace:
 
     def patch(self) -> str:
         self._stage()
-        return self._git(
-            [
-                "diff",
-                "--cached",
-                "--binary",
-                "--full-index",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-renames",
-                "HEAD",
-                "--",
-            ]
-        ).decode()
+        raw = self._git([*DIFF, "HEAD", "--"])
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            pass
+
+        # Git's binary heuristic can classify compressed inventories and legacy text as
+        # text. JSON requires UTF-8, so request Git's reversible binary representation
+        # for those file sections while preserving every already-UTF-8 section verbatim.
+        rc, binary = self._exec(
+            ["/bin/bash", "-eu", "-c", BINARY_DIFF, "binary-diff", TRUSTED_GIT, *DIFF], "0:0", 16 * 1024 * 1024
+        )
+        if rc:
+            raise RuntimeError(f"Could not generate a native binary patch: {binary[:2000]!r}")
+        result = []
+        boundary = rb"(?m)(?=^diff --git )"
+        for plain, forced in zip(re.split(boundary, raw), re.split(boundary, binary), strict=True):
+            if plain.partition(b"\n")[0] != forced.partition(b"\n")[0]:
+                raise RuntimeError("Git binary and ordinary patch paths differ")
+            try:
+                result.append(plain.decode("utf-8"))
+            except UnicodeDecodeError:
+                if b"\nGIT binary patch\n" not in forced:
+                    raise RuntimeError("Git did not produce a binary patch for non-UTF-8 content") from None
+                result.append(forced.decode("utf-8"))
+        return "".join(result)
 
     def changed_files(self) -> list[str]:
         self._stage()

@@ -31,6 +31,14 @@ python competition/gemma12b/agents/swe_openhands_report.py \
 
 The comparison reports official passes, gains and losses relative to the 11 format-corrected baseline resolutions, and how often the agent read a reference file and solved the issue among the 28 tasks whose original BM25 context omitted all reference files. These retrospective labels are read only after generation.
 
+### Sphinx patch export in the base run
+
+The original exporter stopped on `sphinx-doc__sphinx-8595` after the model finished its 50 turns. Git had included non-UTF-8 bytes from a generated `docs/repro/objects.inv` file in a text hunk. To recover the submission, we replayed the 29 terminal calls recorded in that episode in its pinned image. All exit codes matched. The recovery used no additional model calls.
+
+The replay produced 28 files. Applying the raw replay diff and applying the UTF-8-safe Git binary patch produced the same Git tree, `5aa3850f80c4b5fe12d3d62558deaa1138ecdf84`. The original container had already been released, so generated build metadata may differ from that first container. The recovery evidence is in `private_record/phase1/jobs/base-openhands50/patch-export-sphinx-doc__sphinx-8595/verification.json`.
+
+The workspace exporter now asks Git to encode any non-UTF-8 file hunk as a reversible binary patch. It keeps the original UTF-8 hunks verbatim. In the pinned Sphinx image, the updated exporter produced the same 536,718-byte patch as the recovery. Applying it reproduced the tree above. The verification is in `permanent-export-regression.json` alongside the recovery evidence. The historical run retains its original exporter fingerprint.
+
 ## Original BM25 development panel and decoding
 
 The development panel contains 48 issues covering ten repositories. An additional 48 distinct issues are reserved for final evaluation. The training source, benchmark, and retrieval revisions are pinned in [sources.json](../sources.json). The source label “27K” describes the upstream retrieval configuration. The measurements below use the actual Gemma processor and the native thinking template over the complete local development prompts, including the issue text and formatting instructions.
