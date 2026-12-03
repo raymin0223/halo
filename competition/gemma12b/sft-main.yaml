@@ -1,0 +1,45 @@
+# First common SFT. Data preparation writes the final mixed train/test DatasetDict here.
+model_name_or_path: ./private_record/models/gemma-4-12B-it
+dataset:
+  - ./private_record/phase1/sft-main
+conversation_field: messages
+tools_field: tools
+images_field: images
+assistant_message_template: "<|turn>model\n"
+train_on_completions_only: true
+# Admission ceiling for dynamic batches. Measure training memory at the selected row lengths.
+max_length: 262144
+packing: false
+padding_free: false
+attn_implementation: sdpa
+use_liger_kernel: false
+loss_type: nll
+use_peft: false
+bf16: true
+fsdp_reshard_after_forward: true
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 8
+train_sampling_strategy: sequential
+max_steps: 125
+optim: adamw_torch
+learning_rate: 1.0e-5
+lr_scheduler_type: constant_with_warmup
+warmup_steps: 5
+weight_decay: 0.01
+max_grad_norm: 1.0
+seed: 42
+data_seed: 42
+output_dir: ./private_record/phase1/checkpoints-main
+eval_strategy: "no"
+save_strategy: steps
+save_steps: 32
+save_total_limit: 2
+save_only_model: false
+logging_steps: 1
+report_to: none
+push_to_hub: false
+remove_unused_columns: false

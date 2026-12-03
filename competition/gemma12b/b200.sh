@@ -29,12 +29,20 @@ case "$action" in
   swe-openhands) exec "$runtime/bin/python" "$recipe/agent_eval.py" agents --domains swe "$@" ;;
   app-react) exec "$runtime/bin/python" "$recipe/app_react_eval.py" "$@" ;;
   compare) exec "$runtime/bin/python" "$recipe/evaluate.py" compare "$@" ;;
-  sft)
-    config=$recipe/sft.yaml
+  sft|sft-main)
+    if [[ $action == sft-main ]]; then
+      config=$recipe/sft-main.yaml
+    else
+      config=$recipe/sft.yaml
+    fi
     if [[ ${1:-} == *.yaml ]]; then config=$1; shift; fi
+    entrypoint=scripts/training/sft.py
+    if [[ $action == sft-main || $config -ef $recipe/sft-main.yaml ]]; then
+      entrypoint=$recipe/sft_thinking.py
+    fi
     export HALO_DATASET_NUM_PROC="${HALO_DATASET_NUM_PROC:-8}"
     export CUDA_DEVICE_MAX_CONNECTIONS=1
     exec "$runtime/bin/python" -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node=4 \
-      scripts/training/sft.py "$config" "$@" ;;
-  *) echo "Usage: bash $recipe/b200.sh {prepare-agents|eval|agent-eval|swe-openhands|app-react|collect|progress|sft|compare} [arguments]" >&2; exit 2 ;;
+      "$entrypoint" "$config" "$@" ;;
+  *) echo "Usage: bash $recipe/b200.sh {prepare-agents|eval|agent-eval|swe-openhands|app-react|collect|progress|sft|sft-main|compare} [arguments]" >&2; exit 2 ;;
 esac

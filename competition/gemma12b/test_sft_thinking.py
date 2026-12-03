@@ -1,0 +1,89 @@
+"""CPU regression checks for the pinned local Gemma processor, generated-token masks and export template."""
+
+import hashlib
+import tempfile
+import unittest
+from pathlib import Path
+
+from PIL import Image
+from transformers import AutoConfig, AutoProcessor, GenerationConfig
+
+from competition.gemma12b.sft_targets import SelectedTargetCollator, bake_targets
+from competition.gemma12b.sft_thinking import TEMPLATE_SHA256, target_collator, training_processor
+from halo.data.pipeline.vlm_rows import build_vlm_row_processor
+
+
+class ThinkingTargets(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        snapshot = Path(__file__).resolve().parents[2] / "private_record/models/gemma-4-12B-it"
+        if not snapshot.is_dir():
+            raise unittest.SkipTest("Download the pinned competition Gemma processor to run this CPU check.")
+        cls.original = AutoProcessor.from_pretrained(snapshot, local_files_only=True)
+        cls.renderer = training_processor(cls.original)
+        cls.tok = cls.original.tokenizer
+        cls.native = target_collator(
+            cls.renderer,
+            cls.tok,
+            262_144,
+            AutoConfig.from_pretrained(snapshot, local_files_only=True),
+            GenerationConfig.from_pretrained(snapshot, local_files_only=True),
+        )
+        cls.row = staticmethod(build_vlm_row_processor("messages", images_field="images"))
+
+    def example(self, messages, targets, image=False):
+        row = self.row({"messages": messages, "images": [Image.new("RGB", (64, 64))] if image else []})
+        row["supervised_assistant_turns"] = targets
+        return {**row, **bake_targets(row, native=self.native)}
+
+    def test_parallel_tools_and_image(self):
+        calls = [
+            {"id": name, "type": "function", "function": {"name": name, "arguments": {}}} for name in ("one", "two")
+        ]
+        messages = [
+            {"role": "user", "content": "Read both."},
+            {
+                "role": "assistant",
+                "tool_calls": calls,
+                "content": "<think>check both</think>",
+                "reasoning": "check both",
+            },
+            *[{"role": "tool", "tool_call_id": name, "content": "hidden observation"} for name in ("one", "two")],
+            {"role": "assistant", "content": "<think>old reason</think>OK"},
+            {"role": "user", "content": "Then?"},
+            {"role": "assistant", "thinking": "new reason", "content": "Yes"},
+        ]
+        batch = SelectedTargetCollator(self.native)(
+            [self.example(messages, [0], image=True), self.example(messages, [1]), self.example(messages, [2])]
+        )
+        texts = [self.tok.decode(row[row != -100].tolist()) for row in batch["labels"]]
+        self.assertEqual(
+            texts[0],
+            "<|channel>thought\ncheck both\n<channel|><|tool_call>call:one{}<tool_call|><|tool_call>call:two{}<tool_call|><|tool_response>",
+        )
+        self.assertEqual(texts[1], "old reason\n<channel|>OK<turn|>")
+        self.assertEqual(texts[2], "<|channel>thought\nnew reason\n<channel|>Yes<turn|>")
+        self.assertIn("image_position_ids", batch)
+        messages[4] = {"role": "assistant", "content": "OK"}
+        b = SelectedTargetCollator(self.native)([self.example(messages, [1])])
+        self.assertEqual(self.tok.decode(b["labels"][0][b["labels"][0] != -100].tolist()), "<channel|>OK<turn|>")
+
+    def test_response_limit_and_export(self):
+        prompt = [{"role": "user", "content": "Count"}]
+        for length in (32768, 32769):
+            row = prompt + [{"role": "assistant", "content": " ".join(["X"] * (length - 1))}]
+            if length == 32769:
+                with self.assertRaisesRegex(ValueError, "32769 response tokens"):
+                    self.example(row, None)
+            else:
+                batch = SelectedTargetCollator(self.native)([self.example(row, None)])
+                self.assertEqual(int((batch["labels"] != -100).sum()), length)
+        with tempfile.TemporaryDirectory() as output:
+            self.original.save_pretrained(output)
+            self.assertEqual(
+                hashlib.sha256((Path(output) / "chat_template.jinja").read_bytes()).hexdigest(), TEMPLATE_SHA256
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
