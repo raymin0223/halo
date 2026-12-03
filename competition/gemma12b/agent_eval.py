@@ -89,6 +89,7 @@ def protocol(compare, blind, base_hash):
             "model": "google/gemma-4-12B-it",
             "weights_sha256": base_hash,
             "temperature": 0.0,
+            "customer_guidelines_addition": support.CUSTOMER_GUIDELINES_ADDITION,
         },
         "serving_versions": json.loads(serving),
         "gpus_and_drivers": hardware[:4],
@@ -143,15 +144,24 @@ def server(checkpoint, model, port, devices, logfile, *, images):
                     proc.wait()
 
 
-def complete(out, key, rows, model_hash):
+def complete(out, key, rows, metadata):
     path = out / key / "scores.json"
     if not path.exists():
         return None
     provenance_path = path.parent / ("support-protocol.json" if key == "support" else "protocol.json")
     provenance = json.loads(provenance_path.read_text())
     field = {"swe": "weights_sha256", "research": "checkpoint"}.get(key, "checkpoint_sha256")
-    if provenance[field] != model_hash:
+    if provenance[field] != metadata["checkpoint_sha256"]:
         raise ValueError(f"Domain results in {path} came from different weights")
+    if key == "support":
+        protocol = metadata["protocol"]
+        expected_instructions = protocol["user_simulator"].get("customer_guidelines_addition")
+        if (
+            provenance["runner_sha"] != protocol["implementations"]["support.py"]
+            or provenance["panel_digest"] != support.sha(rows)
+            or provenance.get("customer_guidelines_addition") != expected_instructions
+        ):
+            raise ValueError(f"Support scores in {path} used different tasks, runner, or customer instructions")
     result = json.loads(path.read_text())
     if set(result["scores"]) != {r["id"] for r in rows} or any(v not in (0, 1) for v in result["scores"].values()):
         raise ValueError(f"Incomplete or invalid task scores in {path}")
@@ -183,11 +193,7 @@ def progress(name):
 
 
 def collect(out, compare, metadata, errors):
-    results = {
-        key: result
-        for key in DOMAINS
-        if (result := complete(out, key, compare[key], metadata["checkpoint_sha256"])) is not None
-    }
+    results = {key: result for key in DOMAINS if (result := complete(out, key, compare[key], metadata)) is not None}
     status = {"completed": list(results), "pending": sorted(DOMAINS.keys() - results.keys()), "errors": errors}
     save(out / "status.json", status)
     if results.keys() == DOMAINS.keys():
@@ -203,18 +209,27 @@ def batched(args, *, with_panel=False):
         compare, blind = prepare()
         checkpoint_hash = weights_digest(args.model)
         base = directory("model").resolve()
-        base_hash = checkpoint_hash if args.model == base else weights_digest(base)
-        metadata = {"checkpoint_sha256": checkpoint_hash, "protocol": protocol(compare, blind, base_hash)}
         identity = out / "protocol.json"
-        if identity.exists():
-            prior = json.loads(identity.read_text())
-            # Older manifests included the reporting CLI alongside the model-facing adapters.
-            recorded = prior["protocol"]["implementations"].pop(Path(__file__).name, None)
-            if prior != metadata:
-                raise ValueError(f"Checkpoint or protocol changed. Choose a new run name for {out}.")
-            if recorded:
-                save(out / "initial-collector.json", {"sha256": recorded})
-        save(identity, metadata)
+        if args.action == "collect" and identity.exists():
+            # Reporting an existing run must use the model-facing protocol that produced it.
+            metadata = json.loads(identity.read_text())
+            if metadata["checkpoint_sha256"] != checkpoint_hash:
+                raise ValueError(f"Checkpoint differs from the recorded run in {out}")
+            for role, panels in (("compare", compare), ("blind_final", blind)):
+                if metadata["protocol"][role] != {k: digest(lines(v)) for k, v in panels.items()}:
+                    raise ValueError(f"The {role} tasks differ from the recorded run in {out}")
+        else:
+            base_hash = checkpoint_hash if args.model == base else weights_digest(base)
+            metadata = {"checkpoint_sha256": checkpoint_hash, "protocol": protocol(compare, blind, base_hash)}
+            if identity.exists():
+                prior = json.loads(identity.read_text())
+                # Older manifests included the reporting CLI alongside the model-facing adapters.
+                recorded = prior["protocol"]["implementations"].pop(Path(__file__).name, None)
+                if prior != metadata:
+                    raise ValueError(f"Checkpoint or protocol changed. Choose a new run name for {out}.")
+                if recorded:
+                    save(out / "initial-collector.json", {"sha256": recorded})
+            save(identity, metadata)
         previous = out / "status.json"
         errors = json.loads(previous.read_text())["errors"] if previous.exists() else {}
         status = collect(out, compare, metadata, errors)

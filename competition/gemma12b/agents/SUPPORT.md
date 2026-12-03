@@ -10,6 +10,8 @@ bash competition/gemma12b/agents/setup_support.sh
 
 The candidate and user simulator each require a local OpenAI-compatible chat endpoint with native Gemma thinking and tool calls. The base run used the native 262,144-token context for both participants. The runner verifies the served models and records their context windows. Serve the frozen original Gemma 4 12B IT (revision `43c9d014b231474fa7212dbb48a762566c2b255d`) for the user in both evaluations. On the base run both participants used `gemma-base` at `http://127.0.0.1:18760/v1`. On a fine-tuned run the user continues to use the frozen base endpoint. The local simulator choice affects absolute scores. The upstream release defaults to GPT-4.1 for the user. Select a new run directory whenever changing participants, runtime, or decoding.
 
+The default for all three domains appends the two sentences from the [airline 30 experiment](#airline-30-with-revised-customer-instructions) to the frozen customer's system guidelines, ahead of the task-specific scenario. This applies to both the base and fine-tuned evaluations, including telecom's tool-enabled customer. Each run records the added text in `support-protocol.json`. Use a separate output directory for the original and revised customer protocols.
+
 ```bash
 export HALO_TAU2_USER_MODEL=gemma-base
 export HALO_TAU2_USER_BASE_URL=http://127.0.0.1:18760/v1
@@ -64,3 +66,19 @@ We reran development task `airline/30` once from the initial state. The only pro
 | Final database match / official reward | 0 / 0 | 1 / 1 |
 
 The agent told the customer the refund was $207. The simulator credited $414 for two passengers, or $207 per person. This task has no required communication checks and its official score does not capture that discrepancy. Sierra's separate action diagnostic also recorded an argument mismatch because the agent included extra fields in each flight object. The tool accepted the call and produced the expected database state. This one-task result is recorded separately from the 48-task baseline. The run script, protocol and full transcript are in `private_record/phase1/runs/tau2-airline-30-confirmation/`.
+
+### Full development rerun with the default customer instructions
+
+On December 3, 2026, all 48 original development IDs ran from fresh environments with the revised customer instructions. Each task contributed one new trial, including airline 30. The tasks, both checkpoints, sampling settings, harness revision, seed 42, output budget and worker count matched the original run. Both models ran locally on the four B200s.
+
+| Domain | Original customer | Revised customer | Failure to success | Success to failure |
+| --- | ---: | ---: | ---: | ---: |
+| Airline | 2/10 (20.00%) | 5/10 (50.00%) | 3 | 0 |
+| Retail | 7/19 (36.84%) | 12/19 (63.16%) | 6 | 1 |
+| Telecom | 8/19 (42.11%) | 8/19 (42.11%) | 2 | 2 |
+| All tasks pooled | 17/48 (35.42%) | 25/48 (52.08%) | 11 | 3 |
+| Equal-weight domain mean | 32.98% | 51.75% | | |
+
+Of the 13 tasks previously cut short at approval, 12 revised conversations ended with a farewell and one with a transfer. Eight of those tasks passed (2/3 airline and 6/10 retail). The remaining five missed the expected database state. For example, the retail 18 agent processed a return when the task required an exchange. All 48 revised trials ended on a customer message. The assistant sampled one trajectory per task, so the measured effect includes variation in its actions.
+
+The new baseline for comparisons with fine-tuned checkpoints is `base-5shot-b200-32k-confirmation`. Full transcripts, the customer instructions, native scores and paired task outcomes are under `private_record/phase1/runs/base-5shot-b200-32k-confirmation-extended.agents/support/`.

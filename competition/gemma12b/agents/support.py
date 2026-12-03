@@ -24,6 +24,10 @@ AREAL_REV = "86971dc03da6e7c1a7933295e05b84aab8215386"
 RL_SHA = "f7cd4c53c279819cf7c96da3986295f94bd613c0ee078715e8ac6238ad1e5cfb"
 COUNTS = {"airline": 10, "retail": 19, "telecom": 19}
 MAX_TOKENS = 32_768
+CUSTOMER_GUIDELINES_ADDITION = (
+    "When the agent asks you to approve a change, give your decision and wait for the agent’s next message. "
+    "End the conversation only after the agent tells you what happened and your request has been resolved."
+)
 
 
 def sha(value):
@@ -218,7 +222,18 @@ def run(args):
     os.environ["PYTHON_DOTENV_DISABLED"] = "1"
     os.environ["TAU2_DATA_DIR"] = str(UPSTREAM / "data")
     os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
+    from tau2.registry import registry
     from tau2.run import get_tasks, run_task
+    from tau2.user.user_simulator import UserSimulator
+
+    class ConfirmationUser(UserSimulator):
+        @property
+        def global_simulation_guidelines(self):
+            return super().global_simulation_guidelines + "\n\n" + CUSTOMER_GUIDELINES_ADDITION
+
+    customer_id = "halo_confirmation_user"
+    if customer_id not in registry.get_users():
+        registry.register_user(ConfirmationUser, name=customer_id)
 
     rows, _ = prepare()
     base_url = args.base_url.rstrip("/")
@@ -248,6 +263,7 @@ def run(args):
         "simulator": model_identity(user_url, user_model),
         "checkpoint_sha256": os.environ["HALO_EVAL_CHECKPOINT_SHA256"],
         "simulator_base_revision": "43c9d014b231474fa7212dbb48a762566c2b255d",
+        "customer_guidelines_addition": CUSTOMER_GUIDELINES_ADDITION,
         "llm_args": settings,
         "workers": args.workers,
         "max_steps": 200,
@@ -270,7 +286,7 @@ def run(args):
                     domain=domain,
                     task=task,
                     agent="llm_agent",
-                    user="user_simulator",
+                    user=customer_id,
                     llm_agent=f"openai/{args.model}",
                     llm_args_agent=dict(settings["agent"]),
                     llm_user=f"openai/{user_model}",

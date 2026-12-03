@@ -116,6 +116,12 @@ Google publishes individual τ² domain scores. The Google mean above is calcula
 
 All 64 fresh ScreenSpot rollouts completed. The 32,768-token run scored 57/64 (89.06%) and the 4,096-token run scored 53/64 (82.81%). Both had zero capped responses. With the higher allowance, two replies exceeded 4,096 tokens and the longest reached 7,908 tokens. The same 64 target IDs, per-item seeds and prompt token counts were verified. 5 previous errors became correct and 1 previous correct answers became errors across these single sampled runs. The full report is `private_record/phase1/runs/base-5shot-b200-32k-extended.summary.json`.
 
+## 2026-12-03 · Customer confirmation in the τ² development baseline
+
+Run `base-5shot-b200-32k-confirmation` uses a frozen local Gemma 4 12B IT customer that waits after approving a change. All 48 τ² development tasks ran again from the initial state, including airline 30. The checkpoint, task IDs, harness revision, 16 workers, seed, sampling and token limits match the preceding run. One independently scored trial per task yielded 5/10 airline, 12/19 retail and 8/19 telecom. The equal-weight mean rose from 32.98% to **51.75%**, and pooled success rose from 17/48 to **25/48**. Replaying the archived conversations offline reproduced all 48 native rewards and their component scores.
+
+Use this customer protocol for paired base and SFT evaluations. The original 48-task results and the one-task pilot remain in their own run directories. Per-task scores and paired changes are under `private_record/phase1/runs/base-5shot-b200-32k-confirmation-extended.agents/support/`. [Customer settings and paired results](../agents/SUPPORT.md#full-development-rerun-with-the-default-customer-instructions)
+
 ## Adding an entry
 
 Use a dated heading and a distinct run name for each new method or protocol. Record the question being tested, what changed from the preceding run, the checkpoint and data revision, decoding and training settings that changed, and the raw artifact paths. When a run stops early, record its coverage and the reason. When it finishes, add measured results and the decision they informed.
