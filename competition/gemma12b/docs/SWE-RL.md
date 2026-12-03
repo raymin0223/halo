@@ -1,0 +1,54 @@
+# Gemma 12B SWE specialist RL
+
+Start from the final three-epoch SFT checkpoint at update 600 after reviewing its seven-benchmark development report. The paired SWE baseline is 16/48 on SWE-bench Verified. The first specialist budget is **75 attempted rounds, eight distinct issues per round and eight independently sampled patches per issue**. This allows up to 4,800 trajectories and 75 optimizer updates. A round with no mixed valid groups consumes its sample budget and advances neither optimizer nor scheduler. [Paired evaluation](SWE.md) · [SFT and evaluation workflow](../run_main_sft.sh)
+
+## Training data
+
+| Source | Preliminary pool | Fixture |
+| --- | ---: | --- |
+| SWE-smith | 2,978 of 3,000 reserved issues with a nonempty instruction and both required test lists | A pinned repository image and the issue-specific revision. The full reservation spans 145 images. |
+| SWE-Gym | 2,134 candidate issue groups after exact exclusions | A pinned per-issue image, base commit, test patch and the Gym harness version. |
+
+Pool eligible ordinary maintenance tasks across sources, deduplicate them, then sample eight distinct issue IDs uniformly per round. Record the sampling seed and realized source mix. Keep all eligible test-list sizes. The Smith reservation is in `private_record/phase1/sft-6400-parts/software-rl-reservation.json`. Keep the instruction and buggy checkout visible to the model. Keep gold patches, grading tests and verdicts in the grader. [Pinned Smith data](https://huggingface.co/datasets/SWE-bench/SWE-smith/tree/ea6d7173829c7ec8fa16c22055699ff2e9188091) · [SWE-Gym environments](https://github.com/SWE-Gym/SWE-Gym#reproducing-results)
+
+Before sampling, freeze an admitted manifest. Compare issue IDs, normalized and near-duplicate instructions, and equivalent edits where available against the 6,400 SFT examples, their held-out and pilot records, the reserved evaluation splits, and the other source. Check fixtures with an unmodified buggy checkout and a known fix. Record exclusions and their reasons. The two counts above precede final deduplication, scope review and executable checks. Some Gym demonstrations lack the upstream issue or patch ID, so retain the text-based match evidence.
+
+## Rollout and optimizer
+
+| Setting | First run |
+| --- | --- |
+| Agent | OpenHands with the evaluated read and shell tools. One independently seeded trajectory and clean writable checkout per attempt. Export its final Git diff at finish or the 50-iteration cap. |
+| Generation | Native Gemma thinking on, temperature 1.0, top-p 0.95, top-k 64. Context 262,144 including up to 32,768 generated tokens **per model call**. |
+| Reward collection | Grade each final patch once logically. Development tests run by the agent during an episode are available as observations. The hidden grading result arrives after the trajectory closes. |
+| On-policy update | Freeze one policy until all 64 attempts complete or receive an infrastructure disposition. Keep valid attempts from issues with both raw 0 and raw 1. Drop tied groups without refill. Compute mean-centered advantages within each kept issue, without dividing by standard deviation. Perform one optimizer update and immediately sync the rollout policy. |
+| Halo settings | `num_generations=8`, `num_iterations=1`, `steps_per_generation=gradient_accumulation_steps`, `sync_weights_every_n_steps=1`, `enable_prefetch=false`, `loss_type=dapo`, `scale_rewards=none`, `beta=0`, `epsilon=0.20`, `epsilon_high=0.28`. With aligned behavior/training log-probabilities and one fresh update, clipping has little opportunity to engage. |
+| Batch accounting | With four data-parallel training ranks, microbatch 1 and 16 accumulation steps collect 64 nominal trajectories, two complete eight-attempt groups per rank. Adjust accumulation for the actual training rank count. Hold the denominator and gradient accounting to the retained valid assistant tokens. |
+
+Record policy version, issue, attempt, seed and fixture digest. Preserve the engine's actual prompt IDs, generated token IDs and behavior log-probabilities for each call. Train only on sampled assistant tokens. A per-rollout grading ID prevents eight predictions for the same issue overwriting one another. [Halo group constraints](../../../halo/trainers/grpo/environmental/environmental_rules.py) · [Halo environmental GRPO](../../../agent-docs/training-methods/async-grpo/README.md)
+
+## Test order and binary reward
+
+1. Give one CPU worker the final patch and a clean fixture. Reuse a verdict only for a byte-identical patch on the same issue, source revision, image digest, tests, native grader and limits with verified deterministic outcomes. Keep a separate trajectory and length deduction for every sample.
+2. For validated, order-independent pytest fixtures, run required FAIL_TO_PASS (F2P) tests first. When timings exist, freeze the fastest known cases first within each group. Keep the same order for all eight patches on an issue. An observed assertion failure on a required test closes the patch at raw 0.
+3. After F2P, check **all** required PASS_TO_PASS (P2P) regressions, stopping on the first confirmed required failure. Pay raw 1 only with complete named coverage and a passing native outcome. A per-file F2P run can include extra P2P tests. A passing subset always proceeds to full verification. For fixtures with unsupported IDs, shared test state, collection differences or order dependence, use the original source-native suite and parser.
+4. Record runner failures, OOMs, missing tests and unconfirmed timeouts separately. Retry infrastructure failures with the same patch and fresh fixture. With no conclusive verdict after retry, exclude the invalid trajectory. Keep F2P and P2P counts for diagnostics. No P2P subsampling is scheduled.
+
+For example, a patch that passes 2/2 F2P and 169/170 P2P receives raw 0. Record outcome before shaping. Each assistant call has 28,672 generated tokens free. Sum excess tokens above that threshold across calls, up to 4,096 excess tokens per trajectory, and deduct `0.5 × excess / 4096`. One 30,720-token call costs 0.25. One 32,768-token call or two 30,720-token calls cost 0.5. Short calls can add up to more than 32K with zero deduction. Report evaluation pass@1 using the raw verdict. [Reward implementation](../swe_rl_reward.py) · [DAPO equations 7 and 13](https://arxiv.org/html/2503.14476v2)
+
+The grading worker can load `-p swe_rl_pytest_gate` in a supported source-native pytest invocation. Put the plugin on the grading container's Python path, set `HALO_SWE_GATE_SPEC` to the frozen JSON specification and `HALO_SWE_GATE_REPORT` to a fresh per-attempt output path. The spec contains `order_verified`, `fail_to_pass` and `pass_to_pass`. Freeze the exact pytest node IDs for that issue in each list. Validate the reordered run against the original full suite on known bad and fixed controls before setting `order_verified` for a fixture. Verify the proof against the fixture, native test output and runner health. Missing proof or missing coverage calls for the native verification path. [Training pytest plugin](../swe_rl_pytest_gate.py)
+
+## Workers and limits
+
+| Resource | Starting budget |
+| --- | --- |
+| Training CPU grader | **8 concurrent patches**. Process completed patches while other rollouts from the same frozen policy are still generating. Keep the guest and pinned images warm across attempts. |
+| OpenHands workspace | Existing limits are 2 vCPUs, 3 GiB, 256 processes, 120 seconds per shell call, four hours per episode and 50 iterations. |
+| Proposed training test budget | Start with a 300-second warm wall limit per final patch, shared across F2P and P2P. Honor any shorter deadline in the source-native profile. Time cold fixture preparation and queue wait separately. Retry inconclusive timeouts once in a fresh lower-contention worker with up to 1,800 seconds and the source profile's own deadline. A timeout alone carries no correctness verdict. |
+| Proposed training grader isolation | Start at 2 vCPUs, 4 GiB and 256 processes per test container. On the shared 16-vCPU/64-GiB guest, eight graders and at most eight live 3-GiB rollout workspaces leave 8 GiB of nominal memory headroom. Measure contention during the first round. |
+| Paired SWE-bench Verified evaluation | Eight grading workers on NHN. The original 1,800-second native test deadline applies. Raw scores retain the fixed 48-issue pass@1 protocol. |
+
+Measure the first complete 8×8 round. Record time from last rollout to last verified reward, peak queue depth, fixture setup, warm test execution, cache hits, timeouts, invalid attempts, mixed groups, optimizer and weight sync. Try 16 graders only if several patches are still queued at the last rollout and CPU and memory headroom allow it. Use four if test contention is slowing generation. One long final test benefits from faster execution or failure-first ordering. [Local 2-vs-8 measurements](SWE.md#native-grader-throughput) · [DeepSWE training-time budget](https://www2.eecs.berkeley.edu/Pubs/TechRpts/2026/EECS-2026-158.pdf#page=97)
+
+## Before the first optimizer update
+
+The reward function, evaluation controller and Verified grader have independent checks. The cross-source training manifest, OpenHands-to-Halo rollout adapter, asynchronous grading queue, training resource enforcement and first real 8×8 optimizer update still need end-to-end validation. Use the first batch to verify grouped identities, fixture isolation, per-call token/log-probability alignment, filtering before length shaping, and a true optimizer/scheduler skip for an all-tied batch. Record the chosen RL learning rate, trainer/serving GPU split and checkpoint digest with that first run. The SFT workflow schedules the seven-benchmark evaluation of checkpoint 600.

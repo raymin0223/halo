@@ -8,6 +8,7 @@ from pathlib import Path
 
 from swe import HARNESS_VERSION, OUT, SOURCES, digest, grade_native, lines, read_lines, write_json
 from swe_capped_snapshots import grade_snapshots
+from swe_grading import preserve_grader
 from swe_openhands_report import read, sha, write
 from swe_workspace import _image, docker_client
 
@@ -149,13 +150,16 @@ def grade(output, baseline, protocol, rows, episodes):
         "cohort_grader_sha256": sha(Path(__file__)),
     }
     run_native(output, rows, episodes, manifest, (output / "predictions.jsonl").read_text(), data)
-    return manifest
+    return read(output / "grading-protocol.json")
 
 
 def run_native(output, rows, episodes, manifest, predictions, data):
     dest = output / "grading-protocol.json"
     if dest.is_file():
-        if read(dest) != manifest:
+        recorded = read(dest)
+        for key in ("native_grader_sha256", "cohort_grader_sha256"):
+            preserve_grader(manifest, recorded, key)
+        if recorded != manifest:
             raise ValueError("Grading inputs changed in an existing run directory")
     elif any(
         (output / name).exists() for name in ("logs/run_evaluation", "scores.json", f"gemma.{manifest['run_id']}.json")

@@ -19,6 +19,7 @@ from agent_eval import AGENTS, MODEL_PORT, OPENHANDS, USER_PORT, python_for, ser
 from evaluate import correct, save, selected, weights_digest
 from fetch import ASSETS, HERE, directory
 from panel import OUT, digest, lines, read_lines
+from swe_grading import WORKERS_ENV, add_grade_workers, grade_workers
 
 RUNS = OUT / "runs"
 BASE = "base-5shot-b200-32k-confirmation"
@@ -377,6 +378,7 @@ def run(args):
             del commands["panel"]
         env = {
             **os.environ,
+            WORKERS_ENV: str(grade_workers(args.swe_grade_workers)),
             "HALO_EVAL_CHECKPOINT_SHA256": weights,
             "HALO_TAU2_USER_MODEL": "gemma-base",
             "HALO_TAU2_USER_BASE_URL": f"http://127.0.0.1:{USER_PORT}/v1",
@@ -438,7 +440,9 @@ def run(args):
                 {"swe-named": [python_for("swe"), AGENTS / "swe_selected_grade.py", "--output", swe]}, dest, env, state
             )
         if errors:
-            raise IncompleteStages(f"Unfinished evaluation stages {errors}. See {dest}/stages.json and component logs.")
+            raise IncompleteStages(
+                f"Unfinished evaluation stages {errors}. See {dest}/stages.json and component logs."
+            )
         scores, artifacts = load_scores(args.name, folders, weights, model)
         result = {}
         for key, after in scores.items():
@@ -479,6 +483,7 @@ if __name__ == "__main__":
     cli.add_argument(
         "--preflight", action="store_true", help="check all baseline scores and local dependencies before training"
     )
+    add_grade_workers(cli)
     params = cli.parse_args()
     if params.preflight:
         preflight()

@@ -79,6 +79,8 @@ Each pilot example contains a single supervised assistant turn. Earlier agent me
 
 ## Three-epoch common SFT run
 
+The next experiment uses the final SFT checkpoint if its paired development results support proceeding. The SWE specialist runbook records the 8×8 sampling plan, binary reward, failure-first test order and CPU grading budget. [SWE specialist RL](docs/SWE-RL.md)
+
 The main run starts from the original Gemma 4 12B IT weights and uses **600 optimizer updates of 32 sequences**. Each of the three epochs covers all 6,400 selected sequences once. The data mix contains 1,600 software, 1,600 customer support, 1,280 research and 1,920 app sequences. The local manifest under `private_record/phase1/sft-6400/` records source IDs, group membership, hashes and measured lengths. [Training protocol](docs/EXPERIMENTS.md#three-epoch-sft-on-four-b200s)
 
 | Setting | Main recipe |

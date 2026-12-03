@@ -23,6 +23,13 @@ RECIPE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(RECIPE))
 from fetch import SOURCES, directory  # noqa: E402
 from panel import OUT, digest, lines, normalized, rank, read_lines  # noqa: E402
+from swe_grading import (  # noqa: E402
+    NATIVE_BEFORE,
+    WORKERS_ENV,
+    add_grade_workers,
+    grade_workers,
+    preserve_grader,
+)
 
 HARNESS_VERSION = "4.1.0"
 # This generator used the same prompt, samples and seeds. Its extractor handled only Git-prefixed paths.
@@ -180,7 +187,7 @@ def run(args):
     lock = output / "protocol.json"
     if lock.exists():
         original = json.loads(lock.read_text())
-        if original.get("runner") in (ORIGINAL_GENERATOR, VERBATIM_GENERATOR):
+        if original.get("runner") in (ORIGINAL_GENERATOR, VERBATIM_GENERATOR, NATIVE_BEFORE):
             protocol["runner"] = original["runner"]
         if original != protocol:
             raise ValueError("Existing SWE output uses a different protocol")
@@ -269,11 +276,18 @@ def tested(path, key):
         return None
     try:
         report = json.loads(path.read_text())[key]
-    except (KeyError, ValueError):
+    except (KeyError, TypeError, ValueError):
         return None
-    if report.get("patch_successfully_applied") and report.get("tests_status"):
-        return report["resolved"]
-    return None
+    if not isinstance(report, dict) or report.get("patch_successfully_applied") is not True:
+        return None
+    statuses = report.get("tests_status")
+    if not isinstance(statuses, dict) or not isinstance(report.get("resolved"), bool):
+        return None
+    for group in ("FAIL_TO_PASS", "PASS_TO_PASS"):
+        results = statuses.get(group)
+        if not isinstance(results, dict) or not all(isinstance(results.get(k), list) for k in ("success", "failure")):
+            return None
+    return report["resolved"]
 
 
 def grade(output, rows):
@@ -284,6 +298,7 @@ def grade(output, rows):
     if protocol["panel_sha256"] != digest(lines(rows)) or protocol["runner"] not in (
         ORIGINAL_GENERATOR,
         VERBATIM_GENERATOR,
+        NATIVE_BEFORE,
         grader,
     ):
         raise ValueError("Cannot grade patches produced by a different SWE protocol")
@@ -295,50 +310,32 @@ def grade(output, rows):
     for entry in predictions:
         entry["model_patch"] = extract_patch(entry["final"])
     pred_file = output / "predictions.jsonl"
-    pred_file.write_text(lines(predictions))
-    write_json(
-        output / "grading-protocol.json",
-        {
-            "harness": HARNESS_VERSION,
-            "run_id": GRADING_RUN_ID,
-            "extractor": "verbatim-unified-v2",
-            "generator_sha256": protocol["runner"],
-            "grader_sha256": grader,
-            "predictions_sha256": hashlib.sha256(pred_file.read_bytes()).hexdigest(),
-        },
-    )
+    prediction_bytes = lines(predictions).encode()
+    identity = {
+        "harness": HARNESS_VERSION,
+        "run_id": GRADING_RUN_ID,
+        "extractor": "verbatim-unified-v2",
+        "generator_sha256": protocol["runner"],
+        "grader_sha256": grader,
+        "predictions_sha256": hashlib.sha256(prediction_bytes).hexdigest(),
+    }
+    manifest = output / "grading-protocol.json"
+    if manifest.is_file():
+        recorded = json.loads(manifest.read_bytes())
+        preserve_grader(identity, recorded, "grader_sha256")
+        if recorded != identity:
+            raise ValueError("BM25 grading inputs changed. Choose a new output directory.")
+    elif (output / "logs/run_evaluation").exists() or (output / "scores.json").exists():
+        raise ValueError("Existing SWE-bench results lack a matching grading manifest")
+    else:
+        write_json(manifest, identity)
+    pred_file.write_bytes(prediction_bytes)
     dataset = output / "grading-data.jsonl"
     dataset.write_text(lines(r for r in records("swe_verified") if r["instance_id"] in selected))
     grade_native(output, selected, pred_file, dataset, GRADING_RUN_ID)
 
 
-def grade_native(output, selected, pred_file, dataset, run_id):
-    logs = output / "logs" / "run_evaluation" / run_id / "gemma"
-    for key in selected:
-        old = logs / key / "report.json"
-        if old.exists() and tested(old, key) is None:
-            # The official runner skips any existing report, even an interrupted test environment.
-            old.rename(old.with_name(f"report.incomplete-{time.time_ns()}.json"))
-    subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "swebench.harness.run_evaluation",
-            "--dataset_name",
-            str(dataset),
-            "--predictions_path",
-            str(pred_file),
-            "--run_id",
-            run_id,
-            "--max_workers",
-            "2",
-            "--timeout",
-            "1800",
-        ],
-        cwd=output,
-        check=True,
-    )
-    report = json.loads((output / f"gemma.{run_id}.json").read_text())
+def native_outcomes(report, logs):
     failures = set(report["empty_patch_ids"]) | {
         key for key in report["unresolved_ids"] if tested(logs / key / "report.json", key) is False
     }
@@ -349,9 +346,118 @@ def grade_native(output, selected, pred_file, dataset, run_id):
         ):
             failures.add(key)
     resolved = {key for key in report["resolved_ids"] if tested(logs / key / "report.json", key) is True}
-    if set(selected) != failures | resolved or failures & resolved:
+    return failures, resolved
+
+
+def native_timeout(path):
+    # SWE-bench 4.1.0 writes these exact final bytes when its outer /eval.sh deadline expires.
+    marker = b"\n\nTimeout error: 1800 seconds exceeded."
+    if not path.is_file():
+        return False
+    with path.open("rb") as stream:
+        stream.seek(max(0, path.stat().st_size - len(marker)))
+        return stream.read() == marker
+
+
+def grade_native(output, selected, pred_file, dataset, run_id):
+    workers = grade_workers()
+    logs = output / "logs" / "run_evaluation" / run_id / "gemma"
+    report_path = output / f"gemma.{run_id}.json"
+    history = output / "grading-attempts.jsonl"
+    attempts = [row for row in read_lines(history) if row["run_id"] == run_id] if history.exists() else []
+    reporter = RECIPE / "swe_grading.py"
+
+    def collect_report():
+        # Use the upstream reporting function over the full panel after a subset execution.
+        subprocess.run([sys.executable, str(reporter), str(pred_file), str(dataset), run_id], cwd=output, check=True)
+
+    def invoke(keys, concurrency, phase):
+        attempt = time.time_ns()
+        archive = output / "incomplete-grading" / run_id / str(attempt)
+        for key in keys:
+            previous = logs / key
+            if previous.exists() and tested(previous / "report.json", key) is None:
+                # A previous patch-apply failure must never explain a fresh daemon error.
+                archive.mkdir(parents=True, exist_ok=True)
+                previous.rename(archive / key)
+        with history.open("a") as stream:
+            stream.write(
+                json.dumps(
+                    {
+                        "started_unix_ns": attempt,
+                        "run_id": run_id,
+                        "phase": phase,
+                        "instance_ids": sorted(keys),
+                        "max_workers": concurrency,
+                        "timeout_seconds": 1800,
+                        "grader_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+                        "execution_settings_sha256": hashlib.sha256(reporter.read_bytes()).hexdigest(),
+                    }
+                )
+                + "\n"
+            )
+        cli = [
+            sys.executable,
+            "-m",
+            "swebench.harness.run_evaluation",
+            "--dataset_name",
+            str(dataset),
+            "--predictions_path",
+            str(pred_file),
+            "--run_id",
+            run_id,
+            "--max_workers",
+            str(concurrency),
+            "--timeout",
+            "1800",
+        ]
+        cwd = output
+        if keys != selected or phase == "timeout_retry":
+            # Upstream writes a subset-sized aggregate in its current directory. Keep that evidence
+            # separately while sharing the official per-instance logs and cached test reports.
+            cwd = archive / "native"
+            cwd.mkdir(parents=True)
+            (output / "logs").mkdir(exist_ok=True)
+            (cwd / "logs").symlink_to((output / "logs").resolve(), target_is_directory=True)
+            cli += ["--instance_ids", *sorted(keys)]
+        subprocess.run(cli, cwd=cwd, check=True)
+        if cwd != output:
+            collect_report()
+
+    def outcomes():
+        report = json.loads(report_path.read_bytes())
+        failures, resolved = native_outcomes(report, logs)
+        if failures & resolved or (failures | resolved) - selected:
+            raise ValueError("Native SWE-bench outcomes conflict with the requested panel")
+        pending = selected - failures - resolved
+        timeouts = {
+            key for key in pending.intersection(report["error_ids"]) if native_timeout(logs / key / "test_output.txt")
+        }
+        return resolved, pending, timeouts
+
+    # A prior subset can have completed its native test just before process interruption.
+    if attempts:
+        collect_report()
+    resolved, pending, timeouts = outcomes() if report_path.is_file() else (set(), set(selected), set())
+    last = {key: row for row in attempts for key in row["instance_ids"]}
+    expanded = {key for key, row in last.items() if row["max_workers"] > 2}
+    previous_low = {key for key, row in last.items() if row["phase"] == "timeout_retry"}
+    ordinary = pending - previous_low - (timeouts & expanded)
+    if ordinary:
+        invoke(ordinary, workers, "initial")
+        resolved, pending, timeouts = outcomes()
+        expanded.difference_update(ordinary)
+        if workers > 2:
+            expanded.update(ordinary)
+    # An interrupted low-worker attempt has no new native timeout marker and can resume.
+    # A confirmed second timeout stays unresolved without repeatedly consuming more test runs.
+    retry = (timeouts & expanded) | ((pending & previous_low) - timeouts)
+    if retry:
+        invoke(retry, min(2, len(retry)), "timeout_retry")
+        resolved, pending, _ = outcomes()
+    if pending:
         raise RuntimeError(
-            "Incomplete SWE-bench grading; inspect the native report and retry infrastructure failures."
+            f"Incomplete SWE-bench grading for {sorted(pending)}; inspect the native report and infrastructure logs."
         )
     scores = {i: int(i in resolved) for i in selected}
     write_json(
@@ -418,7 +524,9 @@ def grade_openhands(output, rows):
         }
         manifest = output / "grading-protocol.json"
         if manifest.is_file():
-            if json.loads(manifest.read_text()) != identity:
+            recorded = json.loads(manifest.read_bytes())
+            preserve_grader(identity, recorded, "grader_sha256")
+            if recorded != identity:
                 raise ValueError(
                     "OpenHands grading inputs differ from the recorded run. Choose a new output directory."
                 )
@@ -438,10 +546,13 @@ if __name__ == "__main__":
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("prepare")
     grading = sub.add_parser("grade")
+    add_grade_workers(grading)
     grading.add_argument("--output", required=True, type=Path)
     grading = sub.add_parser("grade-openhands")
+    add_grade_workers(grading)
     grading.add_argument("--output", required=True, type=Path)
     agent = sub.add_parser("run")
+    add_grade_workers(agent)
     agent.add_argument("--workers", type=int, default=2, choices=range(1, 33), help="concurrent local requests")
     agent.add_argument("--model", required=True)
     agent.add_argument("--base-url", required=True)
@@ -453,6 +564,7 @@ if __name__ == "__main__":
     if args.action == "prepare":
         print(json.dumps(select()[2], indent=2))  # noqa: T201
     else:
+        os.environ[WORKERS_ENV] = str(grade_workers(args.swe_grade_workers))
         args.output = args.output.resolve()
         args.output.mkdir(parents=True, exist_ok=True)
         with (args.output / ".swe.lock").open("a") as handle:

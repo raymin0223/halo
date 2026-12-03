@@ -21,6 +21,7 @@ from agents import app, research, support, swe
 from evaluate import save, selected, weights_digest
 from fetch import ASSETS, HERE, directory
 from panel import OUT, digest, lines
+from swe_grading import WORKERS_ENV, add_grade_workers, grade_workers, preserve_grader
 
 AGENTS = HERE / "agents"
 OPENHANDS = ASSETS / ".venv-openhands/bin/python"
@@ -230,6 +231,9 @@ def batched(args, *, with_panel=False):
                 prior = json.loads(identity.read_text())
                 # Older manifests included the reporting CLI alongside the model-facing adapters.
                 recorded = prior["protocol"]["implementations"].pop(Path(__file__).name, None)
+                preserve_grader(
+                    metadata["protocol"]["implementations"], prior["protocol"]["implementations"], "swe.py"
+                )
                 if prior != metadata:
                     raise ValueError(f"Checkpoint or protocol changed. Choose a new run name for {out}.")
                 if recorded:
@@ -268,6 +272,7 @@ def batched(args, *, with_panel=False):
             )
             env = {
                 **os.environ,
+                WORKERS_ENV: str(grade_workers(args.swe_grade_workers)),
                 "HALO_EVAL_CHECKPOINT_SHA256": checkpoint_hash,
                 "OPENBLAS_NUM_THREADS": "1",
                 "MKL_NUM_THREADS": "1",
@@ -353,6 +358,7 @@ def main():
         cmd = sub.add_parser(label)
         cmd.add_argument("--name", required=True)
         cmd.add_argument("--model", type=Path, default=directory("model"))
+        add_grade_workers(cmd)
         cmd.add_argument("--swe-workers", type=int, choices=range(1, 17), default=16, help="concurrent SWE workspaces")
         if label == "eval":
             cmd.add_argument("--panel", choices=("extended", "quick", "smoke"), default="extended")

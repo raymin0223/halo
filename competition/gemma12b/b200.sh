@@ -19,6 +19,7 @@ export TOKENIZERS_PARALLELISM=false TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=0
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}"
 recipe=competition/gemma12b
 export HALO_SWE_IMAGE_MANIFEST="${HALO_SWE_IMAGE_MANIFEST:-$PWD/$recipe/agents/swe_images.txt}"
+export HALO_SWE_GRADE_WORKERS="${HALO_SWE_GRADE_WORKERS:-8}"
 action=${1:-}
 if (( $# )); then shift; fi
 case "$action" in
