@@ -33,19 +33,36 @@ The comparison reports official passes, gains and losses relative to the 11 form
 
 ### December 3 baseline on the 48 development issues
 
-Gemma 4 12B IT resolved **15/48 (31.25%)** with one OpenHands trajectory per issue. All 41 nonempty Git patches applied in the official grader. Fifteen passed the required tests and 26 failed. Seven trajectories left the repository unchanged.
+Gemma 4 12B IT resolved **16/48 (33.33%)** after verifying one disputed Sphinx result with the official grader. Each issue received one OpenHands trajectory. The initial grading pass applied all 41 nonempty Git patches, recorded 15 passes and 26 failures, and assigned zeros to seven empty submissions.
 
 | Method on the same issues | Resolved | Resolution rate |
 | --- | ---: | ---: |
 | One response with BM25 files, verbatim diff | 4/48 | 8.33% |
 | Same responses with corrected diff headers | 11/48 | 22.92% |
-| OpenHands, up to 50 iterations | 15/48 | 31.25% |
+| OpenHands, up to 50 iterations, initial grading | 15/48 | 31.25% |
+| Same OpenHands outputs, including the verified Sphinx result | 16/48 | 33.33% |
 
-OpenHands retained nine of the eleven format-corrected baseline wins, gained six and lost two. The net gain is four issues, or 8.33 percentage points. On the 28 issues whose initial BM25 prompt omitted every file changed by the reference patch, the model explicitly read a reference file in 27, changed one in 12 and solved six. The format-corrected baseline solved one of those 28. On the other 20 issues, OpenHands solved nine and the baseline solved ten. These counts describe one sampled trajectory per issue. Repository access, test feedback and patch submission all changed together.
+In the initial grading, OpenHands retained nine of the eleven format-corrected baseline wins, gained six and lost two. The net gain is four issues, or 8.33 percentage points. On the 28 issues whose initial BM25 prompt omitted every file changed by the reference patch, the model explicitly read a reference file in 27, changed one in 12 and solved six. The format-corrected baseline solved one of those 28. On the other 20 issues, OpenHands solved nine and the baseline solved ten. These counts describe one sampled trajectory per issue. Repository access, test feedback and patch submission all changed together.
 
 The median trajectory used 30 iterations. Eleven reached the 50-iteration limit, including one successful patch. Of the seven empty submissions, six ended with an assistant message and one triggered the SDK's stuck detector. The externally dependent `psf__requests-2317` suite again recorded connection errors. It retained its official zero in both comparisons.
 
 The native report, per-issue comparison and export recovery record are under `private_record/phase1/runs/base-openhands50-extended.agents/swe/` in `gemma.openhands-50-v1-e41bc7f93070cffe.json`, `comparison.json` and `export-recovery.json`.
+
+#### Why the OpenHands scores can differ
+
+Nanbeige reports 44.2% for Gemma 4 12B on SWE-bench Verified. Its appendix specifies 250 interactions and four hours per run, a 256K context, 32K output, temperature 1.0 and a mean over eight independent runs. The official benchmark contains 500 issues. Our comparison uses 48 issues selected from the official test split across ten repositories, with one trajectory per issue. The paper gives no Gemma score on these particular 48 IDs. Panel composition, sampling variation and differences in the agent environment all limit the comparison. [Nanbeige results and methods](https://arxiv.org/html/2607.22083v1#A2.SS2) · [Verified benchmark](https://www.swebench.com/verified.html)
+
+Of the 33 issues graded unsuccessful in the initial run, 10 ran out of iterations and 23 ended before the cap. All seven empty patches were in the latter group. Among the 26 unsuccessful nonempty patches, the native reports credited 23 with zero issue-specific tests passed, two with a partial pass, and one with all issue-specific tests passed and a regression. Eleven of the 26 also had at least one previously passing test reported as failed. Six had named failures or errors, including the offline HTTP case. In the other five, startup or import failed before any individual tests could be graded.
+
+For example, `django__django-15368` ended after five iterations with a reference file read and an empty patch. At iteration 13, `django__django-13109` submitted a change that passed both issue-specific tests and 169 of 170 regression tests. At iteration 28, `sympy__sympy-17139` submitted a change that passed one of two issue-specific tests and all 67 regression tests. A longer interaction budget could directly extend the ten unsuccessful capped runs. Its effect on their tests has not been measured.
+
+One native zero has a discrepancy between pytest and the grader. For `sphinx-doc__sphinx-9711`, the patch changed only `sphinx/extension.py`. Pytest collected a single case, reported one pass, and tox exited successfully. The log represented the case with a dot and omitted the named result line expected by the grader. SWE-bench marked `tests/test_extension.py::test_needs_extensions` as a failure. A fresh container using the same pinned image, archived model patch and grading test repeated the run with named pytest output. The required test emitted a named pass, and the official grader returned `resolved: true`. With that verified result included, the same 48 trajectories yield **16/48 (33.33%)**. This retains nine baseline wins, adds seven and loses two. In the 28-issue group with no original reference file, seven issues passed. Both scores and the hashes of the evidence are recorded in `adjudicated-scores.json` under the run directory. The supplemental report is in `diagnostics/sphinx-9711-named-pytest/`. Use this same named-output check for the SFT checkpoint on this issue.
+
+### 100-turn follow-up on issues that reached 50 turns
+
+Eleven of the original 48 OpenHands episodes ended at the 50-iteration limit. One had already passed (`django__django-15569`) and ten had failed. The follow-up includes all eleven based on their stop reason. Each receives one fresh trajectory with a 100-iteration allowance on its original pinned base commit, with the same model, issue prompt, seed and decoding settings. The original runner released its containers and did not save restorable SDK conversation state. Restarting from the base commit can therefore produce different actions in the first 50 turns. The other 37 issues keep their original outcomes. The new run and its separate score records live under `private_record/phase1/runs/base-openhands100-capped/swe/`.
+
+The runner saves the worktree just before iteration 51 using the isolated grading index. If an episode ends by iteration 50, its final patch also represents its 50-turn result. The grader scores changed nonempty snapshots with SWE-bench and reuses a final result only when the two patches for that issue are byte-identical. This gives a within-trajectory comparison without drawing another sample. [Generation](../agents/swe_openhands_capped.py) · [Final-patch grading](../agents/swe_capped_grade.py) · [Turn-50 grading](../agents/swe_capped_snapshots.py)
 
 ### Sphinx patch export in the base run
 
