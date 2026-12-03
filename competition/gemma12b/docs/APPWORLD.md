@@ -55,3 +55,16 @@ bash competition/gemma12b/b200.sh app-react --name base-appworld-react50 --stage
 The launcher uses four independent B200 Gemma replicas with vLLM prefix caching. The pilot uses four concurrent worlds, and the full panel can use 16. Each world has a persistent Python process that can call the official public simulated APIs. The official AppWorld process owns the task databases and grades their final state. The Python process can use its preloaded libraries and Pendulum. It has no host filesystem or network access. The adapter validates public API arguments and caps a cell's output at 1 MiB. This execution layer can differ from the upstream IPython environment for unsupported imports, magics and large outputs.
 
 Each model response is recorded under its exact request hash. A resume can replay these actions without drawing another sample. An interrupted request with an unknown outcome is flagged for investigation. Task scores, failed requirement names and visible action traces are in `private_record/phase1/runs/base-appworld-react50/tasks/`. The train smoke is stored separately. On the first run Gemma issued executable actions in both train steps, and the second model request included the first execution result.
+
+### Four-scenario pilot on December 3
+
+The four preselected dev episodes ran from 19:18:10 to 19:24:34 KST (6 min 24 s). The original JSON agent solved 0/4 of these tasks and passed 10/21 individual checks. Python ReAct solved 1/4 and passed 17/21 checks. All 56 ReAct replies contained executable code, including four actions that returned recoverable errors. No reply was empty or hit the output cap. The original runs used 138 replies, including 42 empty visible responses and 47 action-format errors. A separate process regraded the saved final databases with the official evaluator and matched all four scores and requirement-level results.
+
+| Task | JSON → ReAct checks | ReAct steps | What the trace and grader established |
+| --- | ---: | ---: | --- |
+| `396c5a2_1`, Spotify queue | 5/6 → 6/6 | 11 | Both agents queued the correct song. ReAct also completed the action-only task with no answer. The earlier agent's added narrative failed the answer check. |
+| `df61dc5_3`, like coworker payments | 2/7 → 6/7 | 19 | ReAct liked 40 of the 43 required transfers and no extras. It read only the first page of coworker contacts. The three missed transfers involved the sixth coworker. |
+| `3ab5b8b_3`, download liked songs | 2/6 → 4/6 | 18 | ReAct downloaded seven songs from an album that was both liked and in the library. The task required individually liked songs in the album library. The exact-set and song-like checks failed. |
+| `383cbac_2`, lunch reimbursement | 1/2 → 1/2 | 8 | ReAct paginated the feed but summed all 13 matching date/venue transactions. Three went to another recipient. Selecting the ten paid to the manager and adding the user's share recovers the target answer. |
+
+These four scenarios cover Spotify and Venmo. They verify the model-action round trip and the official grading path on those tasks. The remaining 44 dev tasks were held after the pilot. The per-task regrade is saved in `pilot-independent-grades.json` under the run directory.
