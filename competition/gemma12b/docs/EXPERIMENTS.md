@@ -264,3 +264,23 @@ The launcher starts the following generation pools together. Three B200s each se
 SWE grading starts as soon as the SWE generation process exits successfully and seals its predictions. AppWorld verification starts when its producer finishes and saves all scores. Both can overlap the remaining generation stages. The launcher releases the GPU servers when the final generation stage exits. A CPU-only resume can reuse sealed predictions. Stage start and end times, dependencies and exit codes are in `stages.json`.
 
 On the selected 48 baseline AppWorld worlds, verification took 20.360 seconds with the earlier serial verifier and 5.171 seconds with four processes. The two result files matched byte for byte, including per-task check counts. The timings and both outputs are under `private_record/phase1/jobs/appworld-verify-workers-20261204/`. The paired eight-patch SWE replay measured only native grading. Total wall time for the new seven-benchmark evaluation will be measured on checkpoint 600. [SWE grader measurements](SWE.md#native-grader-throughput)
+
+## December 4 · Three-epoch SFT results on the selected development panel
+
+The full-parameter run completed 600 updates on 6,400 sequences over three epochs. Trainer runtime was 5 h 14 min 41 s. The first 20 updates averaged 0.8353 training loss and the last 20 averaged 0.4041. Overall training loss was 0.4978. The paired evaluation ran from 06:30:31 to 08:06:42 KST on December 4 (1 h 36 min 11 s). All 414 task scores are present. The τ² worker resumed after an empty assistant message and completed its missing outputs.
+
+| Benchmark | Base | Checkpoint 600 | Change (pp) |
+| --- | ---: | ---: | ---: |
+| AIME 2026 | 24/30 (80.00%) | 6/30 (20.00%) | -60.00 |
+| MMLU-Pro | 88/112 (78.57%) | 52/112 (46.43%) | -32.14 |
+| ScreenSpot-v2 Mobile | 57/64 (89.06%) | 0/64 (0.00%) | -89.06 |
+| τ²-bench | 25/48 (51.75%) | 11/48 (22.46%) | -29.30 |
+| AgentHop | 34/64 (53.12%) | 9/64 (14.06%) | -39.06 |
+| SWE-bench Verified | 16/48 (33.33%) | 2/48 (4.17%) | -29.17 |
+| AppWorld dev | 28/48 (58.33%) | 2/48 (4.17%) | -54.17 |
+
+For τ² the fractions count pooled successes and the percentages give the equal-weight mean across the three domains. The other percentages are the fractions shown. Scores declined in every benchmark. The checkpoint selection panel used the original prompts, candidate decoding policy, task IDs and native scoring rules.
+
+The saved standalone responses contain a nonempty parsed reasoning field for 206/206 base replies and 26/206 checkpoint replies. For ScreenSpot, reasoning appeared in 64/64 base replies and 1/64 checkpoint replies. Median generated length fell from 385 to 13 tokens. The scorer accepted the coordinate format in 27 checkpoint answers and none of those points fell inside the target. In a separate diagnostic, 48 replies contained exactly one parenthesized integer coordinate pair anywhere in the visible answer. Only two of these pairs lay inside the target. The paired score uses the original extraction rule. This evidence shows changes in output format and localization. The underlying training or checkpoint cause has yet to be isolated.
+
+The paired scores, per-task gains and losses, and source artifact digests are in `private_record/phase1/runs/sft-6400-3ep-step600.selected/seven-scores.json`. Standalone raw responses are in the sibling `sft-6400-3ep-step600-extended.responses/` directory. Training checkpoints were retained at updates 200, 400, 540 and 600.
