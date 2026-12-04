@@ -101,7 +101,7 @@ def protocol(compare, blind, base_hash):
 
 
 @contextmanager
-def server(checkpoint, model, port, devices, logfile, *, images, sequences_per_replica=32):
+def server(checkpoint, model, port, devices, logfile, *, images, sequences_per_replica=32, launch_command=None):
     with socket.socket() as sock:
         if sock.connect_ex(("127.0.0.1", port)) == 0:
             raise RuntimeError(f"Port {port} is already in use. Stop the conflicting server before resuming.")
@@ -109,7 +109,7 @@ def server(checkpoint, model, port, devices, logfile, *, images, sequences_per_r
     with logfile.open("ab") as log, requests.Session() as session:
         session.trust_env = False
         proc = subprocess.Popen(
-            ["bash", str(AGENTS / "serve.sh"), str(checkpoint), model, str(port), devices],
+            launch_command or ["bash", str(AGENTS / "serve.sh"), str(checkpoint), model, str(port), devices],
             stdout=log,
             stderr=subprocess.STDOUT,
             start_new_session=True,

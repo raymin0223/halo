@@ -1,0 +1,40 @@
+"""Token-local readers shared by the training and serving implementations."""
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+
+class _FloatLinear(nn.Linear):
+    def forward(self, x):
+        return F.linear(x.float(), self.weight.float(), self.bias.float() if self.bias is not None else None)
+
+
+class MessageReader(nn.Module):
+    def __init__(self, hidden_size, rank=64, eps=1e-6):
+        super().__init__()
+        self.eps = eps
+        self.query = nn.Parameter(torch.zeros(hidden_size))
+        self.down = _FloatLinear(2 * hidden_size, rank, bias=False)
+        self.gain = _FloatLinear(rank, hidden_size)
+        self.forget = _FloatLinear(rank, hidden_size)
+        self.reset_parameters()
+
+    def reset_parameters(self):
+        nn.init.zeros_(self.query)
+        nn.init.xavier_uniform_(self.down.weight)
+        for head in (self.gain, self.forget):
+            nn.init.zeros_(head.weight)
+            nn.init.zeros_(head.bias)
+
+    def forward(self, u, messages):
+        with torch.autocast(device_type=u.device.type, enabled=False):
+            values = torch.stack(messages, dim=-2).float()
+            width = (u.shape[-1],)
+            keys = F.rms_norm(values, width, eps=self.eps)
+            weights = ((keys @ self.query.float()) * width[0] ** -0.5).softmax(dim=-1)
+            m = (values * weights.unsqueeze(-1)).sum(dim=-2)
+            features = torch.cat((F.rms_norm(u.float(), width, eps=self.eps), F.rms_norm(m, width, eps=self.eps)), -1)
+            z = self.down(features)
+            mixed = (1 - self.forget(z).tanh()) * u.float() + self.gain(z).tanh() * m
+            return mixed.to(u.dtype)

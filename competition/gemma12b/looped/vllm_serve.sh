@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# != 5 || ! $4 =~ ^[0-9]+(,[0-9]+)*$ || ! $5 =~ ^[123]$ ]]; then
+    echo "Usage: vllm_serve.sh CHECKPOINT ALIAS PORT GPU_LIST PASSES" >&2
+    exit 2
+fi
+checkpoint=$(realpath -e "$1")
+here=$(cd "$(dirname "$0")" && pwd)
+cd "$here/../../.."
+runtime="$PWD/private_record/.venv-agent-serve"
+base="$PWD/private_record/models/gemma-4-12B-it"
+site="$runtime/lib/python3.12/site-packages"
+for lib in "$site"/nvidia/*/lib "$site/torch/lib"; do
+    export LD_LIBRARY_PATH="$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+done
+plugin="$here/vllm_plugin"
+metadata="$PWD/private_record/cache/looped-gemma-vllm-plugin"
+mkdir -p "$metadata"
+(
+    flock -x 9
+    cd "$plugin"
+    "$runtime/bin/python" setup.py egg_info --egg-base "$metadata" >/dev/null
+) 9>"$metadata/.lock"
+export PYTHONPATH="$here:$plugin:$metadata${PYTHONPATH:+:$PYTHONPATH}"
+export VLLM_PLUGINS=halo_looped_gemma PATH="$runtime/bin:$PATH" PYTHONNOUSERSITE=1
+export CUDA_VISIBLE_DEVICES="$4" VLLM_HOST_IP=127.0.0.1
+export HF_HOME="$PWD/private_record/cache/huggingface" HF_HUB_OFFLINE=1
+export TRANSFORMERS_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1
+export VLLM_NO_USAGE_STATS=1 DO_NOT_TRACK=1 TOKENIZERS_PARALLELISM=false
+export VLLM_CACHE_ROOT="$PWD/private_record/cache/vllm-agent" TRITON_CACHE_DIR="$PWD/private_record/cache/triton-agent"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
+IFS=, read -ra devices <<< "$4"
+exec "$runtime/bin/vllm" serve "$checkpoint" --tokenizer "$base" --chat-template "$base/chat_template.jinja" \
+    --hf-config-path "$base" --hf-overrides "{\"architectures\":[\"LoopedGemmaForConditionalGeneration\"],\"loop_num_passes\":$5}" \
+    --generation-config "$base" --override-generation-config '{"max_new_tokens":32768}' \
+    --host 127.0.0.1 --port "$3" --served-model-name "$2" \
+    --default-chat-template-kwargs '{"enable_thinking":true}' --tool-call-parser gemma4 \
+    --enable-auto-tool-choice --reasoning-parser gemma4 --dtype bfloat16 \
+    --tensor-parallel-size 1 --data-parallel-size "${#devices[@]}" --api-server-count 1 \
+    --max-model-len "${HALO_EVAL_CONTEXT:-262144}" --max-num-seqs "${HALO_EVAL_BATCH:-32}" \
+    --gpu-memory-utilization 0.80 --enforce-eager --enable-prefix-caching --disable-uvicorn-access-log \
+    --limit-mm-per-prompt "{\"image\":${HALO_EVAL_IMAGES:-0},\"audio\":0,\"video\":0}"
