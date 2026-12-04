@@ -72,6 +72,10 @@ def run(iid, patch_path, output_path, *, control_run=False):
 
     image_name = expected.get("public_image", control["public_image"])
     profile = registry.get_from_inst(row)
+    # Allow the training guest more wall time for profiles using the upstream 90-second default.
+    upstream_timeout = profile.timeout
+    if upstream_timeout == 90:
+        profile.timeout = 240
     if profile.image_name.split("/", 1)[-1] != image_name.split("/", 1)[-1] or profile._is_repo_private():
         raise ValueError("Registry profile does not match pinned public image")
     native_image = docker.from_env().images.get(image_name + ":i-was-a-digest")
@@ -149,6 +153,7 @@ def run(iid, patch_path, output_path, *, control_run=False):
     pred = {"instance_id": row["instance_id"], KEY_MODEL: "policy", KEY_PREDICTION: patch_text}
     try:
         with (
+            patch.object(registry, "get_from_inst", return_value=profile),
             patch.object(ContainerCollection, "create", create),
             patch.object(Container, "start", start),
             patch.object(utils, "cleanup_container", capture),
@@ -173,6 +178,7 @@ def run(iid, patch_path, output_path, *, control_run=False):
                     **status,
                     "binding": expected,
                     "patch_sha256": digest(patch_text.encode()),
+                    "upstream_timeout": upstream_timeout,
                     "source_timeout": profile.timeout,
                 },
             )
@@ -180,7 +186,7 @@ def run(iid, patch_path, output_path, *, control_run=False):
     native = json.loads((RUN_EVALUATION_LOG_DIR / run_id / row["instance_id"] / LOG_REPORT).read_bytes())
     patch_hash = digest(patch_text.encode())
     report = {"binding": expected, "patch_sha256": patch_hash, "native": native, "gate": gate, "status": "completed"}
-    report["actual_failures"] = actual
+    report.update(upstream_timeout=upstream_timeout, source_timeout=profile.timeout, actual_failures=actual)
     if control_run:
         software_evidence.preserve(
             RUN_EVALUATION_LOG_DIR / run_id / row["instance_id"],
