@@ -95,8 +95,12 @@ def evaluate(passes, checkpoint, weights, output, customer_url):
                 "--output",
                 str(folder),
             ]
-            for attempt in range(2):
+            resumed = any(folder.glob("trial-*.log"))
+            for attempt in range(3):
                 log = folder / f"trial-{now().replace(':', '-')}.log"
+                if resumed or attempt:
+                    env["REQUEST_TIMEOUT"] = "3600"
+                    print(f"{now()} Loop {passes} resuming unscored tasks with a 3600 s HTTP deadline", flush=True)
                 print(f"{now()} Starting loop {passes}. Progress: {log}", flush=True)
                 with log.open("xb") as handle:
                     rc = subprocess.run(
@@ -105,12 +109,11 @@ def evaluate(passes, checkpoint, weights, output, customer_url):
                 if rc == 0:
                     break
                 tail = log.read_bytes()[-8192:]
-                customer_failed = b"Got UserMessage" in tail or b"Simulator failure on " in tail
-                if attempt or not customer_failed:
+                recoverable = (b"Got UserMessage", b"Simulator failure on ", b"APITimeoutError", b"litellm.Timeout")
+                if attempt == 2 or not any(marker in tail for marker in recoverable):
                     raise RuntimeError(f"Loop {passes} exited with status {rc}. See {log}")
                 print(
-                    f"{now()} Loop {passes} resuming unscored tasks after a customer failure. Details: {log}",
-                    flush=True,
+                    f"{now()} Loop {passes} had an unscored simulator or transport failure. Details: {log}", flush=True
                 )
     result = collect(folder, checkpoint, weights, alias)
     print(

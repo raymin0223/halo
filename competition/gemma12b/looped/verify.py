@@ -104,6 +104,17 @@ def check_update(model, inputs, suffix, baseline):
             assert max(norms) == 0, (name, max(norms))
         gradients[name] = {"min": min(norms), "max": max(norms)}
     optimizer.step()
+    optimizer.zero_grad(set_to_none=True)
+    second = model(**inputs, use_cache=False, logits_to_keep=1)
+    F.cross_entropy(second.logits[:, -1].float(), suffix[:, 0]).backward()
+    second_gradients = {}
+    for name in ("down", "query"):
+        params_with_grads = [reader.down.weight if name == "down" else reader.query for reader in readers]
+        assert all(p.grad is not None and p.grad.isfinite().all() for p in params_with_grads)
+        norms = [p.grad.float().norm().item() for p in params_with_grads]
+        assert min(norms) > 0, (name, min(norms))
+        second_gradients[name] = {"min": min(norms), "max": max(norms)}
+    optimizer.zero_grad(set_to_none=True)
     model.eval()
     changed = {}
     previous = None
@@ -136,6 +147,7 @@ def check_update(model, inputs, suffix, baseline):
         "sgd_lr": probe_lr,
         "cross_entropy": loss.item(),
         "first_grad_norms": gradients,
+        "second_grad_norms": second_gradients,
         "after_reader_step": changed,
     }
 

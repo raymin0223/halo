@@ -420,3 +420,21 @@ The unmodified `google/gemma-4-E4B-it` checkpoint at revision `4ecc2ba63bcac23ba
 | AppWorld dev, Python ReAct 50, task goal completion | 7/48 · 14.58% | 28/48 · 58.33% | 43/48 · 89.58% |
 
 E4B completed 3/10 airline, 12/19 retail and 5/19 telecom tasks. The customer simulator hit its output limit and returned an empty message on the first attempt at retail/86. The harness produced no score for that attempt. The runner preserved the other 47 completed trials and restarted retail/86 with the same settings; its scored trial failed. Independent AppWorld grading reproduced all 48 scores. The run artifacts are under `private_record/phase1/runs/base-e4b-it-tau-app/`.
+
+### December 4 — Looped Gemma 4 12B IT at initialization
+
+The converted model reuses the original 48 physical layers. Layers 1–12 produce the common anchor, layers 13–36 run one, two or three times, and layers 37–48 produce the final representation. Each subsequent pass can read two residual-update messages from the preceding pass. All 48 new readers start with zero gain and forget heads. The base weight shard is byte-identical to the pinned Google release. The conversion and evaluation implementation is in commit `7d5666f4`. [Architecture and reproduction instructions](../looped/README.md)
+
+On a B200 in BF16, all three depths matched the stock checkpoint exactly across the whole vocabulary on the text and image probes. This covered a full forward without caching, the cached prefill and three incremental decode positions. The observed decoder-layer visits and independent KV slots were 48, 72 and 96. The native vLLM endpoints also matched the stock endpoint on all 16 greedy output tokens and all top-five log probabilities over two text requests, including a reused prefix. A separate backward probe produced nonzero first-step gradients on the gain and forget weights of every reader. All scored runs used the original step-zero checkpoint.
+
+Each depth ran once per task on the frozen 48-task τ² panel, with its own B200 and a fourth B200 serving the shared greedy original Gemma 4 12B IT customer. Candidate sampling and customer confirmation instructions matched the previous baseline. Domain macro success weights airline, retail and telecom equally. Per-task success and macro success therefore have different denominators.
+
+| Candidate | Airline | Retail | Telecom | Total | Domain macro |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original 12B IT, previous run | 5/10 | 12/19 | 8/19 | 25/48 | 51.75% |
+| Looped, 1 pass | 5/10 | 14/19 | 9/19 | 28/48 | 57.02% |
+| Looped, 3 passes | 6/10 | 15/19 | 6/19 | 27/48 | 56.84% |
+
+The two-pass run had 26 successes among 47 officially graded tasks when this record was written. One telecom task resumed with the same models and sampling settings after an HTTP timeout, with a 3,600-second transport deadline. The one- and three-pass runs each recovered ungraded tasks after the customer simulator returned an empty response. Completed official rewards were preserved. The runner writes verified per-depth scores and the final comparison to `private_record/phase1/runs/looped-gemma12b-step0-tau/paired-scores.json` on completion.
+
+At step zero, one pass gained seven tasks and lost four against the original baseline, while three passes gained eight and lost six. All runs used one sampled conversation per task with agent temperature 1.0. These score differences cannot establish a benefit from extra depth before training.
