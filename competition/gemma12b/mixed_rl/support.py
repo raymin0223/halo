@@ -112,8 +112,8 @@ def orchestrator(row, student, customer, seed):
             **shared,
             "api_base": student[1],
             "temperature": 1.0,
-            "top_p": 0.95,
-            "extra_body": {**thinking, "top_k": 64},
+            "top_p": 1.0,
+            "extra_body": {**thinking, "top_k": -1},
         },
     )
     user = ConfirmationUser(
@@ -139,7 +139,7 @@ def orchestrator(row, student, customer, seed):
 def run_support(row, student, customer, seed, *, logprobs_mode):
     """Run the native support episode and capture only the student's actual vLLM responses.
 
-    Supply the launcher's logprobs mode. The 64/0.95 sampler needs processed probabilities.
+    The student samples the full vocabulary and records the served policy probabilities.
     """
     from openai import DefaultHttpxClient, OpenAI
 
@@ -156,7 +156,15 @@ def run_support(row, student, customer, seed, *, logprobs_mode):
             payload = response.json()
             if payload["model"] != student[0]:
                 raise ValueError("Student engine answered with an unexpected served policy")
-            turns.append(capture_student_turn(payload, logprobs_mode=logprobs_mode, top_k=64, top_p=0.95))
+            turns.append(
+                capture_student_turn(
+                    payload,
+                    logprobs_mode=logprobs_mode,
+                    top_k=args["extra_body"]["top_k"],
+                    top_p=args["top_p"],
+                    temperature=args["temperature"],
+                )
+            )
 
     # Tau's LiteLLM adapter keeps the choice but discards engine-level prompt IDs. Intercept the raw
     # response on this episode's student client, leaving the simulated customer and other episodes independent.

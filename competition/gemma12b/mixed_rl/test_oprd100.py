@@ -35,6 +35,7 @@ def test_updater_uses_cross_model_reference_and_full_gradients(n):
     assert Path(value("--teacher")) == TEACHER
     assert Path(value("--reference")) == REFERENCE
     assert value("--support-top-k") == "100"
+    assert "--require-full-sampling" in cli
     assert "--full-loop-backprop" in cli
     assert float(value("--lr")) == schedule(n)["lr"]
     assert float(value("--strength")) == schedule(n)["lambda_plus"]

@@ -139,7 +139,7 @@ def run(args):
     graded = json.loads(args.graded.read_bytes())
     if policy_revision(args.student) != manifest["policy"]:
         raise ValueError("Student checkpoint differs from the policy that generated the round")
-    rows = replay_rows(manifest, graded, lines(args.receipts))
+    rows = replay_rows(manifest, graded, lines(args.receipts), require_full_sampling=args.require_full_sampling)
     if not rows:
         print('{"updated": false, "tokens": 0}')
         return
@@ -240,6 +240,7 @@ if __name__ == "__main__":
         "--devices", nargs=3, default=["cuda:0", "cuda:1", "cuda:2"], metavar=("STUDENT", "TEACHER", "REFERENCE")
     )
     train.add_argument("--lr", type=float, required=True)
+    train.add_argument("--require-full-sampling", action="store_true")
     train.add_argument("--support-top-k", type=int, default=10)
     train.add_argument(
         "--negative-scale", type=float, help="Absolute negative-branch coefficient; overrides its warm-up"

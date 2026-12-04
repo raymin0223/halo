@@ -87,7 +87,7 @@ def replay_digest(evidence):
     return digest(canonical([evidence.get("assistant_output_tokens"), evidence["student_turns"]]))
 
 
-def replay_rows(manifest, graded, receipts):
+def replay_rows(manifest, graded, receipts, *, require_full_sampling=False):
     """Join immutable routing and grading identities before an update consumes exact per-call prefixes."""
     if manifest["phase"] != "rollout" or manifest["routing"]["version"] != VERSION or graded["phase"] != "graded":
         raise ValueError("Expected a completed preassigned-depth rollout round")
@@ -159,6 +159,8 @@ def replay_rows(manifest, graded, receipts):
                 raise ValueError("Student response came from a different served checkpoint or depth")
             prompt, ids, logps = turn["prompt_token_ids"], turn["token_ids"], turn["token_logprobs"]
             _check_sampler(turn["top_k"], turn["top_p"], turn["temperature"], turn["logprobs_mode"])
+            if require_full_sampling and (turn["top_k"] not in (-1, 0) or turn["top_p"] != 1.0):
+                raise ValueError("This recipe requires full-vocabulary student sampling")
             if not prompt or any(type(i) is not int or i < 0 for tokens in (prompt, ids) for i in tokens):
                 raise ValueError("Missing prompt or invalid sampled token IDs")
             if (

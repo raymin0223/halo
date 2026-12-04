@@ -62,6 +62,19 @@ class ReplayTests(unittest.TestCase):
         uniform = grade_phase(self.round, self.rows, self.receipts)
         self.assertEqual(replay_rows(self.round, uniform, self.receipts), [])
 
+    def test_full_vocabulary_recipe_rejects_truncated_evaluation_receipts(self):
+        for top_k, top_p in [(64, 1.0), (-1, 0.95), (-1, 1.0)]:
+            for receipt in self.receipts:
+                for turn in receipt["evidence"]["student_turns"]:
+                    turn.update(top_k=top_k, top_p=top_p)
+            graded = grade_phase(self.round, self.rows, self.receipts)
+            if top_k > 0 or top_p < 1:
+                with self.assertRaisesRegex(ValueError, "full-vocabulary"):
+                    replay_rows(self.round, graded, self.receipts, require_full_sampling=True)
+            else:
+                rows = replay_rows(self.round, graded, self.receipts, require_full_sampling=True)
+                self.assertEqual(len(rows), 4)
+
     def test_zero_advantage_members_remain_in_the_token_denominator(self):
         labels = RouteLabels.from_levels(self.rows, {r["id"]: "medium" for r in self.rows})
         manifest = draw("release", self.rows, "model-revision-12b", 8, each=1, generations=3, difficulty=labels)

@@ -8,9 +8,11 @@
 | Teacher | `gemma-4-31B-it` | Frozen scores on the student's exact token prefixes. |
 | Teacher reference | `gemma-4-12B-it` | Frozen stock 12B IT throughout training. |
 
-The direction measures the difference between the 31B IT and stock 12B IT distributions. This difference includes the effects of model capacity and training. Compute the centered, normalized teacher-minus-reference direction over the union of the sampled action and the student's top **100** vocabulary IDs, at most 101 distinct IDs per position. All three checkpoints have the same 262,144-token ID mapping. The rollout samples with temperature 1.0, top-p 0.95 and top-k **64**. The 32,768-token cap and four-domain length penalty apply per the [mixed RL protocol](MIXED-RL.md).
+The direction measures the difference between the 31B IT and stock 12B IT distributions. This difference includes the effects of model capacity and training. Compute the centered, normalized teacher-minus-reference direction over the union of the sampled action and the student's top **100** vocabulary IDs, at most 101 distinct IDs per position. All three checkpoints have the same 262,144-token ID mapping. During training the student samples the full vocabulary with thinking enabled, temperature 1.0, top-p 1.0 and top-k disabled (vLLM `-1`). During development evaluation the candidate generates with thinking enabled, temperature 1.0, top-p 0.95 and top-k 64. The frozen τ² customer uses greedy decoding. The 32,768-token cap and four-domain length penalty apply per the [mixed RL protocol](MIXED-RL.md).
 
 The student tracks all executed recurrent passes (`loop_backprop_passes=0`). The prefix, shared core, suffix and active readers receive gradients through the executed path. One-pass groups bypass the message readers. Trainable parameters only receive a task gradient when used, and these rollout prefixes are text tokens.
+
+There are 48 readers, two for each of the 24 shared layers. The zero query gives equal weight to the B and C messages. The rank-64 down projection uses Xavier uniform initialization. Both gain and forget projections start with zero weights and biases, so each reader initially returns its input. A three-pass gradient probe on the converted 12B showed that the gain and forget projections receive gradients on the first backward, followed by the down projection and query after the gates have been updated.
 
 ## Schedule
 
@@ -42,6 +44,10 @@ Draw uniformly within domain. Across the 16 drawn problems, assign the two harde
 Each round uses a distinct student checkpoint for serving and policy verification. The updater publishes a complete HF model and optimizer atomically. The latest working checkpoint remains available to the next round. Keep the most recent five-update recovery checkpoint until a newer one is complete. Permanently retain **updates 20, 40, 60, 80 and 100** with optimizer state. Keep a per-round JSON history of metrics after pruning. For example, at update 26 retain 20, 25 and 26. At update 40 retain 20 and 40. Budget approximately 67 GiB per complete checkpoint on this backbone, plus transient space during publication.
 
 At update 20, run a paired development check on the initialized and trained Inkling at depths 1, 2 and 3. Each model/depth uses the same six τ², four AgentHop and four AppWorld tasks, with one trajectory per task. Report the task counts and paired outcomes by benchmark and depth. The small panel measures early regressions and cannot determine a seven-benchmark aggregate. The three candidate depths can run in parallel, alongside the fixed τ² customer on the fourth B200. The first full paired evaluation has 84 task trajectories if neither side has a cached result. Use a fresh set of GPU slots after rollout and training processes exit.
+
+For timing context, the earlier single-checkpoint SFT evaluation ran four domains concurrently. From candidate server startup, the AgentHop subset finished in 5m18s, AppWorld in 6m25s, and τ² in 6m59s. Four additional SWE-bench Verified tasks, using OpenHands with 50 turns, completed official grading at 14m48s. Three SWE trials had empty patches. SWE remains in the training pool and outside the 14-task quick evaluation. The new evaluation has two model waves and runs three depths in parallel in each wave. Its wall time has yet to be measured.
+
+At update 20, inspect the accepted group counts at each depth alongside the paired task scores. A deep group with uniform success or failure contributes no gradient to the readers. One changed outcome moves a four-task benchmark by 25 percentage points at that depth.
 
 ## Run a round
 

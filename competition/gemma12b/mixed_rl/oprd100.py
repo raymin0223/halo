@@ -88,6 +88,7 @@ def updater_command(folder, student, output, update):
         str(rates["lambda_minus"]),
         "--support-top-k",
         str(SUPPORT_TOP_K),
+        "--require-full-sampling",
         "--full-loop-backprop",
     ]
 
@@ -122,6 +123,8 @@ def run(args):
                     "teacher": str(TEACHER),
                     "teacher_reference": str(REFERENCE),
                     "updates": UPDATES,
+                    "rollout_sampling": {"thinking": True, "temperature": 1.0, "top_p": 1.0, "top_k": -1},
+                    "eval_sampling": {"thinking": True, "temperature": 1.0, "top_p": 0.95, "top_k": 64},
                     "support_top_k": SUPPORT_TOP_K,
                     "loop_backprop_passes": 0,
                     "milestones": {i: schedule(i) for i in (1, 5, 20, 44, 45, 100)},

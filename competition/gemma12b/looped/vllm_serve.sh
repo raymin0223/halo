@@ -52,7 +52,7 @@ PY
 served_names=("$2")
 generation_options=(--generation-config "$base" --override-generation-config '{"max_new_tokens":32768}')
 if [[ ${HALO_OPRD_ROLLOUT:-0} == 1 ]]; then
-    generation_options=(--generation-config vllm --override-generation-config '{"max_new_tokens":32768}' --logprobs-mode processed_logprobs)
+    generation_options=(--generation-config vllm --override-generation-config '{"max_new_tokens":32768,"temperature":1.0,"top_p":1.0,"top_k":-1}' --logprobs-mode processed_logprobs)
     alias=$("$runtime/bin/python" - "$checkpoint" "$5" <<'PYTHON'
 import sys
 from pathlib import Path

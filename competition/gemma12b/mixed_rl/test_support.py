@@ -5,7 +5,7 @@ import unittest
 from tau2.data_model.message import AssistantMessage, ToolCall, UserMessage
 
 from competition.gemma12b.mixed_rl.pool import BASE, lines
-from competition.gemma12b.mixed_rl.support import grade, start_support
+from competition.gemma12b.mixed_rl.support import grade, orchestrator, start_support
 
 
 def simulation(task, messages):
@@ -23,6 +23,15 @@ def simulation(task, messages):
 
 
 class SupportControls(unittest.TestCase):
+    def test_actor_samples_from_the_full_vocabulary(self):
+        row = next(iter(lines(BASE / "support/tasks.jsonl")))
+        url = "http://localhost:8000/v1"
+        episode = orchestrator(row, ("policy", url), ("customer", url), seed=42)
+        actor = episode.agent.llm_args
+        self.assertEqual((actor["temperature"], actor["top_p"], actor["extra_body"]["top_k"]), (1.0, 1.0, -1))
+        self.assertTrue(actor["extra_body"]["chat_template_kwargs"]["enable_thinking"])
+        self.assertEqual(episode.user.llm_args["temperature"], 0)
+
     def test_replay(self):
         rows = list(lines(BASE / "support/tasks.jsonl"))
         for domain in ("airline", "retail"):
