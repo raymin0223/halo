@@ -9,7 +9,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from competition.gemma12b.mixed_rl.pool import BASE, ROOT, atomic, canonical, digest
-from competition.gemma12b.mixed_rl.software_reward import grade
+from competition.gemma12b.mixed_rl.software_gym import directory as gym_directory
+from competition.gemma12b.mixed_rl.software_reward import asset_dir, grade
 
 WORKER = Path(__file__).with_name("software_worker.sh")
 
@@ -61,9 +62,16 @@ def grade_patches(task, patches, *, guest_socket=None):
         for patch in dict.fromkeys(patches):
             h = digest(patch.encode())
             cached = folder / (h + ".json")
-            if cached.exists():
+            source = cached
+            if not patch and not cached.is_file():
+                controls = gym_directory(uid) if task["source"] == "swe_gym" else asset_dir(uid)
+                source = controls / "negative.json"
+            if source.is_file():
                 try:
-                    results[patch] = checked(task, patch, cached.read_bytes())
+                    data = source.read_bytes()
+                    results[patch] = checked(task, patch, data)
+                    if source != cached:
+                        atomic(cached, data)
                     continue
                 except (ValueError, KeyError):
                     pass

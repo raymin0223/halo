@@ -16,7 +16,7 @@ from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
-from competition.gemma12b.mixed_rl import software_evidence, software_offline_data
+from competition.gemma12b.mixed_rl import software_evidence, software_offline_data, software_selection
 from competition.gemma12b.mixed_rl.software_reward import (
     FAMILY,
     FIXTURE,
@@ -46,7 +46,7 @@ def unique_pytest_files(get_test_cmd, prefix, instance, f2p_only=False):
     return prefix + " " + " ".join(map(str, unique)), unique
 
 
-def run(iid, patch_path, output_path, *, control_run=False):
+def run(iid, patch_path, output_path, *, control_run=False, select_required=False):
     if not control_run and not has_controls(iid):
         raise ValueError("Fixture controls pending")
     # The launcher forwards the guest's Docker daemon. Never use the host/default Docker daemon.
@@ -83,6 +83,10 @@ def run(iid, patch_path, output_path, *, control_run=False):
 
     _, control, _ = fixture()
     row, expected = native_inputs(iid)
+    if not control_run:
+        select_required = software_selection.approved(asset_dir(iid), expected)
+    if select_required and expected.get("fixture_sha256") != software_selection.FIXTURE:
+        raise ValueError("Uncalibrated required-test selector")
     patch_text = patch_path.read_bytes().decode("utf-8")
     from swesmith.profiles import registry
 
@@ -116,6 +120,8 @@ def run(iid, patch_path, output_path, *, control_run=False):
             ("halo-swe-gate-spec.json", spec),
             ("software_pytest_evidence.py", observer),
         ]
+        if select_required:
+            files.append(("software_pytest_required.py", software_selection.PLUGIN.read_bytes()))
         files.append(("halo-prettytable.bundle", bundle_for(iid).read_bytes()))
         for name, body in files:
             item = tarfile.TarInfo(name)
@@ -135,7 +141,8 @@ def run(iid, patch_path, output_path, *, control_run=False):
             **kwargs.get("environment", {}),
             "PYTEST_ADDOPTS": original_env.get("PYTEST_ADDOPTS", "")
             + " -p swe_rl_pytest_gate -p software_pytest_evidence"
-            + (" -p software_pytest_offline" if offline else ""),
+            + (" -p software_pytest_offline" if offline else "")
+            + (" -p software_pytest_required" if select_required else ""),
             "PYTHONPATH": "/opt:" + original_env.get("PYTHONPATH", ""),
             "HALO_SWE_GATE_SPEC": "/opt/halo-swe-gate-spec.json",
             "HALO_SWE_GATE_REPORT": "/tmp/halo-swe-gate-result.json",
@@ -228,6 +235,8 @@ def run(iid, patch_path, output_path, *, control_run=False):
     patch_hash = digest(patch_text.encode())
     report = {"binding": expected, "patch_sha256": patch_hash, "native": native, "gate": gate, "status": "completed"}
     report.update(upstream_timeout=upstream_timeout, source_timeout=profile.timeout, actual_failures=actual)
+    if select_required:
+        report["required_only_selector_sha256"] = digest(software_selection.PLUGIN.read_bytes())
     if control_run:
         software_evidence.preserve(
             RUN_EVALUATION_LOG_DIR / run_id / row["instance_id"],
@@ -240,7 +249,14 @@ def run(iid, patch_path, output_path, *, control_run=False):
         "source": "swe_smith",
         "env": {"fixture_status": "native_controls_passed", "dataset_revision": control["dataset_revision"]},
     }
-    raw = (adjudicate if control_run else grade)(task, evidence)
+    try:
+        raw = (adjudicate if control_run else grade)(task, evidence)
+    except ValueError:
+        if not control_run:
+            software_evidence.preserve(
+                RUN_EVALUATION_LOG_DIR / run_id / iid, output_path.parent / ("logs-" + output_path.stem), report
+            )
+        raise
     tmp = output_path.with_name(output_path.name + "." + uuid.uuid4().hex + ".tmp")
     tmp.write_text(json.dumps(evidence) + "\n")
     tmp.replace(output_path)
@@ -278,8 +294,14 @@ if __name__ == "__main__":
     parser.add_argument("receipt", type=Path, nargs="?")
     parser.add_argument("--instance", default=FIXTURE_ID)
     parser.add_argument("--controls", action="store_true")
+    parser.add_argument("--verify-required-selection", action="store_true")
     args = parser.parse_args()
-    if args.controls:
+    if args.verify_required_selection:
+        if not has_controls(args.instance):
+            raise ValueError("Complete full native controls before comparing selectors")
+        row, pin = native_inputs(args.instance)
+        software_selection.verify(asset_dir(args.instance), row, pin, run)
+    elif args.controls:
         calibrate(args.instance)
     elif args.patch is not None and args.receipt is not None:
         run(args.instance, args.patch, args.receipt)

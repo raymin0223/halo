@@ -68,7 +68,27 @@ def prepare(task):
     locks.mkdir(parents=True, exist_ok=True)
     with (locks / digest(task["id"].encode())).open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        return _prepare(task)
+        uid = _prepare(task)
+        if uid == "pandas-dev__pandas.95280573.func_pm_ctrl_shuffle__bvaujk44":
+            from competition.gemma12b.mixed_rl import software_reward, software_selection
+
+            _, pin = software_reward.native_inputs(uid)
+            if pin.get("fixture_sha256") == software_selection.FIXTURE and not software_selection.approved(
+                software_reward.asset_dir(uid), pin
+            ):
+                worker = Path(__file__).with_name("software_worker.sh")
+                try:
+                    subprocess.run(
+                        ["bash", str(worker), "--instance", uid, "--verify-required-selection"],
+                        check=True,
+                        cwd=ROOT,
+                        timeout=2100,
+                    )
+                except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+                    print(
+                        f"Full native tests remain active after optional selector comparison failed: {exc}", flush=True
+                    )
+        return uid
 
 
 def _prepare(task):

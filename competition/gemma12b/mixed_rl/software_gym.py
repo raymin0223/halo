@@ -134,11 +134,22 @@ def reuse_pandas_extensions(commands, row, model_patch):
             ["git", "apply", "--numstat", "-z", "--no-index"], input=model_patch, capture_output=True
         )
         records = result.stdout.rstrip(b"\0").split(b"\0")
-        if result.returncode or not all(
-            re.fullmatch(rb"[0-9]+\t[0-9]+\t(pandas/(core|tests)/[-./\w]+\.py|doc/[-./\w]+\.rst)", item)
-            for item in records
-        ):
+        new_scripts = set(
+            re.findall(
+                rb"(?m)^diff --git a/((?:repro(?:duce|duction)?|check|find|explore|test)(?:_[a-zA-Z0-9_]+)*\.py)"
+                rb" b/\1\nnew file mode 100644\n",
+                model_patch,
+            )
+        )
+        if result.returncode:
             return commands
+        for record in records:
+            match = re.fullmatch(rb"[0-9]+\t[0-9]+\t([^\t]+)", record)
+            if not match or not (
+                match[1] in new_scripts
+                or re.fullmatch(rb"pandas/(core|tests)/[-./\w]+\.py|doc/[-./\w]+\.rst", match[1])
+            ):
+                return commands
     # If the stock image lacks a matching in-tree extension, fall back to its original build.
     probe = (
         f'test "$(git rev-parse HEAD)" = {row["base_commit"]} && '
