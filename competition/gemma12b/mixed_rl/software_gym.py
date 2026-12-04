@@ -122,6 +122,33 @@ def gate_spec(row):
     ).encode()
 
 
+def reuse_pandas_extensions(commands, row, model_patch):
+    """Use the image's native extensions for Python-only edits to its exact pandas checkout."""
+    install = "python -m pip install -ve . --no-build-isolation -Ceditable-verbose=true"
+    if row["repo"].lower() != "pandas-dev/pandas" or not re.fullmatch(r"[0-9a-f]{40}", row["base_commit"]):
+        return commands
+    if model_patch:
+        if re.search(rb"(?m)^(rename|copy) (from|to) ", model_patch):
+            return commands
+        result = subprocess.run(
+            ["git", "apply", "--numstat", "-z", "--no-index"], input=model_patch, capture_output=True
+        )
+        records = result.stdout.rstrip(b"\0").split(b"\0")
+        if result.returncode or not all(
+            re.fullmatch(rb"[0-9]+\t[0-9]+\t(pandas/(core|tests)/[-./\w]+\.py|doc/[-./\w]+\.rst)", item)
+            for item in records
+        ):
+            return commands
+    # If the stock image lacks a matching in-tree extension, fall back to its original build.
+    probe = (
+        f'test "$(git rev-parse HEAD)" = {row["base_commit"]} && '
+        "python -c 'from pathlib import Path; import pandas, pandas._libs.interval as ext; "
+        'root=Path("/testbed/pandas"); assert Path(pandas.__file__).resolve().parent == root; '
+        'assert Path(ext.__file__).resolve().parent == root / "_libs"\''
+    )
+    return [s.replace(install, f"{{ {probe} || {{ {install}; }}; }}") for s in commands]
+
+
 def verdict(task, evidence):
     row, pin = source(task["id"])
     report = evidence["report"]
@@ -198,6 +225,8 @@ def run(iid, model_patch, dest, calibrating=False):
         row["base_commit"],
         row["test_patch"],
     )
+    patch_data = model_patch.read_bytes()
+    commands = reuse_pandas_extensions(commands, row, patch_data)
     spec = TestSpec(
         instance_id=iid.lower(),
         repo=row["repo"].lower(),
@@ -219,7 +248,7 @@ def run(iid, model_patch, dest, calibrating=False):
     if len(images) != 1:
         raise ValueError("Expected exact stock Gym environment on the guest")
     run_id = "gym-" + uuid.uuid4().hex
-    patch_text = model_patch.read_bytes().decode()
+    patch_text = patch_data.decode()
     pred = {"instance_id": spec.instance_id, "model_name_or_path": "policy", "model_patch": patch_text}
 
     actual = {}
