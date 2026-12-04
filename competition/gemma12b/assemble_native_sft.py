@@ -165,9 +165,43 @@ def build_part(part, workers):
         stage.rename(target)
 
 
-def combine():
-    if DEST.exists():
-        raise FileExistsError(DEST)
+APP6K = base.PHASE / "sft-native-app6k"
+
+
+def envscaler_selection():
+    """Equalize turns across tasks, preserving endpoints and spacing intermediate decisions."""
+    tasks = defaultdict(list)
+    for line in (PARTS / "parent-ready/provenance.jsonl").read_text().splitlines():
+        record = json.loads(line)
+        if record["source"] == "envscaler":
+            tasks[record["id"]].append(record["turn"])
+    budget = 5600  # The other 400 app decisions are 80 AppWorld and 320 AiTZ.
+    if not len(tasks) <= budget <= sum(map(len, tasks.values())):
+        raise ValueError("EnvScaler turn budget is outside the available task coverage")
+    ordered = sorted(tasks, key=lambda task: hashlib.sha256(task.encode()).digest())
+    quotas = Counter()
+    while budget:
+        for task in ordered:
+            if quotas[task] < len(tasks[task]):
+                quotas[task] += 1
+                budget -= 1
+                if not budget:
+                    break
+    keep = set()
+    for task, count in quotas.items():
+        turns = sorted(tasks[task])
+        for i in range(count):
+            index = round(i * (len(turns) - 1) / (count - 1)) if count > 1 else 0
+            keep.add((task, turns[index]))
+    if len(keep) != 5600:
+        raise ValueError("EnvScaler turn identities are not unique")
+    return keep
+
+
+def combine(dest=DEST):
+    if dest.exists():
+        raise FileExistsError(dest)
+    keep = envscaler_selection() if dest == APP6K else None
     datasets, conversations, turns = [], defaultdict(set), Counter()
     sources = defaultdict(set)
     source_turns = Counter()
@@ -176,7 +210,7 @@ def combine():
     largest = Counter()
     total_tokens = Counter()
     with tempfile.TemporaryDirectory(dir=base.PHASE) as tmp:
-        output = Path(tmp) / DEST.name
+        output = Path(tmp) / dest.name
         output.mkdir()
         with (output / "provenance.jsonl").open("w") as log:
             for part in PART_NAMES:
@@ -187,6 +221,8 @@ def combine():
                 with (folder / "provenance.jsonl").open() as source:
                     for index, line in zip(range(len(data)), source, strict=True):
                         r = json.loads(line)
+                        if keep is not None and r["source"] == "envscaler" and (r["id"], r["turn"]) not in keep:
+                            continue
                         if r["rendered_tokens"] != columns["rendered_length"][index].as_py():
                             raise ValueError("Row and manifest length mismatch")
                         image_refs = columns["images"][index].as_py() or []
@@ -231,7 +267,9 @@ def combine():
         }
         (output / "selection.json").write_text(json.dumps(summary, indent=2) + "\n")
         print(summary)
-        output.rename(DEST)
+        if keep is not None and turns["app"] != 6000:
+            raise ValueError("Expected exactly 6000 app training rows after deduplication")
+        output.rename(dest)
 
 
 def verify_row(item):
@@ -260,12 +298,12 @@ def verify_row(item):
     return record["domain"], target_size, bool(row["images"]), served.endswith("<|channel>thought\n")
 
 
-def verify(workers):
+def verify(workers, dest=DEST):
     """Reload the published Arrow data and compare every actual batch with a stock serving request."""
-    ds = load_from_disk(str(DEST))
+    ds = load_from_disk(str(dest))
     if not ds["test"].data.table.equals(load_from_disk(str(PARENT))["test"].data.table):
         raise ValueError("Historical pilot holdout differs from its parent")
-    manifest = DEST / "provenance.jsonl"
+    manifest = dest / "provenance.jsonl"
     rows, tokens, supplied_openers, images = Counter(), Counter(), Counter(), 0
     base.init_worker()
     with manifest.open() as stream, multiprocessing.get_context("fork").Pool(workers) as pool:
@@ -277,7 +315,7 @@ def verify(workers):
             tokens[domain] += size
             images += has_image
             supplied_openers[domain] += supplied
-    domains = json.loads((DEST / "selection.json").read_text())["domains"]
+    domains = json.loads((dest / "selection.json").read_text())["domains"]
     if rows != {d: v["training_rows"] for d, v in domains.items()} or tokens != {
         d: v["target_tokens"] for d, v in domains.items()
     }:
@@ -292,10 +330,10 @@ def verify(workers):
             "original_holdout_rows": len(ds["test"]),
             "provenance_sha256": hashlib.file_digest(stream, "sha256").hexdigest(),
         }
-    with tempfile.NamedTemporaryFile("w", dir=DEST, delete=False) as output:
+    with tempfile.NamedTemporaryFile("w", dir=dest, delete=False) as output:
         json.dump(result, output, indent=2)
         output.write("\n")
-    Path(output.name).replace(DEST / "validation.json")
+    Path(output.name).replace(dest / "validation.json")
     print(result)
 
 
@@ -303,10 +341,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("part", choices=(*PART_NAMES, "combine", "verify"))
     parser.add_argument("--workers", type=int, default=12)
+    parser.add_argument("--app-6k", action="store_true", help="Build or verify the 6,000-row app mix")
     args = parser.parse_args()
+    if args.app_6k and args.part not in ("combine", "verify"):
+        parser.error("--app-6k applies to combine and verify")
+    dest = APP6K if args.app_6k else DEST
     if args.part == "combine":
-        combine()
+        combine(dest)
     elif args.part == "verify":
-        verify(args.workers)
+        verify(args.workers, dest)
     else:
         build_part(args.part, args.workers)
