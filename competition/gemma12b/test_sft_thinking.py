@@ -94,6 +94,33 @@ class ThinkingTargets(unittest.TestCase):
             torch.autograd.grad(dense_loss, head.weight)[0], torch.autograd.grad(target_loss, head.weight)[0]
         )
 
+    def test_terminal_prefix_uses_stock_history_and_generates_mixed_tool_reply(self):
+        call = {"type": "function", "id": "c1", "function": {"name": "read", "arguments": {"path": "one"}}}
+        history = [
+            {"role": "user", "content": "Read both files."},
+            {"role": "assistant", "content": "Checking file one.", "tool_calls": [call]},
+            {"role": "tool", "name": "read", "tool_call_id": "c1", "content": "First result"},
+        ]
+        target = {
+            "role": "assistant",
+            "content": "Opening file two.",
+            "reasoning": "Read the other one.",
+            "tool_calls": [{**call, "id": "c2"}],
+            "halo_native_target": True,
+        }
+        row = self.example([*history, target], [1])
+        batch = SelectedTargetCollator(self.native)([row])
+        prefix = self.original.apply_chat_template(
+            history, enable_thinking=True, tokenize=False, add_generation_prompt=True
+        )
+        prefix_ids = self.tok.encode(prefix, add_special_tokens=False)
+        scored = (batch["labels"][0] != -100).nonzero().flatten()
+        self.assertEqual(scored[0].item(), len(prefix_ids))
+        self.assertEqual(batch["input_ids"][0, : len(prefix_ids)].tolist(), prefix_ids)
+        answer = self.tok.decode(batch["labels"][0, scored].tolist())
+        self.assertTrue(answer.startswith("Read the other one.\n<channel|>Opening file two.<|tool_call>"))
+        self.assertTrue(answer.endswith("<tool_call|><|tool_response>"))
+
     def test_response_limit_and_export(self):
         prompt = [{"role": "user", "content": "Count"}]
         for length in (32768, 32769):

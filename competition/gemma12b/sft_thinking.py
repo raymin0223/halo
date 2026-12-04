@@ -86,6 +86,7 @@ class _TrainingProcessor(ProcessorMixin):
     canonical_assistant = staticmethod(canonical_assistant)
 
     def __init__(self, processor):
+        self.stock_processor = processor
         self.processor = copy(processor)
         template = processor.chat_template
         if (
@@ -113,7 +114,35 @@ class _TrainingProcessor(ProcessorMixin):
             "{{- thinking_text + '\\n<channel|>' -}}"
             "{%- elif role == 'model' and after_tool -%}{{- '<channel|>' -}}{%- endif -%}"
         )
+        # Terminal-prefix data uses the serving template verbatim for earlier turns.
+        # Historical reasoning fields follow the request that would be sent to the model.
+        terminal = "messages[-1].get('halo_native_target')"
+        history = generated_start + thought
+        thinking = (
+            "{%- if " + terminal + " and not loop.last -%}" + history + "{%- else -%}" + thinking + "{%- endif -%}"
+        )
         active = active.replace(thought, thinking)
+        # On the served request the history ends before the marked reply. The stock
+        # template closes a tool turn that also included visible assistant text.
+        # Preserve that closer even when the next target is present in a training row.
+        active = active.replace(
+            "{%- set next_nt.role = loop_messages[j]['role'] -%}",
+            "{%- set next_nt.terminal = loop_messages[j].get('halo_native_target') -%}"
+            "{%- set next_nt.role = loop_messages[j]['role'] -%}",
+        ).replace(
+            "{%- elif continues_into_next -%}",
+            "{%- elif continues_into_next and not (next_nt.terminal and ns_tr_out.flag and has_content) -%}",
+        )
+        # Native generation can emit a visible preamble before a tool call. The stock
+        # history serializer places recorded content after calls and observations.
+        mixed = terminal + " and loop.last and message.get('tool_calls')"
+        active = active.replace(
+            "{%- if message.get('tool_calls') -%}",
+            "{%- if " + mixed + " -%}{%- if message.content is string -%}{{- message.content | trim -}}"
+            "{%- else -%}{%- for part in message.content or [] -%}{{- part.text | trim -}}{%- endfor -%}"
+            "{%- endif -%}{%- endif -%}" + "{%- if message.get('tool_calls') -%}",
+            1,
+        ).replace("{{- captured_content -}}", "{%- if not (" + mixed + ") -%}{{- captured_content -}}{%- endif -%}")
         before_next = "{#- Track previous non-tool role"
         active = active.replace(
             before_next,

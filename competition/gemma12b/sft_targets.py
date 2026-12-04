@@ -58,9 +58,52 @@ def _selection(row, count):
     return sorted(selected)
 
 
+def native_terminal_mask(row, native):
+    """Match the exact served input IDs and mask all but the generated terminal reply."""
+    history = row["history"]
+    fields = json.loads(history[-1]["fields_json"])
+    ordinal = sum(m["role"] == "assistant" for m in history) - 1
+    if row["supervised_assistant_turns"] != [ordinal] or not fields.get("reasoning", "").strip():
+        raise ValueError("A native terminal row needs a single rationale-bearing terminal target")
+    kwargs = vlm_row_template_kwargs(row)
+    processor, tok = native.processor, native.tokenizer
+    prompt = render_vlm_text(
+        processor.stock_processor, history[:-1], add_generation_prompt=True, enable_thinking=True, **kwargs
+    )
+    full = render_vlm_text(processor, history, **kwargs)
+    header = "<|channel>thought\n"
+    rationale = fields["reasoning"] + "\n<channel|>"
+    expected = rationale if prompt.endswith(header) else header + rationale
+    if not full.startswith(prompt + expected):
+        raise ValueError("Served input and rendered target disagree at the thought boundary")
+    prompt_ids, all_ids = tok([prompt, full], add_special_tokens=False)["input_ids"]
+    stop = tok.convert_tokens_to_ids("<|tool_response>" if fields.get("tool_calls") else "<turn|>")
+    left = len(prompt_ids)
+    if all_ids[:left] != prompt_ids:
+        raise ValueError("Tokenizer changed the served input at the response boundary")
+    right = next((i + 1 for i in range(left, len(all_ids)) if all_ids[i] in native.eos_token_ids), None)
+    if right is None or all_ids[right - 1] != stop or tok.decode(all_ids[right:]).strip():
+        raise ValueError("Invalid native response terminator")
+    response = all_ids[left:right]
+    opening, closing = tok.convert_tokens_to_ids(["<|channel>", "<channel|>"])
+    if response.count(opening) != int(not prompt.endswith(header)) or response.count(closing) != 1:
+        raise ValueError("The target contains nested or unmatched thought delimiters")
+    if right - left > MAX_RESPONSE_TOKENS:
+        raise ValueError("Native response exceeds 32768 generated tokens")
+    mask = {
+        "terminal": ordinal,
+        "generated": len(response),
+        "trailing": len(all_ids) - right,
+        "digest": _digest(torch.tensor(response, dtype=torch.long)),
+    }
+    return {"sft_target_mask": json.dumps(mask, separators=(",", ":"))}, len(all_ids), len(response)
+
+
 def bake_targets(row, *, native):
     """One CPU pass over rendered text. Image expansion does not change the assistant token signature."""
     history, processor, tokenizer = row["history"], native.processor, native.tokenizer
+    if history and json.loads(history[-1].get("fields_json") or "{}").get("halo_native_target"):
+        return native_terminal_mask(row, native)[0]
     assistant = [i for i, m in enumerate(history) if m["role"] == "assistant"]
     selected = _selection(row, len(assistant))
     if not selected:
@@ -134,9 +177,31 @@ class SelectedTargetCollator:
 
     def __call__(self, examples):
         batch = self.native(examples)
-        for example, ids, labels in zip(examples, batch["input_ids"], batch["labels"], strict=True):
-            digest, selected, slices = json.loads(example["sft_target_mask"])
+        for example, ids, labels, attention in zip(
+            examples, batch["input_ids"], batch["labels"], batch["attention_mask"], strict=True
+        ):
+            mask = json.loads(example["sft_target_mask"])
             assistant_count = sum(message["role"] == "assistant" for message in example["history"])
+            if isinstance(mask, dict):
+                # A served post-tool continuation can follow a closed previous turn
+                # without a fresh model-role marker. Its exact generated suffix was
+                # identified against the stock serving prefix before image expansion.
+                if [mask["terminal"]] != _selection(example, assistant_count) or mask[
+                    "terminal"
+                ] != assistant_count - 1:
+                    raise ValueError("Stored terminal index differs from the selected assistant")
+                positions = attention.nonzero().flatten()
+                right = len(positions) - mask["trailing"]
+                left = right - mask["generated"]
+                if not (0 < left < right <= len(positions) and right - left <= MAX_RESPONSE_TOKENS):
+                    raise ValueError("Terminal response lies outside the attended input or output budget")
+                indices = positions[left:right]
+                if _digest(ids[indices]) != mask["digest"]:
+                    raise ValueError("The actual generated suffix differs from the measured terminal response")
+                labels.fill_(-100)
+                labels[indices] = ids[indices]
+                continue
+            digest, selected, slices = mask
             if selected != _selection(example, assistant_count) or len(slices) != len(selected):
                 raise ValueError("The selected assistant turns differ from the prepared target mask.")
             positions = torch.nonzero(labels != -100).flatten()

@@ -23,6 +23,7 @@ export HALO_SWE_GRADE_WORKERS="${HALO_SWE_GRADE_WORKERS:-8}"
 action=${1:-}
 if (( $# )); then shift; fi
 case "$action" in
+  prepare-native-sft) exec "$runtime/bin/python" -m competition.gemma12b.assemble_native_sft "$@" ;;
   prepare-thought-sft) exec "$runtime/bin/python" -m competition.gemma12b.select_thought_sft "$@" ;;
   selected-eval) exec "$runtime/bin/python" "$recipe/run_selected_evals.py" "$@" ;;
   eval) exec "$runtime/bin/python" "$recipe/agent_eval.py" eval "$@" ;;
@@ -47,5 +48,5 @@ case "$action" in
     export CUDA_DEVICE_MAX_CONNECTIONS=1
     exec "$runtime/bin/python" -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node=4 \
       "$entrypoint" "$config" "$@" ;;
-  *) echo "Usage: bash $recipe/b200.sh {prepare-agents|prepare-thought-sft|selected-eval|eval|agent-eval|swe-openhands|app-react|collect|progress|sft|sft-main|compare} [arguments]" >&2; exit 2 ;;
+  *) echo "Usage: bash $recipe/b200.sh {prepare-agents|prepare-thought-sft|prepare-native-sft|selected-eval|eval|agent-eval|swe-openhands|app-react|collect|progress|sft|sft-main|compare} [arguments]" >&2; exit 2 ;;
 esac
