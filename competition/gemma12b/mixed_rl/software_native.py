@@ -7,10 +7,12 @@ import argparse
 import io
 import json
 import os
+import re
 import sys
 import tarfile
 import time
 import uuid
+from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
@@ -29,6 +31,19 @@ from competition.gemma12b.mixed_rl.software_reward import (
     has_controls,
     native_inputs,
 )
+
+
+def unique_pytest_files(get_test_cmd, prefix, instance, f2p_only=False):
+    """Remove repeated file arguments from SWE-smith's native pytest command."""
+    command, paths = get_test_cmd(instance, f2p_only=f2p_only)
+    if not paths or not re.search(r"(?:^|[ /;])pytest(?: |$)", prefix):
+        return command, paths
+    # Custom profiles may return selectors or shell expressions instead of file arguments.
+    names = list(map(str, paths))
+    if command != prefix + " " + " ".join(names) or not all(name.endswith(".py") for name in names):
+        return command, paths
+    unique = list(dict.fromkeys(paths))
+    return prefix + " " + " ".join(map(str, unique)), unique
 
 
 def run(iid, patch_path, output_path, *, control_run=False):
@@ -154,6 +169,7 @@ def run(iid, patch_path, output_path, *, control_run=False):
     try:
         with (
             patch.object(registry, "get_from_inst", return_value=profile),
+            patch.object(profile, "get_test_cmd", partial(unique_pytest_files, profile.get_test_cmd, profile.test_cmd)),
             patch.object(ContainerCollection, "create", create),
             patch.object(Container, "start", start),
             patch.object(utils, "cleanup_container", capture),
