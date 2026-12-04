@@ -102,7 +102,7 @@ def preserve_control_deadline(run_id, folder, dest, binding, patch_bytes):
             dest,
             {
                 "status": "timeout",
-                "source_timeout": 300,
+                "source_timeout": limits.get("whole_case_timeout_seconds", 300),
                 "deadline": "whole_case",
                 "binding": binding,
                 "patch_sha256": hashlib.sha256(patch_bytes).hexdigest(),

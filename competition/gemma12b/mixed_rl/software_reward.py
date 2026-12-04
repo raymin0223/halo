@@ -92,6 +92,11 @@ def native_inputs(iid):
     spec = json.dumps(
         {"fail_to_pass": row["FAIL_TO_PASS"], "pass_to_pass": row["PASS_TO_PASS"], "order_verified": True}
     ).encode()
+    # This pinned Faker suite exceeded 240 seconds after passing 1,753 tests in a training guest.
+    if iid == "joke2k__faker.8b401a7d.func_pm_remove_cond__b3tw1s4y" and pin.get("fixture_sha256") == (
+        "dafbc98c8416e9aab7afc4b5c71979dbcb469470939d6d01d8f91290adcf8225"
+    ):
+        pin = {**pin, "grading_timeouts": {"test": 360, "case": 420}}
     base = legacy_binding()
     return row, {**base, "image_id": fixture()[1]["loaded_daemon_image_id"], **pin, "gate_spec_sha256": digest(spec)}
 

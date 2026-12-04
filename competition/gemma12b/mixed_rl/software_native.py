@@ -53,8 +53,9 @@ def run(iid, patch_path, output_path, *, control_run=False):
     if not os.environ.get("DOCKER_HOST", "").startswith("unix:///tmp/halo-swe-"):
         raise ValueError("Private guest Docker socket required")
     sys.path.insert(0, str(FIXTURE))
-    from limits import GradingDeadline, bounded_run
     from profile_metadata import install_public_metadata
+
+    from competition.gemma12b.mixed_rl.software_limits import GradingDeadline, bounded_run
 
     if asset_dir(iid).parent == FAMILY:
         install_public_metadata()
@@ -89,8 +90,10 @@ def run(iid, patch_path, output_path, *, control_run=False):
     profile = registry.get_from_inst(row)
     # Allow the training guest more wall time for profiles using the upstream 90-second default.
     upstream_timeout = profile.timeout
-    if upstream_timeout == 90:
-        profile.timeout = 240
+    profile.timeout = expected.get("grading_timeouts", {}).get(
+        "test", 240 if upstream_timeout == 90 else upstream_timeout
+    )
+    wall_seconds = expected.get("grading_timeouts", {}).get("case", 300)
     if profile.image_name.split("/", 1)[-1] != image_name.split("/", 1)[-1] or profile._is_repo_private():
         raise ValueError("Registry profile does not match pinned public image")
     native_image = docker.from_env().images.get(image_name + ":i-was-a-digest")
@@ -187,7 +190,16 @@ def run(iid, patch_path, output_path, *, control_run=False):
             patch.object(Container, "start", start),
             patch.object(utils, "cleanup_container", capture),
         ):
-            status = bounded_run(run_evaluation, pred, row.copy(), run_id, f2p_only=False, is_gold=False)
+            status = bounded_run(
+                run_evaluation,
+                pred,
+                row.copy(),
+                run_id,
+                source_seconds=profile.timeout,
+                wall_seconds=wall_seconds,
+                f2p_only=False,
+                is_gold=False,
+            )
     except GradingDeadline:
         if control_run:
             software_evidence.preserve_control_deadline(

@@ -203,13 +203,13 @@ def run(iid, model_patch, dest, calibrating=False):
         raise ValueError("Private guest Docker socket required")
     sys.path.insert(0, str(HARN))
     sys.path.insert(0, str(FIXTURE))
-    from limits import GradingDeadline, bounded_run
     from swebench.harness import run_evaluation as harness
     from swebench.harness.constants import MAP_REPO_VERSION_TO_SPECS
     from swebench.harness.grading import get_logs_eval
     from swebench.harness.test_spec import TestSpec, make_eval_script_list
 
     import docker
+    from competition.gemma12b.mixed_rl.software_limits import GradingDeadline, bounded_run
 
     row, pin = source(iid)
     if not calibrating and not has_controls(iid):
@@ -293,7 +293,7 @@ def run(iid, model_patch, dest, calibrating=False):
     folder = Path("logs/run_evaluation") / run_id / "policy" / spec.instance_id
     try:
         with patch.object(harness, "build_container", prebuilt), patch.object(harness, "cleanup_container", cleanup):
-            final = bounded_run(execute, pred, row, run_id)
+            final = bounded_run(execute, pred, row, run_id, source_seconds=290)
     except GradingDeadline:
         if calibrating:
             software_evidence.preserve_control_deadline(
