@@ -5,11 +5,12 @@ import argparse
 import json
 import subprocess
 import sys
+from collections import defaultdict
 from pathlib import Path
 
 from competition.gemma12b.mixed_rl.oprd_checkpoints import checkpoint_run
 from competition.gemma12b.mixed_rl.oprd_replay import policy_revision
-from competition.gemma12b.mixed_rl.pool import BASE, ROOT, actor_rows, atomic, canonical, catalog, draw
+from competition.gemma12b.mixed_rl.pool import BASE, ROOT, actor_rows, atomic, canonical, catalog, digest, draw
 
 MODELS = ROOT / "private_record/models"
 STUDENT = MODELS / "looped-gemma-4-12B-it-split-qkv"
@@ -91,6 +92,7 @@ def updater_command(folder, student, output, update):
         str(SUPPORT_TOP_K),
         "--require-full-sampling",
         "--full-loop-backprop",
+        "--parallel-students",
     ]
 
 
@@ -113,6 +115,50 @@ def evaluate20(run_dir):
         cwd=ROOT,
         check=True,
     )
+
+
+class GraderUnavailable(RuntimeError):
+    """Every gradable problem in a domain failed with a common infrastructure error."""
+
+
+def ensure_grading_healthy(graded):
+    """A domain can be entirely tied, or have individual invalid tasks, and still be healthy."""
+    by_domain = defaultdict(list)
+    for group in graded["groups"]:
+        by_domain[group["domain"]].append(group)
+    for domain, groups in by_domain.items():
+        if any(g["status"] != "invalid_group" for g in groups):
+            continue
+        shared = None
+        for group in groups:
+            errors = {o["error"] for o in group["outcomes"] if "error" in o}
+            if errors == {"upstream_infrastructure_error"}:
+                continue  # Collection already handles issues with unavailable fixtures.
+            failures = {
+                e
+                for e in errors
+                if e.startswith(
+                    (
+                        "ModuleNotFoundError:",
+                        "ImportError:",
+                        "FileNotFoundError:",
+                        "PermissionError:",
+                        "OSError:",
+                        "ConnectionError:",
+                        "ConnectionRefusedError:",
+                        "BrokenPipeError:",
+                        "TimeoutError:",
+                        "TimeoutExpired:",
+                        "MemoryError:",
+                        "OperationalError:",
+                    )
+                )
+                or ("worker" in e.lower() and e.startswith("RuntimeError:"))
+                or e == "ValueError: Customer or model backend error"
+            }
+            shared = failures if shared is None else shared & failures
+        if shared:
+            raise GraderUnavailable(f"{domain} grader unavailable across all gradable problems: {sorted(shared)}")
 
 
 def run(args):
@@ -149,6 +195,14 @@ def run(args):
                 raise ValueError("The 100-update run is complete")
             if checkpoints.update == EVAL_UPDATE and not (run_dir / EVAL_FOLDER / "summary.json").is_file():
                 evaluate20(run_dir)
+            if args.round_index == checkpoints.next_round:
+                grade_path = folder / "graded.json"
+                graded_bytes = grade_path.read_bytes()
+                try:
+                    ensure_grading_healthy(json.loads(graded_bytes))
+                except GraderUnavailable:
+                    grade_path.replace(folder / f"graded.outage-{digest(graded_bytes)}.json")
+                    raise
             output = checkpoints.begin_round(manifest)
             if output is not None:
                 subprocess.run(

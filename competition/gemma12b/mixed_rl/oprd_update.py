@@ -6,8 +6,12 @@ import argparse
 import json
 import math
 import shutil
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Lock
+from time import monotonic
 
 import torch
 
@@ -62,35 +66,31 @@ def sampled_logps(logits, actions, top_k, top_p):
     return target - values.logsumexp(-1)
 
 
-def update_round(
-    student, teacher, reference, optimizer, rows, *, strength, negative_scale, chunk_tokens=128, support_top_k=10
+GPU_CHECKPOINT_TOKENS = 32_768
+
+
+def accumulate_rows(
+    student, teacher, reference, rows, *, total, strength, negative_scale, chunk_tokens, support_top_k, locks
 ):
-    """Accumulate every admitted student token before exactly one optimizer step."""
-    if (
-        chunk_tokens < 1
-        or support_top_k < 1
-        or not all(math.isfinite(x) and x >= 0 for x in (strength, negative_scale))
-    ):
-        raise ValueError("Invalid OPRD chunk size or branch strength")
-    total = sum(len(r.token_ids) for r in rows)
-    if not total or not any(r.advantage for r in rows):
-        return {"updated": False, "tokens": 0}
     device = student.get_input_embeddings().weight.device
     statistics = torch.zeros(3, device=device)
-    optimizer.zero_grad(set_to_none=True)
     use_teacher = strength > 0 or negative_scale > 0
     for row in rows:
-        if row.advantage == 0:
-            continue
         # Predictor p-1 scores the first sampled action. The final action need not enter the backbone.
         ids = torch.tensor([row.prompt_token_ids + row.token_ids[:-1]], dtype=torch.long)
         positions = torch.arange(len(row.prompt_token_ids) - 1, ids.size(1))
         inputs = {"input_ids": ids}
         if use_teacher:
             with torch.no_grad():
-                teacher_hidden = active_hidden(teacher, inputs, positions)
-                reference_hidden = active_hidden(reference, inputs, positions)
-        hidden = active_hidden(student, inputs, positions, depth=row.loop_num_passes)
+                with locks[0]:
+                    teacher_hidden = active_hidden(teacher, inputs, positions)
+                with locks[1]:
+                    reference_hidden = active_hidden(reference, inputs, positions)
+        # Deep replay at 32K already uses 137 GiB including Adam state on a B200. Keep
+        # checkpoint boundaries on the host for longer calls, preserving all sampled tokens.
+        offload = device.type == "cuda" and ids.size(1) > GPU_CHECKPOINT_TOKENS
+        with torch.autograd.graph.save_on_cpu() if offload else nullcontext():
+            hidden = active_hidden(student, inputs, positions, depth=row.loop_num_passes)
         hidden_grad = torch.empty_like(hidden)
         actions = torch.tensor(row.token_ids, device=device)
         old = torch.tensor(row.token_logprobs, device=device, dtype=torch.float32)
@@ -116,6 +116,87 @@ def update_round(
                 statistics[2] += torch.isneginf(new).sum()
         # Vocabulary-sized intermediates are gone; run the transformer backward just once per call.
         hidden.backward(hidden_grad)
+    return statistics.detach()
+
+
+def update_round(
+    student,
+    teacher,
+    reference,
+    optimizer,
+    rows,
+    *,
+    strength,
+    negative_scale,
+    chunk_tokens=128,
+    support_top_k=10,
+    replicas=(),
+):
+    """Sum gradients over all admitted actions and apply one update on the primary student."""
+    if (
+        chunk_tokens < 1
+        or support_top_k < 1
+        or not all(math.isfinite(x) and x >= 0 for x in (strength, negative_scale))
+    ):
+        raise ValueError("Invalid OPRD chunk size or branch strength")
+    total = sum(len(r.token_ids) for r in rows)
+    active = [row for row in rows if row.advantage]
+    if not total or not active:
+        return {"updated": False, "tokens": 0}
+    optimizer.zero_grad(set_to_none=True)
+    models = (student, *replicas)[: len(active)]
+    partitions = [[] for _ in models]
+    loads = [0] * len(models)
+
+    def cost(row):
+        return (len(row.prompt_token_ids) + len(row.token_ids)) * (1 + row.loop_num_passes)
+
+    for row in sorted(active, key=cost, reverse=True) if len(models) > 1 else active:
+        # Keep at most one host-offloaded trajectory active. A secondary replica has no Adam state.
+        prefix = len(row.prompt_token_ids) + len(row.token_ids) - 1
+        worker = len(models) - 1 if prefix > GPU_CHECKPOINT_TOKENS else min(range(len(models)), key=loads.__getitem__)
+        partitions[worker].append(row)
+        loads[worker] += cost(row)
+    locks = (Lock(), Lock())
+
+    def worker_step(index):
+        model = models[index]
+        device = model.get_input_embeddings().weight.device
+        with torch.cuda.device(device) if device.type == "cuda" else nullcontext():
+            if index:
+                model.zero_grad(set_to_none=True)
+            return accumulate_rows(
+                model,
+                teacher,
+                reference,
+                partitions[index],
+                total=total,
+                strength=strength,
+                negative_scale=negative_scale,
+                chunk_tokens=chunk_tokens,
+                support_top_k=support_top_k,
+                locks=locks,
+            )
+
+    if len(models) == 1:
+        statistics = worker_step(0)
+    else:
+        with ThreadPoolExecutor(len(models)) as pool:
+            statistics, *rest = pool.map(worker_step, range(len(models)))
+        for other, metrics in zip(models[1:], rest, strict=True):
+            statistics += metrics.to(statistics.device)
+            for (name, target), (source_name, source) in zip(
+                student.named_parameters(), other.named_parameters(), strict=True
+            ):
+                if name != source_name or target.shape != source.shape:
+                    raise ValueError("Student replicas disagree on parameter names or shapes")
+                if source.grad is not None:
+                    incoming = source.grad.detach().to(target.device)
+                    if target.grad is None:
+                        target.grad = incoming
+                    else:
+                        target.grad.add_(incoming)
+                    source.grad = None
     norm = torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0, error_if_nonfinite=True)
     loss, clipped, unsupported = statistics.tolist()
     if not math.isfinite(loss):
@@ -185,6 +266,27 @@ def run(args):
         )
         for group in optimizer.param_groups:
             group["lr"] = args.lr
+    replicas = []
+    if args.parallel_students and torch.cuda.is_available() and torch.cuda.device_count() > 1:
+        occupied = {torch.device(d) for d in (args.devices if guided else args.devices[:1])}
+        available = [
+            f"cuda:{i}" for i in range(torch.cuda.device_count()) if torch.device(f"cuda:{i}") not in occupied
+        ]
+        for device in available[: max(0, sum(bool(r.advantage) for r in rows) - 1)]:
+            replica = load_gemma(args.student, device, frozen=False)
+            if args.full_loop_backprop:
+                replica.requires_grad_(True)
+                replica.set_loop_backprop_passes(0)
+            replica.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": False})
+            replicas.append(replica)
+    used_devices = {
+        model.get_input_embeddings().weight.device
+        for model in (student, *pair, *replicas)
+        if model is not None and model.get_input_embeddings().weight.is_cuda
+    }
+    for device in used_devices:
+        torch.cuda.reset_peak_memory_stats(device)
+    started = monotonic()
     metrics = update_round(
         student,
         *pair,
@@ -194,9 +296,16 @@ def run(args):
         negative_scale=negative_scale,
         chunk_tokens=args.chunk_tokens,
         support_top_k=args.support_top_k,
+        replicas=replicas,
     )
     report = {
         **metrics,
+        "replay_seconds": monotonic() - started,
+        "peak_allocated_gib": {
+            str(device): torch.cuda.max_memory_allocated(device) / 2**30 for device in used_devices
+        },
+        "longest_prefix_tokens": max(len(r.prompt_token_ids) + len(r.token_ids) - 1 for r in rows),
+        "student_devices": [str(m.get_input_embeddings().weight.device) for m in (student, *replicas)],
         "round": manifest["step"],
         "policy": manifest["policy"],
         "update": update,
@@ -246,6 +355,7 @@ if __name__ == "__main__":
         "--negative-scale", type=float, help="Absolute negative-branch coefficient; overrides its warm-up"
     )
     train.add_argument("--full-loop-backprop", action="store_true")
+    train.add_argument("--parallel-students", action="store_true", help="Replay disjoint calls on spare student GPUs")
     train.add_argument("--strength", type=float, default=0.5)
     train.add_argument(
         "--warmup", type=int, default=45, help="Optimizer updates for negative alignment to reach full strength"

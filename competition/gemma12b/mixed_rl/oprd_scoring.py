@@ -8,6 +8,7 @@ from tokenizers import Tokenizer
 from torch import nn
 from torch.nn import functional as F
 
+from competition.gemma12b.mixed_rl.oprd_attention import BACKEND, enable_replay_attention
 from halo.model_loading.model_preparation import auto_load_model
 from halo.models.head_transform import HeadTransform
 
@@ -46,6 +47,8 @@ def load_gemma(path, device, *, frozen):
     width = model.config.get_text_config().vocab_size
     if type(head) is not nn.Linear or head.out_features != width:
         raise ValueError("OPRD requires a plain output projection with one row per vocabulary ID")
+    if torch.device(device).type == "cuda" and torch.cuda.get_device_capability(device)[0] == 10:
+        enable_replay_attention(model)
     if frozen:
         model.eval().requires_grad_(False)
     else:
@@ -65,6 +68,16 @@ def active_hidden(model, inputs, positions, *, depth=None):
         ):
             raise ValueError("Score each student group with its assigned Inkling depth (1, 2 or 3)")
         kwargs["loop_num_passes"] = depth
+    ids = kwargs.get("input_ids")
+    if (
+        ids is not None
+        and ids.shape[0] == 1
+        and ids.shape[1] > 1024
+        and inputs.keys() == {"input_ids"}
+        and model.config.get_text_config()._attn_implementation == BACKEND
+    ):
+        offsets = torch.tensor([0, ids.shape[1]], dtype=torch.int32, device=device)
+        kwargs["attention_mask"] = {"full_attention": offsets, "sliding_attention": offsets}
     hidden = model.base_model(**kwargs, use_cache=False, return_dict=True).last_hidden_state
     return hidden.flatten(0, 1).index_select(0, positions.to(device, non_blocking=True))
 

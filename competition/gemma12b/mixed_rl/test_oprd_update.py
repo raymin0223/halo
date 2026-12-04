@@ -3,6 +3,7 @@
 import copy
 from types import SimpleNamespace
 
+import pytest
 import torch
 from transformers import Gemma4UnifiedConfig, Gemma4UnifiedTextConfig
 
@@ -37,7 +38,8 @@ def test_tied_nucleus_matches_full_sort_gradients():
     torch.testing.assert_close(torch.autograd.grad(sparse.sum(), x)[0], torch.autograd.grad(dense.sum(), x)[0])
 
 
-def test_routed_single_update_matches_dense_gradients():
+@pytest.mark.parametrize("replicated", [False, True])
+def test_routed_single_update_matches_dense_gradients(replicated):
     torch.manual_seed(43)
     text = Gemma4UnifiedTextConfig(
         hidden_size=16,
@@ -89,7 +91,17 @@ def test_routed_single_update_matches_dense_gradients():
     torch.nn.utils.clip_grad_norm_(dense.parameters(), 1.0)
     optim = torch.optim.SGD(student.parameters(), lr=0.01)
     # Identical teacher and reference give zero direction, even with nonzero branch strengths.
-    result = update_round(student, expert, expert, optim, rows, strength=1, negative_scale=0.5, chunk_tokens=2)
+    result = update_round(
+        student,
+        expert,
+        expert,
+        optim,
+        rows,
+        strength=1,
+        negative_scale=0.5,
+        chunk_tokens=2,
+        replicas=[copy.deepcopy(student)] if replicated else (),
+    )
     assert result["updated"] and result["tokens"] == 12
     assert abs(result["loss"] - expected.item()) < 1e-6
     for p, q in zip(student.parameters(), dense.parameters(), strict=True):

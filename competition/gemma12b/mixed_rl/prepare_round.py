@@ -5,7 +5,6 @@
 import argparse
 import json
 import subprocess
-import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -19,16 +18,19 @@ def prepare(task):
     if is_ready(task):
         return uid
     module = {"swe_gym": "software_gym", "swe_smith": "software_smith"}[task["source"]]
-    command = [sys.executable, "-m", "competition.gemma12b.mixed_rl." + module, "--instance", uid]
+    command = [
+        str(ROOT / "private_record/.venv-swe/bin/python"),
+        "-m",
+        "competition.gemma12b.mixed_rl." + module,
+        "--instance",
+        uid,
+    ]
     if task["source"] == "swe_gym":
         command.append("--prepare")
     subprocess.run(command, check=True, cwd=ROOT, timeout=3600)
-    subprocess.run(
-        ["bash", str(Path(__file__).with_name("software_worker.sh")), "--instance", uid, "--controls"],
-        check=True,
-        cwd=ROOT,
-        timeout=2100,
-    )
+    worker = ["bash", str(Path(__file__).with_name("software_worker.sh")), "--instance", uid]
+    subprocess.run([*worker, "--warm-bounded"], check=True, cwd=ROOT, timeout=2100)
+    subprocess.run([*worker, "--controls"], check=True, cwd=ROOT, timeout=2100)
     if not is_ready(task):
         raise RuntimeError(f"Native controls missing after preparation: {uid}")
     return uid

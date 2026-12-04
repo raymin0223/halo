@@ -52,6 +52,7 @@ def test_step20_evaluation_retries_without_repeating_the_optimizer(tmp_path, mon
     folder = tmp_path / "rounds/round-19"
     folder.mkdir(parents=True)
     (folder / "round.json").write_text(json.dumps(current))
+    (folder / "graded.json").write_text(json.dumps({"groups": []}))
     updates = []
     evaluations = []
 

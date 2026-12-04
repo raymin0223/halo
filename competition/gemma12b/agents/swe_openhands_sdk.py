@@ -228,7 +228,7 @@ def stop_reason(run, state, expired, exc):
     return "infrastructure_error", "unexpected_sdk_state"
 
 
-def run_issue(row, workspace, base_url, model, seed, trace_dir):
+def run_issue(row, workspace, base_url, model, seed, trace_dir, *, training_llm=None):
     """Run exactly once. The caller grades completed episodes and retains infra failures as pending."""
     url = urlparse(base_url)
     if url.scheme != "http" or url.hostname not in {"127.0.0.1", "localhost", "::1"} or url.path.rstrip("/") != "/v1":
@@ -243,7 +243,8 @@ def run_issue(row, workspace, base_url, model, seed, trace_dir):
     with (trace_dir / "sdk-events.jsonl").open("x", encoding="utf-8") as evidence:
         run = Episode(workspace, evidence)
         binding = uuid4().hex
-        settings = {"temperature": 1.0, "top_p": 0.95, "top_k": 64, "thinking": True, "seed": seed}
+        top_p, top_k = (1.0, -1) if training_llm is not None else (0.95, 64)
+        settings = {"temperature": 1.0, "top_p": top_p, "top_k": top_k, "thinking": True, "seed": seed}
         run.log(
             {
                 "kind": "protocol",
@@ -270,17 +271,17 @@ def run_issue(row, workspace, base_url, model, seed, trace_dir):
                     raise ValueError(
                         "Loopback endpoint does not serve the requested model with a 262144-token context."
                     )
-            llm = LLM(
+            llm = (training_llm or LLM)(
                 model="openai/" + model,
                 base_url=base_url,
                 api_key=SecretStr("local"),
                 usage_id="agent",
                 temperature=1.0,
-                top_p=0.95,
+                top_p=top_p,
                 seed=seed,
                 max_input_tokens=CONTEXT - OUTPUT,
                 max_output_tokens=OUTPUT,
-                litellm_extra_body={"top_k": 64, "chat_template_kwargs": {"enable_thinking": True}},
+                litellm_extra_body={"top_k": top_k, "chat_template_kwargs": {"enable_thinking": True}},
                 native_tool_calling=True,
                 stream=False,
                 num_retries=0,

@@ -66,3 +66,38 @@ def test_output_token_mapping_rejects_reordered_ids_or_missing_output_rows(tmp_p
         verify_vocabularies(student, student, tmp_path / "reference")
     with pytest.raises(ValueError, match="every output column"):
         verify_vocabularies(student, tmp_path / "padded", student)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Native sparse CUDA replay kernels")
+@pytest.mark.parametrize("window,dim", [(64, 256), (None, 512)])
+def test_single_prefix_attention_and_gradients_against_dense_mask(window, dim):
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from competition.gemma12b.mixed_rl.oprd_attention import replay_attention  # noqa: PLC0415
+
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("This replay path targets B200")
+    torch.manual_seed(121)
+    n = 137
+    q, k, v = [torch.randn(1, h, n, dim, device="cuda", dtype=torch.bfloat16, requires_grad=True) for h in (4, 2, 2)]
+    offsets = torch.tensor([0, n], device="cuda", dtype=torch.int32)
+    fast, _ = replay_attention(
+        SimpleNamespace(is_causal=True), q, k, v, offsets, scaling=dim**-0.5, sliding_window=window
+    )
+    pos = torch.arange(n, device="cuda")
+    allowed = pos[None] <= pos[:, None]
+    if window:
+        allowed &= pos[:, None] - pos[None] < window
+    dense = torch.nn.functional.scaled_dot_product_attention(
+        q.float(),
+        k.float().repeat_interleave(2, 1),
+        v.float().repeat_interleave(2, 1),
+        attn_mask=allowed,
+        scale=dim**-0.5,
+    ).transpose(1, 2)
+    delta = torch.randn_like(fast)
+    gf = torch.autograd.grad(fast, (q, k, v), delta)
+    gd = torch.autograd.grad(dense, (q, k, v), delta.float())
+    for actual, reference in zip((fast, *gf), (dense, *gd), strict=True):
+        relative_rms = (actual.float() - reference.float()).norm() / reference.float().norm()
+        assert relative_rms < 0.012

@@ -21,7 +21,9 @@ image_tag=jyangballin/swesmith.x86_64.prettytable_1776_prettytable.ca90b055:i-wa
 args=("$@")
 for ((i=0; i<${#args[@]}; i++)); do
     if [[ ${args[i]} == --batch ]]; then batch=true; fi
-    if [[ ${args[i]} == --warm ]]; then warm=true; fi
+    if [[ ${args[i]} == --warm || ${args[i]} == --warm-bounded ]]; then warm=true; fi
+    if [[ ${args[i]} == --warm-bounded ]]; then bounded_cache=true; fi
+    if [[ ${args[i]} == --actor-socket ]]; then actor_ready=${args[i+1]}; fi
     if [[ ${args[i]} == --instance ]]; then
         instance=${args[i+1]:-}
         if [[ $instance =~ ^[[:alnum:]_.-]+__[[:alnum:]_.-]+-[0-9]+$ ]]; then
@@ -60,10 +62,15 @@ identity=$(stat -Lc '%n %s %i %Y %y' "$vm/grading-overlay.qcow2" "$vm/noble-serv
 cache="$root/private_record/phase1/mixed-rl/software/worker-images/$identity"
 mkdir -p "$cache"
 backing="$vm/grading-overlay.qcow2"
+# Automatic warm snapshots share a 128 GiB disk budget. Full caches fall back to cold guests.
+cache_limit_kib=$((128 * 1024 * 1024))
+cache_root=$(dirname "$cache")
+cache_used_kib() { du -sk "$cache_root" | cut -f1; }
 if [[ ${warm:-false} == true ]]; then
     exec 7>"$cache/prepare.lock"
     flock 7
     if [[ -s "$cache/guest.qcow2" ]]; then exit 0; fi
+    if [[ ${bounded_cache:-false} == true && $(cache_used_kib) -ge $cache_limit_kib ]]; then exit 0; fi
 elif [[ -s "$cache/guest.qcow2" ]]; then
     backing="$cache/guest.qcow2"
 fi
@@ -105,12 +112,25 @@ if [[ ${warm:-false} == true ]]; then
     for _ in {1..120}; do [[ ! -e "$work/qemu.pid" ]] && break; sleep 1; done
     if [[ -e "$work/qemu.pid" ]]; then echo 'Guest shutdown incomplete; refusing to cache' >&2; exit 75; fi
     LD_LIBRARY_PATH="$q/usr/lib/x86_64-linux-gnu" "$q/usr/bin/qemu-img" check -q "$work/guest.qcow2"
+    exec 6>"$cache_root/publication.lock"
+    flock 6
+    if [[ ${bounded_cache:-false} == true ]]; then
+        snapshot_kib=$(du -sk "$work/guest.qcow2" | cut -f1)
+        if (( $(cache_used_kib) + snapshot_kib > cache_limit_kib )); then exit 0; fi
+    fi
     cp --sparse=always "$work/guest.qcow2" "$cache/guest.tmp"
     mv "$cache/guest.tmp" "$cache/guest.qcow2"
     exit 0
 fi
 ssh -fNT -M -S "$work/ssh.sock" "${ssh_opts[@]}" -o ExitOnForwardFailure=yes \
     -L "$work/docker.sock:/var/run/docker.sock" evaluator@127.0.0.1 8>&- 9>&-
+if [[ -n ${actor_ready:-} ]]; then
+    printf '%s\n' "$work/docker.sock" > "$actor_ready.tmp"
+    mv "$actor_ready.tmp" "$actor_ready"
+    # The owner holds stdin open until the last independent rollout container is gone.
+    read -r _ || true
+    exit 0
+fi
 py=$root/private_record/.venv-swe/bin/python
 # Arguments are absolute paths because native harness logs are isolated per guest invocation.
 if [[ ${batch:-false} == true ]]; then module=software_batch; fi

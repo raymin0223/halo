@@ -323,12 +323,16 @@ class Workspace:
         return [os.fsdecode(name) for name in raw.split(b"\x00") if name]
 
 
-@contextmanager
 def workspace(row, client):
     """Yield an offline, non-root worktree for one pinned ordinary maintenance issue."""
+    return pinned_workspace(row, client, _image(row, client))
+
+
+@contextmanager
+def pinned_workspace(row, client, image, *, prepare=None):
+    """Build one clean tree on a new volume, then expose it to the non-root actor."""
     from docker.types import Mount  # noqa: PLC0415 - optional domain runtime
 
-    image = _image(row, client)
     volume = client.volumes.create(labels={"halo.workspace": row["id"]})
     container = None
     try:
@@ -336,15 +340,21 @@ def workspace(row, client):
         def mount_at(path):
             return Mount(target=path, source=volume.name, type="volume", no_copy=True)
 
-        client.containers.run(
-            image,
-            ["/bin/bash", "-euo", "pipefail", "-c", PREP, "prepare", row["base_commit"]],
-            user="0:0",
-            network_mode="none",
-            mounts=[mount_at("/snapshot")],
-            remove=True,
-            environment={"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"},
-        )
+        prep_args = {
+            "user": "0:0",
+            "network_mode": "none",
+            "mounts": [mount_at("/snapshot")],
+            "environment": {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"},
+        }
+        if prepare is None:
+            client.containers.run(
+                image,
+                ["/bin/bash", "-euo", "pipefail", "-c", PREP, "prepare", row["base_commit"]],
+                remove=True,
+                **prep_args,
+            )
+        else:
+            prepare(client, image, prep_args)
         container = client.containers.run(
             image,
             ["/bin/sleep", "infinity"],

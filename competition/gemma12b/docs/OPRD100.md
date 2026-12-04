@@ -49,7 +49,21 @@ For timing context, the earlier single-checkpoint SFT evaluation ran four domain
 
 At update 20, inspect the accepted group counts at each depth alongside the paired task scores. A deep group with uniform success or failure contributes no gradient to the readers. One additional successful trial moves a four-task benchmark by 6.25 percentage points at that depth. The four repeats measure sampling variation on the same tasks.
 
-## Run a round
+## Four-GPU online run
+
+From the repository root, use the local controller environment:
+
+```bash
+private_record/phase1/agent-envs/tau2-venv/bin/python -u -m competition.gemma12b.mixed_rl.online
+```
+
+Each rollout wave serves three fixed-depth BF16 student replicas on GPUs 0, 1 and 2 and the frozen greedy support customer on GPU 3. The vLLM limits are 32 concurrent sequences for depth one, 16 each for depths two and three, and 32 for the customer. All endpoints use prefix caching and a 262,144-token context. Each completed episode is written atomically with its policy revision, depth, seed, native verifier evidence and per-call token IDs and log probabilities. Re-running the command recovers completed episodes. Local App and Research tool controllers, the native support simulator and isolated OpenHands workspaces share this receipt format. SWE control checks and patch-cache warming run on CPU.
+
+The updater releases the serving replicas and distributes complete student calls over GPUs 0 and 3, with the frozen teacher and reference on GPUs 1 and 2. From update 45 it can use all four GPUs for student replay. Gradients from disjoint calls use the same admitted-token denominator and are summed before one clipped AdamW step. The number of sampled problems determines round work, while the longest individual prompt plus response largely determines replay peak memory.
+
+A full-weight three-pass BF16 probe on B200 with a 32,768-token total sequence and 32 supervised actions completed a guided AdamW step in 35.50 seconds. Peaks were 137.32 GiB (student), 66.09 GiB (31B teacher) and 26.44 GiB (12B reference). This measures single-call replay with warmed optimizer state. A whole 128-episode round and a 32,768-action response have different head-projection and backbone costs. Measurements are in `private_record/phase1/jobs/oprd-b200-preflight/`.
+
+## Run a round manually
 
 Run these commands from the repository root.
 
@@ -72,6 +86,6 @@ tau=private_record/phase1/agent-envs/tau2-venv/bin/python
 "$py" -m "$recipe" update 0
 ```
 
-The round API consumes finished receipts. Support captures student actions through `run_support`. Software, Research and App have tools and graders. Running them unattended still requires connecting the rollout controllers to token and log-probability capture. Use the [rollout capture settings](MIXED-RL.md#one-on-policy-grpo-update-with-oprd) on each student worker. The next draw reports its current checkpoint and planned optimizer update. The update-20 hook runs the quick evaluation after the optimizer process exits. To retry the evaluation explicitly run `"$py" -m "$recipe" evaluate20`. Results live under `$run/eval-20-mean4/`.
+The online command collects and grades receipts from all four domains. For a manual run, use the same depth-bound endpoints and preserve the raw engine token evidence for every assistant action. Use the [rollout capture settings](MIXED-RL.md#one-on-policy-grpo-update-with-oprd) on each student worker. The next draw reports its current checkpoint and planned optimizer update. The update-20 hook runs the quick evaluation after the optimizer process exits. To retry the evaluation explicitly run `"$py" -m "$recipe" evaluate20`. Results live under `$run/eval-20-mean4/`.
 
 The first draw and schedule checks use the real local pool and checkpoint metadata. They generate no trajectories. A short test of the optimizer flags with synthetic 48-layer Inkling weights covers the top-100 support, fixed negative coefficient and full-loop backward. Production wall-clock time and development scores must be measured when the run executes.

@@ -1,0 +1,300 @@
+"""Collect resumable local on-policy rounds on four GPUs and publish one Halo update per admitted round."""
+
+# ruff: noqa: PLC0415, T201
+import argparse
+import fcntl
+import json
+import os
+import shutil
+import subprocess
+import sys
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack
+from pathlib import Path
+from tempfile import NamedTemporaryFile, mkdtemp
+from time import monotonic
+
+from competition.gemma12b.agents.serving import server
+from competition.gemma12b.mixed_rl import oprd100
+from competition.gemma12b.mixed_rl.oprd_checkpoints import checkpoint_run
+from competition.gemma12b.mixed_rl.oprd_replay import actor_alias
+from competition.gemma12b.mixed_rl.pool import ROOT, atomic, canonical, catalog, verify_group
+from competition.gemma12b.mixed_rl.prepare_round import prepare
+
+HERE = Path(__file__).resolve().parents[1]
+FIRST_PORT = 19380
+
+
+def collect_one(folder, manifest, group, draw, task, student, customer, control=None):
+    from competition.gemma12b.mixed_rl.support import run_support
+    from competition.gemma12b.mixed_rl.tool_rollout import run_tool_domain
+
+    identity = {k: manifest[k] for k in ("policy", "release", "step")}
+    identity.update({k: group[k] for k in ("group", "id", "loop_num_passes")}, **draw)
+    parent = folder / "episodes" / group["group"]
+    parent.mkdir(parents=True, exist_ok=True)
+    output = parent / f"{draw['index']}.json"
+    if output.is_file():
+        record = json.loads(output.read_bytes())
+        if {k: record[k] for k in identity} != identity:
+            raise ValueError(f"Cached episode belongs to another rollout: {output}")
+        return output
+    if control is not None:
+        control.result()
+    attempt = Path(mkdtemp(prefix=f"trial-{draw['index']}-", dir=parent)) / "workspace"
+    if task["domain"] == "software":
+        from competition.gemma12b.mixed_rl.software_rollout import run_software
+
+        evidence = run_software(task, student, draw["seed"], attempt)
+    elif task["domain"] == "support":
+        evidence = run_support(task, student, customer, draw["seed"], logprobs_mode="processed_logprobs")
+    else:
+        evidence = run_tool_domain(task, student, draw["seed"], attempt)
+    if not evidence["student_turns"] or any(t["served_model"] != student[0] for t in evidence["student_turns"]):
+        raise ValueError("No student trajectory from the requested rollout policy")
+    atomic(output, canonical({**identity, "evidence": evidence}))
+    return output
+
+
+def collect(folder, manifest, tasks, student, customer, controls, *, workers):
+    # Independent domain queues keep slow guest preparation out of the other three GPU workloads.
+    from competition.gemma12b.mixed_rl.patches import grade_patches
+
+    outputs = []
+    valid = Counter()
+    completed = defaultdict(list)
+    started = monotonic()
+    with ExitStack() as stack:
+        queues = {d: stack.enter_context(ThreadPoolExecutor(n)) for d, n in workers.items()}
+
+        graders = stack.enter_context(ThreadPoolExecutor(4))
+        warming = []
+
+        def episode(group, draw):
+            task = tasks[group["id"]]
+            return collect_one(
+                folder,
+                manifest,
+                group,
+                draw,
+                task,
+                student[group["loop_num_passes"]],
+                customer,
+                controls.get(group["id"]),
+            )
+
+        running = {}
+        for group in manifest["groups"]:
+            verify_group(manifest, group)
+        for draw_index in range(manifest["generations"]):
+            for group in manifest["groups"]:
+                draw = group["rollouts"][draw_index]
+                running[queues[group["domain"]].submit(episode, group, draw)] = (group, draw)
+        errors = []
+        for future in as_completed(running):
+            group, draw = running[future]
+            try:
+                path = future.result()
+                outputs.append(path)
+                valid[group["group"]] += 1
+            except Exception as exc:
+                # Preserve seed and successful peer episodes for a retry after the failure is fixed.
+                errors.append((group["id"], draw["index"], repr(exc)))
+                print(f"episode error {errors[-1]}", flush=True)
+                failure = folder / "episode-errors" / group["group"] / f"{draw['index']}.json"
+                atomic(
+                    failure,
+                    canonical(
+                        {
+                            **{k: manifest[k] for k in ("policy", "release", "step")},
+                            **{k: group[k] for k in ("group", "id", "loop_num_passes")},
+                            **draw,
+                            "infrastructure_error": repr(exc)[:500],
+                        }
+                    ),
+                )
+                outputs.append(failure)
+            else:
+                if group["domain"] == "software":
+                    peers = completed[group["group"]]
+                    peers.append(path)
+                    if len(peers) == len(group["rollouts"]):
+                        patches = [json.loads(p.read_bytes())["evidence"]["patch"] for p in peers]
+                        warming.append(graders.submit(grade_patches, tasks[group["id"]], patches))
+                print(
+                    f"round {manifest['step']} receipts {len(outputs)}/{len(running)} "
+                    f"{group['domain']} depth={group['loop_num_passes']} elapsed={monotonic() - started:.0f}s",
+                    flush=True,
+                )
+        for warm in warming:
+            try:
+                warm.result()
+            except Exception as exc:
+                print(f"Native SWE cache warmup failed; the final grader will retry: {exc!r}", flush=True)
+    if errors:
+        atomic(folder / "collection-errors.json", canonical(errors))
+        for domain in workers:
+            domain_groups = [g for g in manifest["groups"] if g["domain"] == domain]
+            if domain_groups and not any(valid[g["group"]] == len(g["rollouts"]) for g in domain_groups):
+                raise RuntimeError(
+                    f"No complete {domain} group after infrastructure errors; retained successful episodes for retry"
+                )
+    with NamedTemporaryFile(dir=folder, delete=False) as stream:
+        for path in sorted(outputs):
+            with path.open("rb") as source:
+                shutil.copyfileobj(source, stream)
+            stream.write(b"\n")
+    Path(stream.name).replace(folder / "receipts.jsonl")
+
+
+def training_env():
+    env = os.environ.copy()
+    runtime = ROOT / "private_record/.venv-b200"
+    site = runtime / "lib/python3.12/site-packages"
+    libs = [str(site / "torch/lib"), *(str(p) for p in sorted(site.glob("nvidia/*/lib")))]
+    if env.get("LD_LIBRARY_PATH"):
+        libs.append(env["LD_LIBRARY_PATH"])
+    env.update(
+        LD_LIBRARY_PATH=":".join(libs),
+        PYTHONPATH=str(ROOT),
+        HF_HUB_OFFLINE="1",
+        HF_HOME=str(ROOT / "private_record/cache/huggingface"),
+        TOKENIZERS_PARALLELISM="false",
+        PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True",
+        OMP_NUM_THREADS="4",
+        PYTHONNOUSERSITE="1",
+    )
+    return runtime / "bin/python", env
+
+
+def round_servers(stack, checkpoint, policy, folder):
+    configs = []
+    for depth, batch in [(1, 32), (2, 16), (3, 16)]:
+        alias, port = actor_alias(policy, depth), FIRST_PORT + depth
+        gpu = str(depth - 1)
+        command = [
+            "env",
+            "HALO_OPRD_ROLLOUT=1",
+            "bash",
+            str(HERE / "looped/vllm_serve.sh"),
+            str(checkpoint),
+            alias,
+            str(port),
+            gpu,
+            str(depth),
+        ]
+        configs.append(
+            (
+                depth,
+                alias,
+                server(
+                    checkpoint,
+                    alias,
+                    port,
+                    gpu,
+                    folder / f"serve-p{depth}.log",
+                    images=False,
+                    sequences_per_replica=batch,
+                    launch_command=command,
+                ),
+            )
+        )
+    customer = "gemma-base"
+    configs.append(
+        (
+            0,
+            customer,
+            server(
+                oprd100.REFERENCE,
+                customer,
+                FIRST_PORT,
+                "3",
+                folder / "customer.log",
+                images=False,
+                sequences_per_replica=32,
+            ),
+        )
+    )
+    endpoints = {}
+    with ThreadPoolExecutor(4) as start:
+        futures = {start.submit(cm.__enter__): (key, alias, cm) for key, alias, cm in configs}
+        failures = []
+        for future in as_completed(futures):
+            key, alias, cm = futures[future]
+            try:
+                url = future.result()
+            except Exception as exc:
+                failures.append(exc)
+            else:
+                stack.push(cm)
+                endpoints[key] = (alias, url)
+                print(f"server ready depth={key} {url}", flush=True)
+        if failures:
+            raise failures[0]
+    return endpoints
+
+
+def train(run_dir, until):
+    runtime, env = training_env()
+    release, rows = catalog()
+    tasks = {t["id"]: t for t in rows}
+    while True:
+        with checkpoint_run(run_dir, oprd100.STUDENT, oprd100.RECIPE) as state:
+            if state.update >= until:
+                return
+            index, checkpoint = state.next_round, state.student
+            oprd100.draw_next(state, run_dir)
+        folder = run_dir / "rounds" / f"round-{index}"
+        manifest = json.loads((folder / "round.json").read_bytes())
+        if manifest["release"] != release:
+            raise ValueError("Round refers to a different task catalog")
+        if not (folder / "receipts.jsonl").exists():
+            with ThreadPoolExecutor(4) as prep, ExitStack() as stack:
+                controls = {
+                    g["id"]: prep.submit(prepare, tasks[g["id"]])
+                    for g in manifest["groups"]
+                    if g["domain"] == "software"
+                }
+                endpoints = round_servers(stack, checkpoint, manifest["policy"], folder)
+                collect(
+                    folder,
+                    manifest,
+                    tasks,
+                    endpoints,
+                    endpoints[0],
+                    controls,
+                    workers={"software": 8, "support": 16, "app": 16, "research": 16},
+                )
+        if not (folder / "graded.json").exists():
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "competition.gemma12b.mixed_rl.rewards",
+                    folder / "round.json",
+                    folder / "receipts.jsonl",
+                    folder / "graded.json",
+                    "--workers",
+                    "8",
+                ],
+                check=True,
+            )
+        subprocess.run(
+            [runtime, "-m", "competition.gemma12b.mixed_rl.oprd100", "--run-dir", run_dir, "update", str(index)],
+            cwd=ROOT,
+            env=env,
+            check=True,
+        )
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--run-dir", type=Path, default=oprd100.RUN)
+    parser.add_argument("--until-update", type=int, default=100, choices=range(1, 101))
+    args = parser.parse_args()
+    target = args.run_dir.resolve()
+    target.mkdir(exist_ok=True, parents=True)
+    with (target / ".online.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        train(target, args.until_update)
