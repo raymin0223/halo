@@ -89,7 +89,7 @@ def test_missing_pytest_artifact_preserves_native_timeout():
             raise docker.errors.NotFound(path)
 
     assert software_evidence.get_json(Interrupted(), "/tmp/halo-swe-gate-result.json") == {}
-    assert software_evidence.failures(software_evidence.actual(Interrupted()), "expected") == set()
+    assert software_evidence.failures(software_evidence.actual(Interrupted(), "expected-deployment"), "expected") == set()
 
 
 def test_fixture_timeout_requires_matching_fresh_control(tmp_path, monkeypatch):

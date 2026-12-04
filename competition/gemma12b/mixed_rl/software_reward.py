@@ -199,6 +199,43 @@ def gold_skips(iid, binding):
     return observed_skips(gold)
 
 
+def matched_control_failure(iid, pin, required, report):
+    def typed(record):
+        actual = record.get("actual_failures", {})
+        if (
+            actual.get("plugin_sha256") != digest(software_evidence.PLUGIN.read_bytes())
+            or actual.get("spec_sha256") != pin["gate_spec_sha256"]
+            or actual.get("exitstatus") != 1
+        ):
+            return {}
+        return {k: v for k, v in actual.get("local_error_types", {}).items() if k in actual.get("call_failures", {})}
+
+    candidate = typed(report)
+    if not candidate:
+        return False
+    folder = asset_dir(iid)
+    files = [folder / ("logs-" + tag) / "native-receipt.json" for tag in ("negative", "positive")]
+    if not all(path.exists() for path in files):
+        return False
+    neg, gold = [json.loads(p.read_bytes()) for p in files]
+    for ref, sha, resolved in ((neg, digest(b""), False), (gold, pin["positive_diff_sha256"], True)):
+        if (
+            ref.get("binding") != pin
+            or ref.get("patch_sha256") != sha
+            or ref.get("status") != "completed"
+            or ref.get("native", {}).get("resolved") is not resolved
+            or ref.get("gate", {}).get("spec_sha256") != pin["gate_spec_sha256"]
+        ):
+            return False
+    base = typed(neg)
+    nodes = required & set(report["native"]["tests_status"]["FAIL_TO_PASS"]["failure"])
+    nodes &= set(neg["native"]["tests_status"]["FAIL_TO_PASS"]["failure"])
+    nodes &= set(gold["native"]["tests_status"]["FAIL_TO_PASS"]["success"])
+    observed = gold["gate"].get("observed", {})
+    phases_passed = {"setup": "passed", "call": "passed", "teardown": "passed"}
+    return any(k in base and candidate.get(k) == base[k] and observed.get(k) == phases_passed for k in nodes)
+
+
 def adjudicate(task, evidence):
     """Validate a bound native receipt, including for the pre-admission controls themselves."""
     if task["source"] != "swe_smith":
@@ -240,6 +277,10 @@ def adjudicate(task, evidence):
     actual = software_evidence.failures(report.get("actual_failures"), expectation["gate_spec_sha256"])
     if native.get("resolved") is False and any(
         actual.intersection(required[key], native["tests_status"][key]["failure"]) for key in required
+    ):
+        return 0.0
+    if native.get("resolved") is False and matched_control_failure(
+        task["id"], expectation, required["FAIL_TO_PASS"], report
     ):
         return 0.0
     raise ValueError("No confirmed required assertion failure or complete native pass")

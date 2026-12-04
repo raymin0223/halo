@@ -8,6 +8,7 @@ import tarfile
 from pathlib import Path
 
 PLUGIN = Path(__file__).with_name("software_pytest_evidence.py")
+LEGACY_PLUGIN_SHA256 = "c11fc1c8f7cc9771345facae724b9549d8b5e921786a3c479bc514a69a65aca2"
 BUG_EXCEPTIONS = {
     "AssertionError",
     "TypeError",
@@ -55,7 +56,7 @@ def get_json(container, path):
 def failures(record, spec_hash):
     if (
         not record
-        or record.get("plugin_sha256") != hashlib.sha256(PLUGIN.read_bytes()).hexdigest()
+        or record.get("plugin_sha256") not in {LEGACY_PLUGIN_SHA256, hashlib.sha256(PLUGIN.read_bytes()).hexdigest()}
         or record.get("spec_sha256") != spec_hash
         or record.get("exitstatus") != 1
     ):
@@ -63,9 +64,9 @@ def failures(record, spec_hash):
     return {k for k, reason in record["call_failures"].items() if reason in BUG_EXCEPTIONS}
 
 
-def actual(container):
+def actual(container, deployed_digest):
     record = get_json(container, "/tmp/halo-swe-actual-exceptions.json")
-    record["plugin_sha256"] = hashlib.sha256(PLUGIN.read_bytes()).hexdigest()
+    record["plugin_sha256"] = deployed_digest
     return record
 
 

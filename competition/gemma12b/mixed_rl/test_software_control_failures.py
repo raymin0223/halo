@@ -1,0 +1,117 @@
+"""Check that application-specific failures match the same node in both pinned controls."""
+
+import copy
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from competition.gemma12b.mixed_rl import software_evidence
+from competition.gemma12b.mixed_rl import software_reward as rewards
+from competition.gemma12b.mixed_rl.prepare_round import control_disposition
+from competition.gemma12b.mixed_rl.software_pytest_evidence import RequiredFailures
+
+
+@pytest.fixture
+def graded(tmp_path, monkeypatch):
+    pin = {"positive_diff_sha256": rewards.digest(b"gold"), "gate_spec_sha256": "spec"}
+    plugin = rewards.digest(software_evidence.PLUGIN.read_bytes())
+    neg = {
+        "status": "completed",
+        "binding": pin,
+        "patch_sha256": rewards.digest(b""),
+        "gate": {"spec_sha256": "spec"},
+        "native": {"resolved": False, "tests_status": {"FAIL_TO_PASS": {"failure": ["validates"]}}},
+        "actual_failures": {
+            "spec_sha256": "spec",
+            "plugin_sha256": plugin,
+            "exitstatus": 1,
+            "call_failures": {"validates": "MultipleInvalid"},
+            "local_error_types": {"validates": "example.MultipleInvalid"},
+        },
+    }
+    gold = {
+        "status": "completed",
+        "binding": pin,
+        "patch_sha256": pin["positive_diff_sha256"],
+        "gate": {
+            "spec_sha256": "spec",
+            "observed": {"validates": dict.fromkeys(("setup", "call", "teardown"), "passed")},
+        },
+        "native": {"resolved": True, "tests_status": {"FAIL_TO_PASS": {"success": ["validates"]}}},
+    }
+    for tag, record in (("positive", gold), ("negative", neg)):
+        folder = tmp_path / ("logs-" + tag)
+        folder.mkdir()
+        (folder / "native-receipt.json").write_text(json.dumps(record))
+    monkeypatch.setattr(rewards, "asset_dir", lambda _: tmp_path)
+    return pin, copy.deepcopy(neg)
+
+
+def test_scoped_equivalent_error(graded):
+    pin, record = graded
+    assert rewards.matched_control_failure("id", pin, {"validates"}, record)
+    record["actual_failures"]["local_error_types"]["validates"] = "other.MultipleInvalid"
+    assert not rewards.matched_control_failure("id", pin, {"validates"}, record)
+
+
+@pytest.mark.parametrize("change", ["wrong_control", "gold_incomplete", "candidate_infrastructure", "wrong_node"])
+def test_reject_unproven(graded, tmp_path, change):
+    pin, record = graded
+    if change in {"wrong_control", "gold_incomplete"}:
+        path = tmp_path / "logs-positive/native-receipt.json"
+        gold = json.loads(path.read_bytes())
+        if change == "wrong_control":
+            gold["patch_sha256"] = "different"
+        else:
+            del gold["gate"]["observed"]["validates"]["teardown"]
+        path.write_text(json.dumps(gold))
+    elif change == "candidate_infrastructure":
+        record["actual_failures"]["local_error_types"].clear()
+    else:
+        record["native"]["tests_status"]["FAIL_TO_PASS"]["failure"] = ["another"]
+    assert not rewards.matched_control_failure("id", pin, {"validates"}, record)
+
+
+def test_observer_excludes_chained_infrastructure_errors():
+    node = SimpleNamespace(nodeid="validator")
+    observer = RequiredFailures({"validator"}, "manifest")
+
+    class ValidationFailure(Exception):
+        pass
+
+    error = ValidationFailure("wrong shape")
+    error.__cause__ = ConnectionError("offline")
+    call = SimpleNamespace(when="call", excinfo=SimpleNamespace(value=error))
+    observer.pytest_runtest_makereport(node, call)
+    assert not observer.local_errors
+    assert observer.exceptions[node.nodeid] == "ValidationFailure"
+
+
+def test_exclude_only_bound_successful_pytest_with_missing_gold_nodes(tmp_path, monkeypatch):
+    pin = {"dataset_revision": "release", "positive_diff_sha256": "gold", "gate_spec_sha256": "spec"}
+    monkeypatch.setattr(rewards, "native_inputs", lambda _: ({"FAIL_TO_PASS": ["case[None]"]}, pin))
+    monkeypatch.setattr(rewards, "asset_dir", lambda _: tmp_path)
+    task = {"source": "swe_smith", "id": "issue", "env": {"dataset_revision": "release"}}
+    receipt = {
+        "binding": pin,
+        "patch_sha256": "gold",
+        "status": "completed",
+        "gate": {
+            "exitstatus": 0,
+            "fallback_reason": "required_collection_incomplete_or_ambiguous",
+            "spec_sha256": "spec",
+        },
+        "native": {
+            "resolved": False,
+            "patch_exists": True,
+            "tests_status": {"FAIL_TO_PASS": {"failure": ["case[None]"]}},
+        },
+    }
+    path = tmp_path / "logs-positive/native-receipt.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps(receipt))
+    assert "1 required F2P" in control_disposition(task)
+    receipt["binding"] = {"dataset_revision": "stale"}
+    path.write_text(json.dumps(receipt))
+    assert control_disposition(task) is None

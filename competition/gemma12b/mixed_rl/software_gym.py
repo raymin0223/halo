@@ -251,13 +251,14 @@ def run(iid, model_patch, dest, calibrating=False):
     patch_text = patch_data.decode()
     pred = {"instance_id": spec.instance_id, "model_name_or_path": "policy", "model_patch": patch_text}
 
+    observer = software_evidence.PLUGIN.read_bytes()
     actual = {}
     original_cleanup = harness.cleanup_container
 
     def cleanup(client, container, *args, **kwargs):
         try:
             if container is not None:
-                actual.update(software_evidence.actual(container))
+                actual.update(software_evidence.actual(container, digest(observer)))
         finally:
             original_cleanup(client, container, *args, **kwargs)
 
@@ -278,7 +279,7 @@ def run(iid, model_patch, dest, calibrating=False):
         )
         assets = software_evidence.archive(
             [
-                ("software_pytest_evidence.py", software_evidence.PLUGIN.read_bytes()),
+                ("software_pytest_evidence.py", observer),
                 ("halo-gym-spec.json", gate_spec(row)),
             ]
         )

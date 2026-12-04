@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -13,12 +14,27 @@ class RequiredFailures:
         self.required = required
         self.fingerprint = fingerprint
         self.exceptions = {}
+        self.local_errors = {}
         self.phases = {}
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_runtest_makereport(self, item, call):
         if item.nodeid in self.required and call.when == "call" and call.excinfo is not None:
-            self.exceptions[item.nodeid] = call.excinfo.type.__name__
+            exc = call.excinfo.value
+            self.exceptions[item.nodeid] = type(exc).__name__
+            cause = exc
+            seen = set()
+            while isinstance(cause, Exception) and id(cause) not in seen:
+                seen.add(id(cause))
+                if isinstance(cause, (OSError, ImportError, MemoryError, EOFError, subprocess.SubprocessError)):
+                    break
+                package = type(cause).__module__.split(".")[0]
+                if package in {"aiohttp", "doctest", "http", "httpx", "httpcore", "requests", "urllib", "urllib3"}:
+                    break
+                cause = cause.__cause__ or cause.__context__
+                if cause is None:
+                    self.local_errors[item.nodeid] = type(exc).__module__ + "." + type(exc).__qualname__
+                    break
 
     def pytest_runtest_logreport(self, report):
         if report.nodeid in self.required:
@@ -31,6 +47,7 @@ class RequiredFailures:
             if self.phases.get(k) == {"setup": "passed", "call": "failed", "teardown": "passed"}
         }
         body = {"spec_sha256": self.fingerprint, "exitstatus": int(exitstatus), "call_failures": failures}
+        body["local_error_types"] = {k: self.local_errors[k] for k in failures if k in self.local_errors}
         with Path("/tmp/halo-swe-actual-exceptions.json").open("x") as receipt:
             json.dump(body, receipt)
 

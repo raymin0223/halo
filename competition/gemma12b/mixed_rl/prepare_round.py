@@ -27,7 +27,7 @@ def control_disposition(task, *, fresh_since=None):
             _, pin = software_gym.source(iid)
             folder = software_gym.directory(iid)
         else:
-            _, pin = software_reward.native_inputs(iid)
+            row, pin = software_reward.native_inputs(iid)
             folder = software_reward.asset_dir(iid)
     except (FileNotFoundError, KeyError, ValueError):
         return None
@@ -40,6 +40,22 @@ def control_disposition(task, *, fresh_since=None):
         record = json.loads(path.read_bytes())
         if record.get("binding") != pin or record.get("patch_sha256") != expected:
             continue
+        if label == "positive" and task["source"] == "swe_smith" and record.get("status") == "completed":
+            native = record.get("native", {})
+            gate = record.get("gate", {})
+            if (
+                native.get("resolved") is False
+                and native.get("patch_exists")
+                and gate.get("spec_sha256") == pin["gate_spec_sha256"]
+                and gate.get("exitstatus") == 0
+                and gate.get("fallback_reason") == "required_collection_incomplete_or_ambiguous"
+            ):
+                required_missing = set(native["tests_status"]["FAIL_TO_PASS"]["failure"]) & set(row["FAIL_TO_PASS"])
+                if required_missing:
+                    return (
+                        f"{iid} gold control passed pytest but the native grader missed "
+                        f"{len(required_missing)} required F2P IDs"
+                    )
         if fresh_since is not None and path.stat().st_mtime_ns >= fresh_since and record.get("status") == "timeout":
             deadline = record.get("deadline", "source_test")
             return f"{iid} {label} control exceeded its {deadline} deadline ({record['source_timeout']} s)"

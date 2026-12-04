@@ -12,7 +12,7 @@ from tempfile import NamedTemporaryFile
 import pyarrow.parquet as pq
 import requests
 
-from competition.gemma12b.mixed_rl import software_fixtures
+from competition.gemma12b.mixed_rl import software_fixtures, software_offline_data
 from competition.gemma12b.mixed_rl.software_gym import CRANE, POOL
 from competition.gemma12b.mixed_rl.software_reward import ROOT, digest
 
@@ -43,7 +43,15 @@ def prepare(iid):
     dest.mkdir(parents=True, exist_ok=True)
     with (dest / "prepare.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if (dest / "binding.json").exists():
+        binding_file = dest / "binding.json"
+        if binding_file.exists():
+            pin = json.loads(binding_file.read_bytes())
+            previous = pin.copy()
+            software_offline_data.prepare(dest, pin)
+            if pin != previous:
+                tmp = dest / "binding.tmp"
+                tmp.write_text(json.dumps(pin, indent=2) + "\n")
+                tmp.replace(binding_file)
             return
         source = ROOT / "private_record/sources" / env["source_file"]
         row = pq.read_table(source).slice(env["source_row"], 1).to_pylist()[0]
@@ -129,9 +137,10 @@ def prepare(iid):
         # The instance's stock image is reusable across this repo/commit family.
         (dest / "image.tar").unlink(missing_ok=True)
         (dest / "image.tar").symlink_to(image_dir / "image.tar")
+        software_offline_data.prepare(dest, pin)
         tmp = dest / "binding.tmp"
         tmp.write_text(json.dumps(pin, indent=2) + "\n")
-        tmp.replace(dest / "binding.json")
+        tmp.replace(binding_file)
 
 
 if __name__ == "__main__":

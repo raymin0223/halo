@@ -16,7 +16,7 @@ from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
-from competition.gemma12b.mixed_rl import software_evidence
+from competition.gemma12b.mixed_rl import software_evidence, software_offline_data
 from competition.gemma12b.mixed_rl.software_reward import (
     FAMILY,
     FIXTURE,
@@ -105,18 +105,24 @@ def run(iid, patch_path, output_path, *, control_run=False):
     ).encode()
     if digest(plugin) != expected["plugin_sha256"] or digest(spec) != expected["gate_spec_sha256"]:
         raise ValueError("Required-test gate differs from its controls")
+    observer = software_evidence.PLUGIN.read_bytes()
     archive = io.BytesIO()
     with tarfile.open(fileobj=archive, mode="w") as tar:
         files = [
             ("swe_rl_pytest_gate.py", plugin),
             ("halo-swe-gate-spec.json", spec),
-            ("software_pytest_evidence.py", software_evidence.PLUGIN.read_bytes()),
+            ("software_pytest_evidence.py", observer),
         ]
         files.append(("halo-prettytable.bundle", bundle_for(iid).read_bytes()))
         for name, body in files:
             item = tarfile.TarInfo(name)
             item.size = len(body)
             tar.addfile(item, io.BytesIO(body))
+    offline = None
+    if "offline_data_sha256" in expected:
+        offline = asset_dir(iid) / "offline-data.tar"
+        if software_offline_data.file_digest(offline) != expected["offline_data_sha256"]:
+            raise ValueError("Pinned offline data archive changed")
     original_env = dict(item.split("=", 1) for item in native_image.attrs["Config"]["Env"] if "=" in item)
     original_create, original_cleanup = ContainerCollection.create, utils.cleanup_container
     gate, actual = {}, {}
@@ -125,7 +131,8 @@ def run(iid, patch_path, output_path, *, control_run=False):
         kwargs["environment"] = {
             **kwargs.get("environment", {}),
             "PYTEST_ADDOPTS": original_env.get("PYTEST_ADDOPTS", "")
-            + " -p swe_rl_pytest_gate -p software_pytest_evidence",
+            + " -p swe_rl_pytest_gate -p software_pytest_evidence"
+            + (" -p software_pytest_offline" if offline else ""),
             "PYTHONPATH": "/opt:" + original_env.get("PYTHONPATH", ""),
             "HALO_SWE_GATE_SPEC": "/opt/halo-swe-gate-spec.json",
             "HALO_SWE_GATE_REPORT": "/tmp/halo-swe-gate-result.json",
@@ -133,6 +140,10 @@ def run(iid, patch_path, output_path, *, control_run=False):
         container = original_create(collection, *args, **kwargs)
         if not container.put_archive("/opt", archive.getvalue()):
             raise RuntimeError("Failed to deploy required-test gate")
+        if offline:
+            with offline.open("rb") as data:
+                if not container.put_archive("/opt", data):
+                    raise RuntimeError("Failed to install upstream offline test data")
         return container
 
     start_container = Container.start
@@ -160,7 +171,7 @@ def run(iid, patch_path, output_path, *, control_run=False):
         try:
             if container is not None:
                 gate.update(software_evidence.get_json(container, "/tmp/halo-swe-gate-result.json"))
-                actual.update(software_evidence.actual(container))
+                actual.update(software_evidence.actual(container, digest(observer)))
         finally:
             original_cleanup(client, container, *args, **kwargs)
 
@@ -229,8 +240,8 @@ def calibrate(iid):
     _, expected = native_inputs(iid)
     started = time.monotonic()
     for label, patch_file in (
-        ("negative", (FAMILY if dest.parent == FAMILY else dest) / "empty.diff"),
         ("positive", dest / "positive.diff"),
+        ("negative", (FAMILY if dest.parent == FAMILY else dest) / "empty.diff"),
     ):
         run(iid, patch_file, dest / (label + ".json"), control_run=True)
     summary = {"binding": expected, "wall_seconds": time.monotonic() - started}
