@@ -203,7 +203,7 @@ def matched_control_failure(iid, pin, required, report):
     def typed(record):
         actual = record.get("actual_failures", {})
         if (
-            actual.get("plugin_sha256") != digest(software_evidence.PLUGIN.read_bytes())
+            not software_evidence.typed_observer(actual.get("plugin_sha256"))
             or actual.get("spec_sha256") != pin["gate_spec_sha256"]
             or actual.get("exitstatus") != 1
         ):

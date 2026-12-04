@@ -83,7 +83,7 @@ def test_observer_excludes_chained_infrastructure_errors():
     error = ValidationFailure("wrong shape")
     error.__cause__ = ConnectionError("offline")
     call = SimpleNamespace(when="call", excinfo=SimpleNamespace(value=error))
-    observer.pytest_runtest_makereport(node, call)
+    list(observer.pytest_runtest_makereport(node, call))
     assert not observer.local_errors
     assert observer.exceptions[node.nodeid] == "ValidationFailure"
 
@@ -115,3 +115,15 @@ def test_exclude_only_bound_successful_pytest_with_missing_gold_nodes(tmp_path, 
     receipt["binding"] = {"dataset_revision": "stale"}
     path.write_text(json.dumps(receipt))
     assert control_disposition(task) is None
+
+
+def test_observer_reads_unittest_exception_after_pytest_builds_report():
+    node = SimpleNamespace(nodeid="test_case")
+    observer = RequiredFailures({node.nodeid}, "manifest")
+    call = SimpleNamespace(when="call", excinfo=None)
+    hook = observer.pytest_runtest_makereport(node, call)
+    next(hook)
+    call.excinfo = SimpleNamespace(value=AttributeError("missing object field"))
+    with pytest.raises(StopIteration):
+        next(hook)
+    assert observer.local_errors == {node.nodeid: "builtins.AttributeError"}

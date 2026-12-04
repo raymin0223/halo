@@ -17,8 +17,10 @@ class RequiredFailures:
         self.local_errors = {}
         self.phases = {}
 
-    @pytest.hookimpl(tryfirst=True)
+    @pytest.hookimpl(hookwrapper=True)
     def pytest_runtest_makereport(self, item, call):
+        # pytest fills in unittest case exceptions while building the report.
+        yield
         if item.nodeid in self.required and call.when == "call" and call.excinfo is not None:
             exc = call.excinfo.value
             self.exceptions[item.nodeid] = type(exc).__name__
