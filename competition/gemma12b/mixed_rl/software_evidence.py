@@ -31,7 +31,14 @@ def archive(files):
 
 
 def get_json(container, path):
-    stream, _ = container.get_archive(path)
+    from docker.errors import NotFound  # noqa: PLC0415
+
+    try:
+        stream, _ = container.get_archive(path)
+    except NotFound:
+        # A deadline or failed pytest startup can leave no plugin output. The native
+        # runner owns timeout/error classification; the verifier still requires its proofs.
+        return {}
     chunks = bytearray()
     for chunk in stream:
         chunks.extend(chunk)
@@ -68,3 +75,20 @@ def preserve(folder, destination, report):
         path = folder / name
         if path.is_file():
             shutil.copyfile(path, destination / name)
+
+
+def preserve_control_deadline(run_id, folder, dest, binding, patch_bytes):
+    """Bind a grader deadline to a real, resource-limited native control container."""
+    limits = json.loads(Path(run_id + "-limits.json").read_bytes())
+    if limits.get("status") == "deadline" and limits.get("actual_container_limits") and (folder / "eval.sh").is_file():
+        preserve(
+            folder,
+            dest,
+            {
+                "status": "timeout",
+                "source_timeout": 300,
+                "deadline": "whole_case",
+                "binding": binding,
+                "patch_sha256": hashlib.sha256(patch_bytes).hexdigest(),
+            },
+        )

@@ -87,6 +87,19 @@ def test_all_software_down_blocks_round_and_resume_reuses_successes(tmp_path, lo
     assert len(calls) == 16
 
 
+def test_bound_native_control_exclusions_do_not_force_new_problem_draws(tmp_path, local_round, monkeypatch):
+    def unscorable():
+        future = Future()
+        future.set_exception(online.FixtureUnscorable("Required test skipped on the reference patch"))
+        return future
+
+    monkeypatch.setattr(sys.modules[__name__], "failed_control", unscorable)
+    collect(tmp_path, local_round, {"software-0", "software-1"})
+    receipts = [json.loads(line) for line in (tmp_path / "receipts.jsonl").read_text().splitlines()]
+    assert len(receipts) == 16
+    assert sum("infrastructure_error" in row for row in receipts) == 4
+
+
 def test_mismatched_seed_cannot_reuse_a_cached_receipt(tmp_path, local_round):
     manifest, tasks, calls, students = local_round
     group = next(g for g in manifest["groups"] if g["domain"] == "research")

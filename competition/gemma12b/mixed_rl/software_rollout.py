@@ -7,6 +7,7 @@ import subprocess
 import tarfile
 import time
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryFile
 from threading import Lock
@@ -15,6 +16,15 @@ from competition.gemma12b.mixed_rl.pool import ROOT
 
 WORKER = Path(__file__).with_name("software_worker.sh")
 RUNTIME = ROOT / "private_record/.venv-openhands/bin/python"
+
+
+@dataclass
+class Guest:
+    process: subprocess.Popen
+    ready: Path
+    users: int = 0
+
+
 _guests = {}
 _lock = Lock()
 
@@ -33,10 +43,10 @@ def shared_guest(instance, directory):
                     stderr=subprocess.STDOUT,
                     cwd=ROOT,
                 )
-            _guests[instance] = [process, ready, 0]
+            _guests[instance] = Guest(process, ready)
         entry = _guests[instance]
-        entry[2] += 1
-        process, ready, _ = entry
+        entry.users += 1
+        process, ready = entry.process, entry.ready
     try:
         deadline = time.monotonic() + 900
         while not ready.is_file():
@@ -48,8 +58,8 @@ def shared_guest(instance, directory):
         yield ready.read_text().strip()
     finally:
         with _lock:
-            entry[2] -= 1
-            last = entry[2] == 0
+            entry.users -= 1
+            last = entry.users == 0
             if last:
                 del _guests[instance]
                 process.stdin.close()

@@ -77,3 +77,16 @@ def test_sdk_preserves_sampled_tool_actions(tmp_path):
     assert all(t["token_ids"] == [7] and t["token_logprobs"] == [-0.5] for t in turns)
     assert all(r["top_k"] == -1 and r["top_p"] == 1 and r["temperature"] == 1 and r["seed"] == 12 for r in calls)
     assert all(r["logprobs"] and r["return_token_ids"] and r["return_tokens_as_token_ids"] for r in calls)
+
+
+def test_missing_pytest_artifact_preserves_native_timeout():
+    docker = pytest.importorskip("docker")
+    from competition.gemma12b.mixed_rl import software_evidence  # noqa: PLC0415
+
+    class Interrupted:
+        @staticmethod
+        def get_archive(path):
+            raise docker.errors.NotFound(path)
+
+    assert software_evidence.get_json(Interrupted(), "/tmp/halo-swe-gate-result.json") == {}
+    assert software_evidence.failures(software_evidence.actual(Interrupted()), "expected") == set()

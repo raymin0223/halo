@@ -176,7 +176,7 @@ def run(iid, model_patch, dest, calibrating=False):
         raise ValueError("Private guest Docker socket required")
     sys.path.insert(0, str(HARN))
     sys.path.insert(0, str(FIXTURE))
-    from limits import bounded_run
+    from limits import GradingDeadline, bounded_run
     from swebench.harness import run_evaluation as harness
     from swebench.harness.constants import MAP_REPO_VERSION_TO_SPECS
     from swebench.harness.grading import get_logs_eval
@@ -260,11 +260,31 @@ def run(iid, model_patch, dest, calibrating=False):
     def execute(*unused):
         return harness.run_instance(spec, pred, False, False, client, run_id, timeout=290)
 
-    with patch.object(harness, "build_container", prebuilt), patch.object(harness, "cleanup_container", cleanup):
-        final = bounded_run(execute, pred, row, run_id)
-    if not final:
-        raise RuntimeError("Gym native harness produced no report")
     folder = Path("logs/run_evaluation") / run_id / "policy" / spec.instance_id
+    try:
+        with patch.object(harness, "build_container", prebuilt), patch.object(harness, "cleanup_container", cleanup):
+            final = bounded_run(execute, pred, row, run_id)
+    except GradingDeadline:
+        if calibrating:
+            software_evidence.preserve_control_deadline(
+                run_id, folder, dest.parent / ("logs-" + dest.stem), pin, model_patch.read_bytes()
+            )
+        raise
+    if not final:
+        if calibrating:
+            output = folder / "test_output.txt"
+            timed_out = output.is_file() and output.read_bytes().endswith(b"Timeout error: 290 seconds exceeded.")
+            software_evidence.preserve(
+                folder,
+                dest.parent / ("logs-" + dest.stem),
+                {
+                    "status": "timeout" if timed_out else "no_native_report",
+                    "source_timeout": 290,
+                    "binding": pin,
+                    "patch_sha256": digest(patch_text.encode()),
+                },
+            )
+        raise RuntimeError("Gym native harness produced no report")
     text = (folder / "test_output.txt").read_text()
     parsed, ok = get_logs_eval(folder / "test_output.txt")
     if not ok:

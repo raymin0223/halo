@@ -3,20 +3,76 @@
 # ruff: noqa: PLC0415, T201
 
 import argparse
+import fcntl
 import json
 import subprocess
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from competition.gemma12b.mixed_rl.pool import ROOT, catalog, verify_group
+from competition.gemma12b.mixed_rl.pool import BASE, ROOT, catalog, digest, verify_group
+
+
+class FixtureUnscorable(RuntimeError):
+    """Native control evidence makes this specific issue ineligible in the current round."""
+
+
+def control_disposition(task, *, fresh_since=None):
+    """Only attribute a failure to a fixture when the source, image and control patch match."""
+    from competition.gemma12b.mixed_rl import software_gym, software_reward
+
+    iid = task["id"]
+    try:
+        if task["source"] == "swe_gym":
+            row, pin = software_gym.source(iid)
+            folder = software_gym.directory(iid)
+        else:
+            row, pin = software_reward.native_inputs(iid)
+            folder = software_reward.asset_dir(iid)
+    except (FileNotFoundError, KeyError, ValueError):
+        return None
+    if pin["dataset_revision"] != task["env"]["dataset_revision"]:
+        return None
+    for label, expected in (("positive", pin["positive_diff_sha256"]), ("negative", digest(b""))):
+        path = folder / ("logs-" + label) / "native-receipt.json"
+        if not path.is_file():
+            continue
+        record = json.loads(path.read_bytes())
+        if record.get("binding") != pin or record.get("patch_sha256") != expected:
+            continue
+        if fresh_since is not None and path.stat().st_mtime_ns >= fresh_since and record.get("status") == "timeout":
+            deadline = record.get("deadline", "source_test")
+            return f"{iid} {label} control exceeded its {deadline} deadline ({record['source_timeout']} s)"
+        if label != "positive" or record.get("native", {}).get("resolved") is not True:
+            continue
+        gate = record.get("gate", {})
+        required = ("FAIL_TO_PASS", "PASS_TO_PASS")
+        if task["source"] != "swe_smith" or gate.get("spec_sha256") != pin["gate_spec_sha256"]:
+            continue
+        outcomes = record["native"]["tests_status"]
+        absent = {test for k in required for test in set(row[k]) - set(outcomes[k]["success"])}
+        if absent and all(gate.get("observed", {}).get(t, {}).get("call") == "skipped" for t in absent):
+            return f"{iid} gold control skipped {len(absent)} required tests"
+    return None
 
 
 def prepare(task):
+    """Coalesce warmup and native controls across simultaneous attempts on the same issue."""
+    locks = BASE / "software/preparation-locks"
+    locks.mkdir(parents=True, exist_ok=True)
+    with (locks / digest(task["id"].encode())).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _prepare(task)
+
+
+def _prepare(task):
     from competition.gemma12b.mixed_rl.software_reward import is_ready
 
     uid = task["id"]
     if is_ready(task):
         return uid
+    if reason := control_disposition(task):
+        raise FixtureUnscorable(reason)
     module = {"swe_gym": "software_gym", "swe_smith": "software_smith"}[task["source"]]
     command = [
         str(ROOT / "private_record/.venv-swe/bin/python"),
@@ -30,7 +86,13 @@ def prepare(task):
     subprocess.run(command, check=True, cwd=ROOT, timeout=3600)
     worker = ["bash", str(Path(__file__).with_name("software_worker.sh")), "--instance", uid]
     subprocess.run([*worker, "--warm-bounded"], check=True, cwd=ROOT, timeout=2100)
-    subprocess.run([*worker, "--controls"], check=True, cwd=ROOT, timeout=2100)
+    started = time.time_ns()
+    try:
+        subprocess.run([*worker, "--controls"], check=True, cwd=ROOT, timeout=2100)
+    except subprocess.CalledProcessError:
+        if reason := control_disposition(task, fresh_since=started):
+            raise FixtureUnscorable(reason) from None
+        raise
     if not is_ready(task):
         raise RuntimeError(f"Native controls missing after preparation: {uid}")
     return uid

@@ -38,7 +38,7 @@ def run(iid, patch_path, output_path, *, control_run=False):
     if not os.environ.get("DOCKER_HOST", "").startswith("unix:///tmp/halo-swe-"):
         raise ValueError("Private guest Docker socket required")
     sys.path.insert(0, str(FIXTURE))
-    from limits import bounded_run
+    from limits import GradingDeadline, bounded_run
     from profile_metadata import install_public_metadata
 
     if asset_dir(iid).parent == FAMILY:
@@ -147,13 +147,35 @@ def run(iid, patch_path, output_path, *, control_run=False):
 
     run_id = "mixed-" + uuid.uuid4().hex
     pred = {"instance_id": row["instance_id"], KEY_MODEL: "policy", KEY_PREDICTION: patch_text}
-    with (
-        patch.object(ContainerCollection, "create", create),
-        patch.object(Container, "start", start),
-        patch.object(utils, "cleanup_container", capture),
-    ):
-        status = bounded_run(run_evaluation, pred, row.copy(), run_id, f2p_only=False, is_gold=False)
+    try:
+        with (
+            patch.object(ContainerCollection, "create", create),
+            patch.object(Container, "start", start),
+            patch.object(utils, "cleanup_container", capture),
+        ):
+            status = bounded_run(run_evaluation, pred, row.copy(), run_id, f2p_only=False, is_gold=False)
+    except GradingDeadline:
+        if control_run:
+            software_evidence.preserve_control_deadline(
+                run_id,
+                RUN_EVALUATION_LOG_DIR / run_id / iid,
+                output_path.parent / ("logs-" + output_path.stem),
+                expected,
+                patch_path.read_bytes(),
+            )
+        raise
     if status["status"] != "completed":
+        if control_run:
+            software_evidence.preserve(
+                RUN_EVALUATION_LOG_DIR / run_id / iid,
+                output_path.parent / ("logs-" + output_path.stem),
+                {
+                    **status,
+                    "binding": expected,
+                    "patch_sha256": digest(patch_text.encode()),
+                    "source_timeout": profile.timeout,
+                },
+            )
         raise RuntimeError(f"Native grading incomplete: {status['status']}")
     native = json.loads((RUN_EVALUATION_LOG_DIR / run_id / row["instance_id"] / LOG_REPORT).read_bytes())
     patch_hash = digest(patch_text.encode())

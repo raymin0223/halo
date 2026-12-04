@@ -20,7 +20,7 @@ from competition.gemma12b.mixed_rl import oprd100
 from competition.gemma12b.mixed_rl.oprd_checkpoints import checkpoint_run
 from competition.gemma12b.mixed_rl.oprd_replay import actor_alias
 from competition.gemma12b.mixed_rl.pool import ROOT, atomic, canonical, catalog, verify_group
-from competition.gemma12b.mixed_rl.prepare_round import prepare
+from competition.gemma12b.mixed_rl.prepare_round import FixtureUnscorable, prepare
 
 HERE = Path(__file__).resolve().parents[1]
 FIRST_PORT = 19380
@@ -63,6 +63,7 @@ def collect(folder, manifest, tasks, student, customer, controls, *, workers):
 
     outputs = []
     valid = Counter()
+    unscorable = set()
     completed = defaultdict(list)
     started = monotonic()
     with ExitStack() as stack:
@@ -100,6 +101,8 @@ def collect(folder, manifest, tasks, student, customer, controls, *, workers):
                 valid[group["group"]] += 1
             except Exception as exc:
                 # Preserve seed and successful peer episodes for a retry after the failure is fixed.
+                if isinstance(exc, FixtureUnscorable):
+                    unscorable.add(group["group"])
                 errors.append((group["id"], draw["index"], repr(exc)))
                 print(f"episode error {errors[-1]}", flush=True)
                 failure = folder / "episode-errors" / group["group"] / f"{draw['index']}.json"
@@ -135,7 +138,7 @@ def collect(folder, manifest, tasks, student, customer, controls, *, workers):
     if errors:
         atomic(folder / "collection-errors.json", canonical(errors))
         for domain in workers:
-            domain_groups = [g for g in manifest["groups"] if g["domain"] == domain]
+            domain_groups = [g for g in manifest["groups"] if g["domain"] == domain and g["group"] not in unscorable]
             if domain_groups and not any(valid[g["group"]] == len(g["rollouts"]) for g in domain_groups):
                 raise RuntimeError(
                     f"No complete {domain} group after infrastructure errors; retained successful episodes for retry"
