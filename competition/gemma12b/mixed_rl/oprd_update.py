@@ -16,6 +16,7 @@ from time import monotonic
 import torch
 
 from competition.gemma12b.mixed_rl.oprd import guided_logits, student_support
+from competition.gemma12b.mixed_rl.oprd_offload import offload_replay_checkpoints
 from competition.gemma12b.mixed_rl.oprd_replay import policy_revision, replay_rows
 from competition.gemma12b.mixed_rl.oprd_scoring import (
     active_hidden,
@@ -95,7 +96,7 @@ def accumulate_rows(
         # Deep replay at 32K already uses 137 GiB including Adam state on a B200. Keep
         # checkpoint boundaries on the host for longer calls, preserving all sampled tokens.
         offload = device.type == "cuda" and ids.size(1) > GPU_CHECKPOINT_TOKENS
-        with torch.autograd.graph.save_on_cpu() if offload else nullcontext():
+        with offload_replay_checkpoints() if offload else nullcontext():
             hidden = active_hidden(student, inputs, positions, depth=row.loop_num_passes)
         hidden_grad = torch.empty_like(hidden)
         actions = torch.tensor(row.token_ids, device=device)
