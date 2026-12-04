@@ -9,44 +9,12 @@ import sys
 from competition.gemma12b.mixed_rl import software_evidence, software_reward
 
 
-def test_native_new_test_attribute_error(tmp_path, monkeypatch):
-    repo = tmp_path / "branches.git"
-    subprocess.run(["git", "init", "-q", "--bare", str(repo)], check=True)
-    tree = subprocess.check_output(["git", "--git-dir", str(repo), "mktree"], input=b"").strip()
-    existing_blob = subprocess.check_output(
-        ["git", "--git-dir", str(repo), "hash-object", "-w", "--stdin"], input=b"old"
-    ).strip()
-    existing_tree = (
-        subprocess.check_output(
-            ["git", "--git-dir", str(repo), "mktree"], input=b"100644 blob " + existing_blob + b"\ttest_new.py\n"
-        )
-        .decode()
-        .strip()
-    )
-    with monkeypatch.context() as env:
-        for key in ("AUTHOR", "COMMITTER"):
-            env.setenv(f"GIT_{key}_NAME", "Tester")
-            env.setenv(f"GIT_{key}_EMAIL", "tester@example.org")
-        commit = (
-            subprocess.check_output(["git", "--git-dir", str(repo), "commit-tree", tree, "-m", "base"])
-            .decode()
-            .strip()
-        )
+def observe(tmp_path):
     tmp_path.joinpath("conftest.py").write_text(
         "from pathlib import Path\nimport software_pytest_evidence as observer\n"
         "observer.Path = lambda p: Path('observer.json') if p == '/tmp/halo-swe-actual-exceptions.json' else Path(p)\n"
     )
-    monkeypatch.setattr(software_reward, "asset_dir", lambda _: tmp_path)
     (tmp_path / "spec.json").write_text('{"fail_to_pass": ["test_a::test_bug"], "pass_to_pass": []}')
-    body = b"import sys\nclass Broken(sys.missing_type):\n    pass\n"
-    (tmp_path / "test_new.py").write_bytes(body)
-    (tmp_path / "test_ok.py").write_text("def test_original(): pass\n")
-    patch = subprocess.run(
-        ["git", "diff", "--no-index", "--full-index", "/dev/null", "test_new.py"],
-        cwd=tmp_path,
-        capture_output=True,
-        check=False,
-    ).stdout.decode()
     result = subprocess.run(
         [
             sys.executable,
@@ -75,6 +43,43 @@ def test_native_new_test_attribute_error(tmp_path, monkeypatch):
     )
     assert result.returncode == 2, result.stdout
     actual = json.loads((tmp_path / "observer.json").read_text())
+    return actual
+
+
+def test_native_new_test_attribute_error(tmp_path, monkeypatch):
+    repo = tmp_path / "branches.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(repo)], check=True)
+    tree = subprocess.check_output(["git", "--git-dir", str(repo), "mktree"], input=b"").strip()
+    existing_blob = subprocess.check_output(
+        ["git", "--git-dir", str(repo), "hash-object", "-w", "--stdin"], input=b"old"
+    ).strip()
+    existing_tree = (
+        subprocess.check_output(
+            ["git", "--git-dir", str(repo), "mktree"], input=b"100644 blob " + existing_blob + b"\ttest_new.py\n"
+        )
+        .decode()
+        .strip()
+    )
+    with monkeypatch.context() as env:
+        for key in ("AUTHOR", "COMMITTER"):
+            env.setenv(f"GIT_{key}_NAME", "Tester")
+            env.setenv(f"GIT_{key}_EMAIL", "tester@example.org")
+        commit = (
+            subprocess.check_output(["git", "--git-dir", str(repo), "commit-tree", tree, "-m", "base"])
+            .decode()
+            .strip()
+        )
+    monkeypatch.setattr(software_reward, "asset_dir", lambda _: tmp_path)
+    body = b"import sys\nclass Broken(sys.missing_type):\n    pass\n"
+    (tmp_path / "test_new.py").write_bytes(body)
+    (tmp_path / "test_ok.py").write_text("def test_original(): pass\n")
+    patch = subprocess.run(
+        ["git", "diff", "--no-index", "--full-index", "/dev/null", "test_new.py"],
+        cwd=tmp_path,
+        capture_output=True,
+        check=False,
+    ).stdout.decode()
+    actual = observe(tmp_path)
     blob = hashlib.sha1(f"blob {len(body)}\0".encode() + body).hexdigest()
     assert actual["collection_attribute_errors"] == {"test_new.py": blob}
     actual["plugin_sha256"] = software_reward.digest(software_evidence.PLUGIN.read_bytes())
@@ -87,26 +92,81 @@ def test_native_new_test_attribute_error(tmp_path, monkeypatch):
             "actual_failures": actual,
         },
     }
-    assert software_reward.added_test_collection_failure("issue", evidence)
+    assert software_reward.candidate_collection_failure("issue", evidence)
     with monkeypatch.context() as change:
         change.setitem(evidence["report"]["binding"], "base_commit", existing_tree)
-        assert not software_reward.added_test_collection_failure("issue", evidence)
+        assert not software_reward.candidate_collection_failure("issue", evidence)
     for field, wrong in (("plugin_sha256", "untrusted"), ("exitstatus", 1), ("spec_sha256", "other")):
         with monkeypatch.context() as change:
             change.setitem(actual, field, wrong)
-            assert not software_reward.added_test_collection_failure("issue", evidence)
+            assert not software_reward.candidate_collection_failure("issue", evidence)
     with monkeypatch.context() as change:
         change.setitem(evidence, "patch", patch.replace(blob, "f" * 40))
-        assert not software_reward.added_test_collection_failure("issue", evidence)
+        assert not software_reward.candidate_collection_failure("issue", evidence)
     with monkeypatch.context() as change:
         change.setitem(actual, "collection_attribute_errors", {"../test_new.py": blob})
-        assert not software_reward.added_test_collection_failure("issue", evidence)
+        assert not software_reward.candidate_collection_failure("issue", evidence)
     with monkeypatch.context() as change:
         change.setitem(actual, "collection_attribute_errors", {"test_new.py": blob, "test_ok.py": blob})
-        assert not software_reward.added_test_collection_failure("issue", evidence)
+        assert not software_reward.candidate_collection_failure("issue", evidence)
 
 
 def test_unverified_collection_error_keeps_group_unscored():
-    assert not software_reward.added_test_collection_failure(
+    assert not software_reward.candidate_collection_failure(
         "issue", {"report": {"binding": {}, "native": {"resolved": False}, "gate": {"exitstatus": 2}}}
     )
+
+
+def test_missing_original_class_at_unchanged_test_import(tmp_path, monkeypatch):
+    monkeypatch.setattr(software_reward, "asset_dir", lambda _: tmp_path)
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    git = ["git", "-C", str(checkout)]
+    subprocess.run([*git, "init", "-q", "--separate-git-dir", str(tmp_path / "branches.git")], check=True)
+    (checkout / "source.py").write_text("class StableClass: pass\n")
+    (checkout / "test_official.py").write_text("from source import StableClass\n")
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run(
+        [*git, "-c", "user.name=Tester", "-c", "user.email=t@example.org", "commit", "-qm", "fixture"], check=True
+    )
+    base = subprocess.check_output([*git, "rev-parse", "HEAD"]).decode().strip()
+    (checkout / "source.py").write_text("class OtherClass: pass\n")
+    diff = subprocess.check_output([*git, "diff", "--full-index"]).decode()
+    actual = observe(checkout)
+    fault = actual["collection_missing_classes"]["test_official.py"]
+    assert fault["symbol"] == "StableClass"
+    actual["plugin_sha256"] = software_reward.digest(software_evidence.PLUGIN.read_bytes())
+    native = {
+        "resolved": False,
+        "tests_status": {"FAIL_TO_PASS": {"failure": ["test_official.py::test_one"]}, "PASS_TO_PASS": {"failure": []}},
+    }
+    evidence = {
+        "patch": diff,
+        "report": {
+            "binding": {"base_commit": base, "gate_spec_sha256": actual["spec_sha256"]},
+            "native": native,
+            "gate": {"exitstatus": 2},
+            "actual_failures": actual,
+        },
+    }
+    assert software_reward.candidate_collection_failure("issue", evidence)
+    for field, wrong in (
+        ("symbol", "MissingDependency"),
+        ("source", "../source.py"),
+        ("source_blob", "f" * 40),
+        ("test_blob", "a" * 40),
+    ):
+        with monkeypatch.context() as change:
+            change.setitem(fault, field, wrong)
+            assert not software_reward.candidate_collection_failure("issue", evidence)
+    with monkeypatch.context() as change:
+        change.setitem(native["tests_status"]["FAIL_TO_PASS"], "failure", [])
+        assert not software_reward.candidate_collection_failure("issue", evidence)
+    with monkeypatch.context() as change:
+        change.setitem(actual, "plugin_sha256", software_evidence.COLLECTION_PLUGIN_SHA256)
+        assert not software_reward.candidate_collection_failure("issue", evidence)
+
+
+def test_missing_external_dependency_stays_unscored(tmp_path):
+    (tmp_path / "test_official.py").write_text("from missing_external_package import ExternalClass\n")
+    assert "collection_missing_classes" not in observe(tmp_path)

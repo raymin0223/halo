@@ -1,12 +1,52 @@
 """Record actual call-phase exception types without changing collection, order, or outcomes."""
 
+import ast
 import hashlib
 import json
 import os
+import re
 import subprocess
+import traceback
 from pathlib import Path
 
 import pytest
+
+
+def git_blob(data):
+    return hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+
+
+def missing_local_import(node, exc):
+    # Pytest wraps a module import error while collecting an existing test file.
+    cause = exc.__cause__
+    if not isinstance(exc, pytest.Collector.CollectError) or type(cause) is not ImportError:
+        return None
+    if cause.__cause__ is not None or cause.__context__ is not None or not cause.path or not cause.name:
+        return None
+    match = re.fullmatch(r"cannot import name '([A-Za-z_]\w*)' from '([^']+)' \((.+)\)", str(cause))
+    if not match or (match[2], match[3]) != (cause.name, cause.path):
+        return None
+    source, test = Path(cause.path), Path(node.path)
+    root = Path(node.config.rootpath)
+    relative = cause.name.replace(".", "/") + ".py"
+    if source != root / relative or test != root / node.nodeid or not source.is_file() or not test.is_file():
+        return None
+    if source.is_symlink() or test.is_symlink() or traceback.extract_tb(cause.__traceback__)[-1].filename != str(test):
+        return None
+    try:
+        if max(source.stat().st_size, test.stat().st_size) > 2 * 1024**2:
+            return None
+        body = source.read_bytes()
+        if any(isinstance(stmt, ast.ClassDef) and stmt.name == match[1] for stmt in ast.parse(body).body):
+            return None
+        return {
+            "source": relative,
+            "symbol": match[1],
+            "source_blob": git_blob(body),
+            "test_blob": git_blob(test.read_bytes()),
+        }
+    except (OSError, SyntaxError, ValueError):
+        return None
 
 
 class RequiredFailures:
@@ -17,6 +57,7 @@ class RequiredFailures:
         self.local_errors = {}
         self.phases = {}
         self.collection_faults = {}
+        self.import_faults = {}
 
     @pytest.hookimpl(hookwrapper=True)
     def pytest_runtest_makereport(self, item, call):
@@ -43,6 +84,9 @@ class RequiredFailures:
         if not isinstance(report, pytest.CollectReport) or not report.failed or call.excinfo is None:
             return
         exc = call.excinfo.value
+        missing = missing_local_import(node, exc)
+        if missing:
+            self.import_faults[node.nodeid] = missing
         if type(exc) is not AttributeError or exc.__cause__ is not None or exc.__context__ is not None:
             return
         # Tie a module-level failure directly to the exact file pytest tried to collect.
@@ -52,7 +96,7 @@ class RequiredFailures:
         if path.stat().st_size > 1024 * 1024:
             return
         data = path.read_bytes()
-        self.collection_faults[node.nodeid] = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+        self.collection_faults[node.nodeid] = git_blob(data)
 
     def pytest_runtest_logreport(self, report):
         if report.nodeid in self.required:
@@ -68,6 +112,8 @@ class RequiredFailures:
         body["local_error_types"] = {k: self.local_errors[k] for k in failures if k in self.local_errors}
         if self.collection_faults and len(self.collection_faults) == session.testsfailed:
             body["collection_attribute_errors"] = self.collection_faults
+        if self.import_faults and len(self.import_faults) == session.testsfailed:
+            body["collection_missing_classes"] = self.import_faults
         with Path("/tmp/halo-swe-actual-exceptions.json").open("x") as receipt:
             json.dump(body, receipt)
 

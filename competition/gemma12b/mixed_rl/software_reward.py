@@ -3,6 +3,7 @@
 # Native plugins and their incompatible SWE harnesses are imported only in their isolated worker.
 # ruff: noqa: PLC0415
 
+import ast
 import hashlib
 import json
 import re
@@ -243,33 +244,75 @@ def matched_control_failure(iid, pin, required, report):
     return any(k in base and candidate.get(k) == base[k] and observed.get(k) == phases_passed for k in nodes)
 
 
-def added_test_collection_failure(iid, evidence):
-    """Verify that the only collection error occurred inside a newly added, patch-bound test file."""
+def removed_class_import_failure(repo, base, node, failure, patch):
+    """Match an unchanged official test and its edited module to the pinned preimage."""
+    source, symbol = failure["source"], failure["symbol"]
+    if not re.fullmatch(r"(?:[A-Za-z_]\w*/)*[A-Za-z_]\w*\.py", source) or not symbol.isidentifier():
+        return False
+    if not all(re.fullmatch(r"[a-f0-9]{40}", failure[k]) for k in ("source_blob", "test_blob")):
+        return False
+    git = ["git", "--git-dir=" + str(repo)]
+    old = subprocess.run([*git, "ls-tree", base, "--", source, node], capture_output=True, timeout=15)
+    if old.returncode:
+        return False
+    blobs = {}
+    for line in old.stdout.decode().splitlines():
+        match = re.fullmatch(r"100644 blob ([a-f0-9]{40})\t(.+)", line)
+        if match:
+            blobs[match[2]] = match[1]
+    if source not in blobs or blobs.get(node) != failure["test_blob"] or blobs[source] == failure["source_blob"]:
+        return False
+    header = f"diff --git a/{source} b/{source}\nindex {blobs[source]}..{failure['source_blob']} 100644\n"
+    if "\n" + header not in "\n" + patch:
+        return False
+    before = subprocess.check_output([*git, "cat-file", "blob", blobs[source]], timeout=15)
+    if len(before) > 2 * 1024**2:
+        return False
+    try:
+        return any(isinstance(stmt, ast.ClassDef) and stmt.name == symbol for stmt in ast.parse(before).body)
+    except (SyntaxError, ValueError):
+        return False
+
+
+def candidate_collection_failure(iid, evidence):
+    """Verify a single collection failure that the calibrated model patch demonstrably caused."""
     report = evidence["report"]
     actual = report.get("actual_failures", {})
     pin = report["binding"]
     errors = actual.get("collection_attribute_errors", {})
+    imports = actual.get("collection_missing_classes", {})
     if (
         report["native"].get("resolved") is not False
         or report["gate"].get("exitstatus") != 2
         or actual.get("exitstatus") != 2
-        or actual.get("plugin_sha256") != software_evidence.COLLECTION_PLUGIN_SHA256
+        or actual.get("plugin_sha256")
+        not in (software_evidence.COLLECTION_PLUGIN_SHA256, software_evidence.IMPORT_PLUGIN_SHA256)
         or actual.get("spec_sha256") != pin["gate_spec_sha256"]
-        or len(errors) != 1
+        or len(errors) + len(imports) != 1
     ):
         return False
-    node, blob = next(iter(errors.items()))
+    node, detail = next(iter((errors or imports).items()))
     if not re.fullmatch(r"(?:[A-Za-z0-9_-]+/)*(?:test_[A-Za-z0-9_-]+|[A-Za-z0-9_-]+_test)\.py", node):
         return False
+    repo = asset_dir(iid) / "branches.git"
+    if not repo.is_dir():
+        return False
+    if imports:
+        if actual["plugin_sha256"] != software_evidence.IMPORT_PLUGIN_SHA256:
+            return False
+        failed_nodes = (
+            k for group in ("FAIL_TO_PASS", "PASS_TO_PASS") for k in report["native"]["tests_status"][group]["failure"]
+        )
+        if not any(k.split("::", 1)[0] == node for k in failed_nodes):
+            return False
+        return removed_class_import_failure(repo, pin["base_commit"], node, detail, evidence["patch"])
+    blob = detail
     if not re.fullmatch(r"[a-f0-9]{40}", blob):
         return False
     header = (
         f"diff --git a/{node} b/{node}\nnew file mode 100644\nindex {'0' * 40}..{blob}\n--- /dev/null\n+++ b/{node}\n"
     )
     if "\n" + header not in "\n" + evidence["patch"]:
-        return False
-    repo = asset_dir(iid) / "branches.git"
-    if not repo.is_dir():
         return False
     listing = subprocess.run(
         ["git", "--git-dir=" + str(repo), "ls-tree", pin["base_commit"], "--", node], capture_output=True, timeout=15
@@ -324,6 +367,6 @@ def adjudicate(task, evidence, *, calibrated_candidate=False):
         task["id"], expectation, required["FAIL_TO_PASS"], report
     ):
         return 0.0
-    if calibrated_candidate and added_test_collection_failure(task["id"], evidence):
+    if calibrated_candidate and candidate_collection_failure(task["id"], evidence):
         return 0.0
     raise ValueError("No confirmed required assertion failure or complete native pass")
