@@ -81,6 +81,8 @@ def convert(source, target, seed=42, variant="inkling"):
         )
         if variant == "inkling":
             config.update(loop_gate_rank=64, loop_init_seed=seed)
+        else:
+            config["loop_boundary"] = "l2"
         (stage / "config.json").write_text(json.dumps(config, indent=2) + "\n")
         for module in ("modeling_looped_gemma.py", "loop_readers.py"):
             shutil.copyfile(HERE / module, stage / module)

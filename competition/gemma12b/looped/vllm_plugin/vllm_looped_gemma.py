@@ -2,7 +2,7 @@
 
 from copy import copy
 
-from loop_readers import MessageReader, dory_loop_input
+from loop_readers import MessageReader, dory_loop_input, dory_unit
 from torch import nn
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
@@ -56,6 +56,10 @@ class LoopedGemmaForConditionalGeneration(Gemma4UnifiedForConditionalGeneration)
         config = self.config.text_config
         self.num_passes = self.config.loop_num_passes
         self.variant = getattr(self.config, "loop_variant", "inkling")
+        boundary = getattr(self.config, "loop_boundary", "anchor_scale_v1")
+        if self.variant == "dory" and boundary not in ("l2", "anchor_scale_v1"):
+            raise ValueError(f"Unknown Dory loop boundary: {boundary}")
+        self.unit_boundary = self.variant == "dory" and boundary == "l2"
         if self.variant not in {"inkling", "dory"}:
             raise ValueError(f"Unknown loop variant: {self.variant}")
         parallel = vllm_config.parallel_config
@@ -110,9 +114,13 @@ class LoopedGemmaForConditionalGeneration(Gemma4UnifiedForConditionalGeneration)
         anchor = state
         previous = None
         for pass_index in range(self.num_passes):
-            start = dory_loop_input(anchor, state) if self.variant == "dory" and pass_index else anchor
+            start = anchor
+            if self.variant == "dory":
+                start = dory_loop_input(anchor, state, unit_boundary=self.unit_boundary, first=pass_index == 0)
             collect = self.variant == "inkling" and pass_index + 1 < self.num_passes
             state, previous = _core_pass(model.layers, positions, start, previous, pass_index, collect, kwargs)
+            if self.unit_boundary:
+                state = dory_unit(state)
         for layer in model.layers[36:]:
             state, _ = layer(positions, state, None, **kwargs)
         return model.norm(state)

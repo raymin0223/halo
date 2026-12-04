@@ -20,7 +20,7 @@ from competition.gemma12b.mixed_rl.pool import (
     rollout_seeds,
     verify_group,
 )
-from competition.gemma12b.mixed_rl.routing import LEGACY_VERSION, VERSION, route_survivors
+from competition.gemma12b.mixed_rl.routing import LEGACY_VERSION, SCREEN_VERSION, VERSION, route_survivors
 
 
 def score(task, evidence):
@@ -168,7 +168,8 @@ def plan_after_screen(manifest, graded):
 def grade_phase(manifest, rows, receipts, workers=8):
     version = manifest["routing"]["version"]
     phase = manifest.get("phase")
-    if version != LEGACY_VERSION and (version != VERSION or phase not in ("screen", "reroll")):
+    phases = {LEGACY_VERSION: (None,), SCREEN_VERSION: ("screen", "reroll"), VERSION: ("rollout",)}
+    if phase not in phases.get(version, ()):
         raise ValueError("Unknown grading phase or protocol")
     graded = adjudicate(manifest, rows, receipts, workers)
     if phase == "screen":

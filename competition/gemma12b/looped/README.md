@@ -50,15 +50,14 @@ A separate 1,371-token prompt crossed the 1,024-token sliding window. At the two
 
 ## Dory-style Gemma and backward depth
 
-Both variants preserve Gemma's tokenizer, multimodal frontend and 12–24–12 split. The Dory adaptation introduces zero parameters. Write `x` for the token state after layer 12 and `F` for the original layers 13–36. The first pass is exactly `h = F(x)`. On each additional pass compute the following in FP32, cast the fused state to the input dtype, then apply `F` again.
+The Dory variant keeps Gemma's tokenizer, multimodal frontend and 12–24–12 split. New Dory checkpoints set `loop_boundary="l2"`. For every token, let `x` be the native output of layer 12 and `F` the shared layers 13–36. Initialize `h=x`. Each pass, including the first, computes:
 
 ```text
-direction = unit(x) + unit(h)
-core_input = norm(x) * unit(direction)
-h = F(core_input)
+u = unit(x + h)
+h = unit(F(u))
 ```
 
-Here `norm` is per-token L2 length and `unit` divides by that length with epsilon 1e-12. Layers 37–48 receive the raw final `h`. NVIDIA Dory uses nGPT with unit normalization before and after every recurrent invocation, injects the input anchor at each loop, and shares all recurrent weights. In particular, the original Dory first pass takes unit(2x) as input and passes unit(F(unit(2x))) to its output block when the loop count is one. Gemma's pretrained residual stream carries a varying magnitude. A native first pass and anchor-scaled later inputs retain the original one-pass Gemma function while enabling directional refinement on later passes. This checkpoint uses independent KV histories at each depth. [Dory §§3.2–3.3](https://arxiv.org/html/2611.03998v1#S3.SS2)
+The final 12 layers receive the unit-normalized state. The boundary sum and L2 normalization use FP32, epsilon 1e-12 and a cast back to Gemma's activation dtype. This reproduces the loop-boundary formula from NVIDIA Dory; the backbone still uses Gemma weights and its internal norms. The anchor retains Gemma's native magnitude, which can affect the relative contributions of the anchor and the unit-length feedback on later passes. The first pass changes stock logits. Historical Dory checkpoints without the boundary setting use the older anchor-scaled rule. [Dory §3.2](https://arxiv.org/html/2611.03998v1#S3.SS2)
 
 ```bash
 python competition/gemma12b/looped/convert.py --variant dory
@@ -78,12 +77,8 @@ output = model(**batch, loop_num_passes=k, use_cache=False)
 
 Inkling defaults to full backpropagation so the final loss can teach earlier passes what to write once the readers' gains open. The last-two option preserves the pass-2-to-pass-3 message gradient in a three-pass forward. With last-pass-only, the last reader still learns to use the preceding messages and its parameters are shared, but the loss has no derivative through the earlier invocation that produced them. At the zero-gain initialization even full backpropagation cannot carry a nonzero gradient along a closed message path. Dory defaults to last-pass-only; injecting the live prefix anchor into the final pass preserves a direct gradient to the first 12 layers. NVIDIA describes depth-one truncation in pretraining and SFT. [Dory §§3.3 and 4.1](https://arxiv.org/html/2611.03998v1#S3.SS3)
 
-On a B200, the converted Dory-style 12B checkpoint matched the original BF16 full-vocabulary logits exactly at one pass on both the text and image inputs, across uncached forward, cached prefill and cached decode. Two and three passes produced different logits. In a three-pass text backward probe, the traced core visits were `[off, off, on]`, `[off, on, on]` and `[on, on, on]` for budgets 1, 2 and 0. All three gave identical forward logits and nonzero gradients in the prefix, core and suffix. The private report is `private_record/phase1/jobs/looped-gemma12b/dory-hf-parity.json`. No optimizer step was applied to either saved checkpoint.
+Thinking Machines reports three-pass RL for its variable-loop research checkpoint, after midtraining at depths one through five. The Transformers implementation passes prior-loop states to its message readers with an intact autograd graph. The release does not specify the private RL trainer's backward depth. [Inkling release](https://thinkingmachines.ai/news/inkling-2-mini/) · [Transformers loop forward](https://github.com/huggingface/transformers/blob/main/src/transformers/models/inkling2_loop/modeling_inkling2_loop.py)
 
-### Serving precision at initialization
+On one B200 the current L2-boundary Dory checkpoint produced finite, distinct logits from stock at all three depths in text and image full forwards, cached prefills and cached decoding. One-pass prefill maximum absolute differences were 49.625 for text and 50.625 for the image prompt. Native vLLM also completed a two-token, three-pass BF16 generation on the updated checkpoint. The three-pass backward probe recorded identical forward logits for budgets 1, 2 and full. All three yielded finite, nonzero gradients in the prefix, core and suffix. A separate reference-formula test observes the actual core inputs and suffix input at every depth. Results are in `private_record/phase1/jobs/looped-gemma12b/dory-l2-hf.json`.
 
-Within native vLLM BF16, stock and Dory one-pass agreed on 24/24 generated tokens and all 120 returned top-five log probabilities across three thinking chats. For the same 24 token histories, native vLLM BF16 generation and Hugging Face BF16 full-sequence replay chose the same next token on 24/24, 6/24 and 4/24 positions at depths one, two and three. These are numerical controls on the untrained recurrence. They do not measure task accuracy.
-
-Even within Hugging Face, BF16 cached decoding and full replay agreed on 24/24, 12/24 and 5/24 positions. In FP32 with SDPA and highest matmul precision, they agreed on 24/24 at every depth. The maximum absolute difference in the sampled token's log probability in FP32 was 0.000004, 0.00594 and 0.1064, respectively. When individual layers received identical BF16 inputs in both engines, the minimum last-token output cosine similarity was 0.999987 on the traced chat. Small differences accumulate across untrained recurrent passes.
-
-Use the same HF FP32 configuration on both sides for initial multi-pass Dory numerical experiments. Compare rollout and trainer sampled-token log probabilities on representative sequences before any on-policy run. The BF16 vLLM actor and HF trainer pair has a substantial discrepancy at depths two and three. The private measurements are in `private_record/phase1/jobs/dory-vllm/`, including `hf_precision_probe.json`, `matched-input-errors.json` and `trace-bf16-compare.json`.
+The earlier one-pass parity and BF16/FP32 serving comparisons in `dory-hf-parity.json` and `private_record/phase1/jobs/dory-vllm/` used the historical anchor-scaled variant. Multi-depth task scores and rollout-to-trainer log-probability agreement for the L2-boundary variant remain unmeasured.

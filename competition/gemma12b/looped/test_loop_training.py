@@ -31,6 +31,7 @@ def model(request):
         audio_config=None,
         loop_num_passes=3,
         loop_variant=request.param,
+        loop_boundary="l2",
         loop_gate_rank=4,
     )
     net = LoopedGemmaForConditionalGeneration(cfg)
@@ -124,3 +125,32 @@ def test_inkling_can_assign_credit_to_the_prior_reader_invocation(model):
             assert reader.gain.weight.grad.abs().max() > 0
     finally:
         hook.remove()
+
+
+@pytest.mark.parametrize("model", ["dory"], indirect=True)
+@torch.no_grad()
+def test_dory_normalizes_every_core_boundary(model):
+    layers = model.model.language_model.layers
+    starts, ends, anchors, suffixes = [], [], [], []
+    handles = [
+        layers[11].register_forward_hook(lambda _, args, out: anchors.append(out)),
+        layers[12].register_forward_pre_hook(lambda _, args: starts.append(args[0])),
+        layers[35].register_forward_hook(lambda _, args, out: ends.append(out)),
+        layers[36].register_forward_pre_hook(lambda _, args: suffixes.append(args[0])),
+    ]
+    try:
+        for passes in (1, 2, 3):
+            model(input_ids=torch.tensor([[2, 9, 5]]), loop_num_passes=passes, use_cache=False)
+            anchor = anchors.pop()
+            state = anchor
+            assert len(starts) == len(ends) == passes
+            for start, end in zip(starts, ends, strict=True):
+                target = torch.nn.functional.normalize(anchor + state, dim=-1)
+                torch.testing.assert_close(start, target)
+                state = torch.nn.functional.normalize(end, dim=-1)
+            torch.testing.assert_close(suffixes.pop(), state)
+            starts.clear()
+            ends.clear()
+    finally:
+        for handle in handles:
+            handle.remove()

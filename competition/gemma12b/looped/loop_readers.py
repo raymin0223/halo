@@ -5,7 +5,20 @@ from torch import nn
 from torch.nn import functional as F
 
 
-def dory_loop_input(anchor, previous):
+def dory_unit(x):
+    """Normalize each recurrent state in FP32 before returning it to the model dtype."""
+    return F.normalize(x.float(), dim=-1, eps=1e-12).to(x.dtype)
+
+
+def dory_loop_input(anchor, previous, *, unit_boundary, first):
+    if unit_boundary:
+        return dory_unit(anchor.float() + previous.float()).to(anchor.dtype)
+    if first:
+        return anchor
+    return _legacy_dory_input(anchor, previous)
+
+
+def _legacy_dory_input(anchor, previous):
     """Inject the anchor and previous-state directions at the native Gemma residual scale."""
     x = anchor.float()
     radius = torch.linalg.vector_norm(x, dim=-1, keepdim=True)

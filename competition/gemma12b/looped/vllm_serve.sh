@@ -44,6 +44,8 @@ if variant not in {"inkling", "dory"}:
 options = dict(architectures=config["architectures"], loop_variant=variant, loop_num_passes=int(sys.argv[2]))
 if variant == "inkling":
     options["loop_gate_rank"] = config["loop_gate_rank"]
+else:
+    options["loop_boundary"] = config.get("loop_boundary", "anchor_scale_v1")
 print(json.dumps(options))
 PY
 )

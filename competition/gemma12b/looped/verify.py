@@ -231,7 +231,7 @@ def verify(base, converted):
             assert calls == [forwards] * 12 + [passes * forwards] * 24 + [forwards] * 12
             counts[passes] = sum(calls) // forwards
             errors = {mode: max_abs(x, expected[key][mode]) for mode, x in result.items()}
-            if passes == 1 or not dory:
+            if not dory or (passes == 1 and getattr(model.config, "loop_boundary", None) != "l2"):
                 assert all(x == 0 for x in errors.values()), (passes, key, errors)
             else:
                 assert all(0 < x < float("inf") for x in errors.values()), (passes, key, errors)
@@ -245,6 +245,7 @@ def verify(base, converted):
         "observed_layer_calls_per_forward": counts,
         "max_abs_difference_vs_stock": results,
         "variant": "dory" if dory else "inkling",
+        "loop_boundary": getattr(model.config, "loop_boundary", None),
         "backprop_probe" if dory else "update_probe": dory_backward_probe(model, cases["text"], suffix)
         if dory
         else check_update(model, cases["text"], suffix, expected["text"]),

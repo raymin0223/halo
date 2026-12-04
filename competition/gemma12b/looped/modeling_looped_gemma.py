@@ -15,7 +15,7 @@ from transformers.models.gemma4_unified.modeling_gemma4_unified import (
 from transformers.utils.generic import merge_with_config_defaults
 from transformers.utils.output_capturing import capture_outputs
 
-from .loop_readers import MessageReader, dory_loop_input
+from .loop_readers import MessageReader, dory_loop_input, dory_unit
 
 
 def _validate_passes(passes):
@@ -136,9 +136,11 @@ class LoopedGemmaTextModel(Gemma4UnifiedTextModel):
             grad_context = torch.no_grad() if backprop and p < passes - backprop else nullcontext()
             with grad_context:
                 if self.loop_variant == "dory":
-                    h = anchor if p == 0 else dory_loop_input(anchor, h)
+                    h = dory_loop_input(anchor, h, unit_boundary=self.unit_boundary, first=p == 0)
                     for i in range(12, 36):
                         h = self.layers[i](h, cache=pass_cache, **layer_args[self.config.layer_types[i]])
+                    if self.unit_boundary:
+                        h = dory_unit(h)
                 else:
                     h, previous = self._inkling_pass(anchor, previous, p + 1 < passes, pass_cache, layer_args)
         for i in range(36, 48):
@@ -178,6 +180,13 @@ class LoopedGemmaForConditionalGeneration(Gemma4UnifiedForConditionalGeneration)
         variant = getattr(config, "loop_variant", "inkling")
         if variant not in ("inkling", "dory"):
             raise ValueError(f"Unknown loop_variant: {variant!r}")
+        legacy = hasattr(config, "loop_base_revision")
+        boundary = getattr(config, "loop_boundary", "anchor_scale_v1" if legacy else "l2")
+        if variant == "dory" and boundary not in ("l2", "anchor_scale_v1"):
+            raise ValueError(f"Unknown Dory loop boundary: {boundary}")
+        if variant == "dory":
+            config.loop_boundary = boundary
+        text.unit_boundary = variant == "dory" and boundary == "l2"
         config.loop_variant = text.loop_variant = variant
         if variant == "inkling":
             for block in text.layers[12:36]:

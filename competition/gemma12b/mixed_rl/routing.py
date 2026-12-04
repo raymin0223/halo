@@ -8,7 +8,8 @@ from competition.gemma12b.mixed_rl.pool import BASE, canonical, digest
 
 LEVELS = {"easy": 1, "medium": 2, "hard": 3}
 LEGACY_VERSION = "difficulty-quota-6-2-2-v1"
-VERSION = "post-screen-6-2-2-v2"
+SCREEN_VERSION = "post-screen-6-2-2-v2"
+VERSION = "preassigned-2-deep-2-middle-v3"
 
 
 def measurement_level(measurement):
@@ -110,3 +111,14 @@ def route_survivors(groups, manifest):
     ranked = sorted(groups, key=lambda g: (-LEVELS[g["difficulty"]], digest(canonical([g["group"], "tie"]))))
     depths = [d for d in (3, 2, 1) for _ in range(slots[d])]
     return {g["group"]: depth for g, depth in zip(ranked, depths, strict=True)}
+
+
+def assign_depths(groups, manifest):
+    """Rank the frozen draw before generation, breaking equal difficulty with the round seed."""
+
+    def rank(group):
+        tie = digest(canonical([manifest["seed"], manifest["step"], group["id"]]))
+        return -LEVELS[group["difficulty"]], tie
+
+    for i, group in enumerate(sorted(groups, key=rank)):
+        group["loop_num_passes"] = 3 if i < 2 else 2 if i < 4 else 1

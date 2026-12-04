@@ -4,9 +4,16 @@ import unittest
 from collections import Counter
 from unittest.mock import patch
 
-from competition.gemma12b.mixed_rl.pool import DOMAINS, actor_rows, draw, verify_group
+from competition.gemma12b.mixed_rl.pool import DOMAINS, actor_rows, draw, group_digest, rollout_seeds, verify_group
 from competition.gemma12b.mixed_rl.rewards import grade_phase
-from competition.gemma12b.mixed_rl.routing import LEVELS, RouteLabels, measurement_level, quotas
+from competition.gemma12b.mixed_rl.routing import (
+    LEVELS,
+    SCREEN_VERSION,
+    RouteLabels,
+    assign_depths,
+    measurement_level,
+    quotas,
+)
 
 
 class RoutingTests(unittest.TestCase):
@@ -33,11 +40,52 @@ class RoutingTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 RouteLabels.from_levels(rows, mapping)
 
-    def test_post_screen_on_policy_routing(self):
+    def test_fixed_slots_before_generation(self):
+        rows = [{"id": f"{d}_{i}", "domain": d, "prompt": "task"} for d in DOMAINS for i in range(4)]
+        levels = RouteLabels.from_levels(rows, {r["id"]: tuple(LEVELS)[i % 3] for i, r in enumerate(rows)})
+        m = draw("r", rows, "p", 7, difficulty=levels)
+        self.assertEqual(m, draw("r", rows[::-1], "p", 7, difficulty=levels))
+        groups = m["groups"]
+        self.assertEqual(Counter(g["loop_num_passes"] for g in groups), {1: 12, 2: 2, 3: 2})
+        self.assertEqual(sum(len(g["rollouts"]) for g in groups), 128)
+        for g in groups:
+            verify_group(m, g)
+            for h in groups:
+                if h["loop_num_passes"] < g["loop_num_passes"]:
+                    self.assertLessEqual(LEVELS[h["difficulty"]], LEVELS[g["difficulty"]])
+        by_step = set()
+        for step in range(10):
+            tied = [dict(g, difficulty="hard") for g in groups]
+            assign_depths(tied, {**m, "step": step})
+            by_step.add(tuple(sorted(g["id"] for g in tied if g["loop_num_passes"] == 3)))
+        self.assertGreater(len(by_step), 1)
+        receipts = [
+            {
+                **{k: m[k] for k in ("release", "policy", "step")},
+                **{k: g[k] for k in ("group", "id", "loop_num_passes")},
+                **r,
+                "evidence": {"report": {}, "bit": int(r["index"] == 0 and g["loop_num_passes"] != 3)},
+            }
+            for g in groups
+            for r in g["rollouts"]
+        ]
+        with patch("competition.gemma12b.mixed_rl.rewards.score", side_effect=lambda _, e: (e["bit"], e["bit"])):
+            result = grade_phase(m, rows, receipts)
+        self.assertEqual(result["phase"], "graded")
+        self.assertEqual(result["by_depth"]["3"]["uniform_reward"], 2)
+        self.assertEqual(sum(s["update"] for s in result["by_depth"].values()), 14)
+
+    def test_legacy_post_screen_on_policy_routing(self):
         rows = [{"id": f"{d}_{i}", "domain": d, "prompt": "statement"} for d in DOMAINS for i in range(4)]
         levels = RouteLabels.from_levels(rows, {r["id"]: tuple(LEVELS)[i % 3] for i, r in enumerate(rows)})
         m = draw("r", rows, "p", 7, difficulty=levels)
         self.assertEqual(m, draw("r", rows[::-1], "p", 7, difficulty=levels))
+        m["routing"]["version"] = SCREEN_VERSION
+        m["phase"] = "screen"
+        for g in m["groups"]:
+            g["loop_num_passes"] = 1
+            g["group"] = group_digest(m, g)
+            g["rollouts"] = rollout_seeds(g["group"], m["generations"])
         self.assertEqual(Counter(g["domain"] for g in m["groups"]), dict.fromkeys(DOMAINS, 4))
         self.assertTrue(all(r["loop_num_passes"] == 1 and "difficulty" not in r for r in actor_rows(m, rows)))
 
