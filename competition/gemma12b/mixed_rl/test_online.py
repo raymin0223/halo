@@ -7,13 +7,17 @@ import subprocess
 import sys
 from collections import Counter
 from concurrent.futures import Future
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Thread, Timer
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
+from competition.gemma12b.agents.serving import ReplicaRoutes, route_students
 from competition.gemma12b.mixed_rl import online, oprd100, patches, software_rollout, tool_rollout
 from competition.gemma12b.mixed_rl.pool import DOMAINS, draw
 from competition.gemma12b.mixed_rl.routing import RouteLabels
@@ -273,3 +277,130 @@ def test_socket_handoff_checks_issue_and_runs_the_native_batch_in_a_clean_cwd(tm
         assert clean_env["DOCKER_HOST"] == "unix://" + str(path) and clean_env["SMITH_TRAIN_PYTHON"] == str(runner)
         assert "UNRELATED_ROLLOUT_TOKEN" not in clean_env
         assert Path(cwd).parent == directory and not Path(cwd).exists()
+
+
+def test_delayed_fixture_never_occupies_a_software_worker(tmp_path, local_round, monkeypatch):
+    manifest, tasks, calls, student = local_round
+    first, second = [g["id"] for g in manifest["groups"] if g["domain"] == "software"]
+    control = Future()
+    original = software_rollout.run_software
+
+    def actor(task, *args, **kwargs):
+        if task["id"] == second and not control.done():
+            control.set_result(second)
+        return original(task, *args, **kwargs)
+
+    monkeypatch.setattr(software_rollout, "run_software", actor)
+    # Bound a regression in which the first task blocks the only available actor worker.
+    watchdog = Timer(4, lambda: control.set_exception(TimeoutError()) if not control.done() else None)
+    watchdog.start()
+    try:
+        online.collect(
+            tmp_path,
+            manifest,
+            tasks,
+            student,
+            ("customer", "local"),
+            {first: control},
+            workers=dict.fromkeys(DOMAINS, 1),
+        )
+    finally:
+        watchdog.cancel()
+    assert [uid for uid, _ in calls if uid in (first, second)][0] == second
+    assert control.result() == second
+
+
+def test_customer_slot_changes_depth_only_after_ready_and_releases_all_models():
+    actions = []
+
+    @contextmanager
+    def model(depth, cancel):
+        actions.append(("start", depth))
+        try:
+            yield f"extra-{depth}"
+        finally:
+            actions.append(("stop", depth))
+
+    with ExitStack() as stack:
+        owner = stack.enter_context(ExitStack())
+        owner.enter_context(model(0, None))
+        routes = ReplicaRoutes({1: "p1", 2: "p2", 3: "p3"})
+        spare = online.SpareReplica(stack, owner, routes, model)
+        assert actions == [("start", 0)]
+        spare(Counter({1: 1, 3: 2}))
+        spare.thread.submit(lambda: None).result(timeout=3)
+        assert actions == [("start", 0), ("stop", 0), ("start", 3)]
+        assert list(routes.by_depth[3]) == ["p3", "extra-3"]
+        spare(Counter({1: 3}))
+        spare.thread.submit(lambda: None).result(timeout=3)
+        assert list(routes.by_depth[3]) == ["p3"] and list(routes.by_depth[1]) == ["p1", "extra-1"]
+        spare(Counter())
+    assert actions[-3:] == [("stop", 3), ("start", 1), ("stop", 1)]
+
+
+def test_router_preserves_native_request_and_two_turns_can_use_different_replicas():
+    seen = []
+
+    class Backend(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            assert self.path == "/v1/chat/completions"
+            seen.append((self.server.server_port, body))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ExitStack() as stack, httpx.Client(trust_env=False) as client:
+        urls = []
+        for _ in range(3):
+            backend = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Backend))
+            thread = Thread(target=backend.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+            thread.start()
+            stack.callback(thread.join)
+            stack.callback(backend.shutdown)
+            urls.append(f"http://127.0.0.1:{backend.server_port}/v1")
+        primary, other, extra = urls
+        routes, endpoints = stack.enter_context(route_students({1: primary, 2: other}))
+        routes.add(1, extra)
+        for depth, seed in [(1, 33), (1, 34), (2, 10)]:
+            body = json.dumps(
+                {"model": f"policy-p{depth}", "messages": [{"role": "user", "content": "한글"}], "seed": seed}
+            ).encode()
+            reply = client.post(
+                endpoints[depth] + "/chat/completions", content=body, headers={"Content-Type": "application/json"}
+            )
+            assert reply.status_code == 200 and reply.content == body
+            assert seen[-1][1] == body
+        assert [f"http://127.0.0.1:{port}/v1" for port, _ in seen] == [primary, extra, other]
+        assert client.get(endpoints[1] + "/forbidden").status_code == 404
+
+
+def test_round_with_cached_customer_skips_frozen_server_and_routes_to_same_policy(tmp_path, local_round, monkeypatch):
+    manifest, *_ = local_round
+    for group in manifest["groups"]:
+        if group["domain"] == "support":
+            d = tmp_path / "episodes" / group["group"]
+            d.mkdir(parents=True)
+            for row in group["rollouts"]:
+                (d / f"{row['index']}.json").write_text("{}")
+    models = []
+
+    @contextmanager
+    def fake_server(checkpoint, alias, port, gpu, logfile, **kwargs):
+        models.append((alias, gpu, checkpoint))
+        yield f"http://127.0.0.1:{port}/v1"
+
+    monkeypatch.setattr(online, "server", fake_server)
+    with ExitStack() as stack:
+        endpoints, customer, spare = online.round_servers(stack, "new-student", "policy", tmp_path, manifest)
+        assert customer == ("gemma-base", None)
+        assert {pair[0] for pair in endpoints.values()} == {"policy-p1", "policy-p2", "policy-p3"}
+        spare(Counter({2: 3}))
+        spare.thread.submit(lambda: None).result(timeout=3)
+    assert ("policy-p2", "3", "new-student") in models
+    assert all(cp == "new-student" for _, _, cp in models)

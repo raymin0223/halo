@@ -9,13 +9,15 @@ import shutil
 import subprocess
 import sys
 from collections import Counter, defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
 from pathlib import Path
+from queue import SimpleQueue
 from tempfile import NamedTemporaryFile, mkdtemp
+from threading import Event
 from time import monotonic
 
-from competition.gemma12b.agents.serving import server
+from competition.gemma12b.agents.serving import route_students, server
 from competition.gemma12b.mixed_rl import oprd100
 from competition.gemma12b.mixed_rl.oprd_checkpoints import checkpoint_run
 from competition.gemma12b.mixed_rl.oprd_replay import actor_alias
@@ -57,7 +59,7 @@ def collect_one(folder, manifest, group, draw, task, student, customer, control=
     return output
 
 
-def collect(folder, manifest, tasks, student, customer, controls, *, workers):
+def collect(folder, manifest, tasks, student, customer, controls, *, workers, spare=None):
     # Independent domain queues keep slow guest preparation out of the other three GPU workloads.
     from competition.gemma12b.mixed_rl.patches import grade_patches
     from competition.gemma12b.mixed_rl.software_rollout import IssueGuest
@@ -97,16 +99,54 @@ def collect(folder, manifest, tasks, student, customer, controls, *, workers):
             finally:
                 guest.close()
 
-        running = {}
-        for group in manifest["groups"]:
+        events = SimpleQueue()
+        groups = manifest["groups"]
+        for group in groups:
             verify_group(manifest, group)
+        # Defer unprepared issues outside the actor queues so slow controls never occupy model workers.
+        deferred = defaultdict(list)
+        total = sum(len(g["rollouts"]) for g in groups)
+        support_left = sum(len(g["rollouts"]) for g in groups if g["domain"] == "support")
+        ready = Counter()
+
+        def submit(group, draw, needs_model):
+            key = group["loop_num_passes"]
+            if needs_model:
+                ready[key] += 1
+            future = queues[group["domain"]].submit(episode, group, draw)
+            future.add_done_callback(lambda done: events.put(("done", (group, draw, needs_model, done))))
+
+        def submit_prepared(group, draw, control):
+            needs_model = not control.cancelled() and control.exception() is None
+            submit(group, draw, needs_model)
+
         for draw_index in range(manifest["generations"]):
-            for group in manifest["groups"]:
+            for group in groups:
                 draw = group["rollouts"][draw_index]
-                running[queues[group["domain"]].submit(episode, group, draw)] = (group, draw)
+                control = controls.get(group["id"])
+                cached = (folder / "episodes" / group["group"] / f"{draw['index']}.json").is_file()
+                if cached or control is None:
+                    submit(group, draw, not cached)
+                elif control.done():
+                    submit_prepared(group, draw, control)
+                else:
+                    deferred[control].append((group, draw))
+        for control in deferred:
+            control.add_done_callback(lambda done: events.put(("ready", done)))
         errors = []
-        for future in as_completed(running):
-            group, draw = running[future]
+        while len(outputs) < total:
+            if spare is not None and not support_left:
+                spare(ready)
+            kind, event = events.get()
+            if kind == "ready":
+                for group, draw in deferred.pop(event):
+                    submit_prepared(group, draw, event)
+                continue
+            group, draw, needs_model, future = event
+            if group["domain"] == "support":
+                support_left -= 1
+            if needs_model:
+                ready[group["loop_num_passes"]] -= 1
             try:
                 path = future.result()
                 outputs.append(path)
@@ -138,10 +178,12 @@ def collect(folder, manifest, tasks, student, customer, controls, *, workers):
                         patches = [json.loads(p.read_bytes())["evidence"]["patch"] for p in peers]
                         warming.append(graders.submit(warm_patch_cache, tasks[group["id"]], patches))
                 print(
-                    f"round {manifest['step']} receipts {len(outputs)}/{len(running)} "
+                    f"round {manifest['step']} receipts {len(outputs)}/{total} "
                     f"{group['domain']} depth={group['loop_num_passes']} elapsed={monotonic() - started:.0f}s",
                     flush=True,
                 )
+        if spare is not None:
+            spare(Counter())
         for warm in warming:
             try:
                 warm.result()
@@ -183,12 +225,17 @@ def training_env():
     return runtime / "bin/python", env
 
 
-def round_servers(stack, checkpoint, policy, folder):
-    configs = []
-    for depth, batch in [(1, 32), (2, 16), (3, 16)]:
-        alias, port = actor_alias(policy, depth), FIRST_PORT + depth
-        gpu = str(depth - 1)
-        command = [
+def student_server(checkpoint, policy, folder, depth, gpu, port, *, cancel=None):
+    alias = actor_alias(policy, depth)
+    return server(
+        checkpoint,
+        alias,
+        port,
+        str(gpu),
+        folder / f"serve-p{depth}-gpu{gpu}.log",
+        images=False,
+        sequences_per_replica=32 if depth == 1 else 16,
+        launch_command=[
             "env",
             "HALO_OPRD_ROLLOUT=1",
             "bash",
@@ -196,58 +243,99 @@ def round_servers(stack, checkpoint, policy, folder):
             str(checkpoint),
             alias,
             str(port),
-            gpu,
+            str(gpu),
             str(depth),
-        ]
-        configs.append(
-            (
-                depth,
-                alias,
-                server(
-                    checkpoint,
-                    alias,
-                    port,
-                    gpu,
-                    folder / f"serve-p{depth}.log",
-                    images=False,
-                    sequences_per_replica=batch,
-                    launch_command=command,
-                ),
-            )
-        )
-    customer = "gemma-base"
-    configs.append(
-        (
-            0,
-            customer,
-            server(
-                oprd100.REFERENCE,
-                customer,
-                FIRST_PORT,
-                "3",
-                folder / "customer.log",
-                images=False,
-                sequences_per_replica=32,
-            ),
-        )
+        ],
+        cancel=cancel,
     )
-    endpoints = {}
+
+
+class SpareReplica:
+    """Recycle the customer's GPU only after its last episode and an equal-depth workload is ready."""
+
+    def __init__(self, stack, owner, routes, factory):
+        # This one-thread executor owns every transition of the customer/replica lifecycle.
+        self.owner = owner
+        self.routes = routes
+        self.factory = factory
+        self.depth = 0  # The customer owns GPU 3 until support completes.
+        self.cancel = Event()
+        stack.callback(owner.close)
+        self.thread = stack.enter_context(ThreadPoolExecutor(1))
+        stack.callback(self.stop_startup)
+
+    def stop_startup(self):
+        self.cancel.set()
+
+    def __call__(self, ready):
+        if self.depth and ready[self.depth] > 0:
+            return
+        # Two simultaneous episodes can use two replicas. Deeper calls execute more physical layers.
+        depth = max((d for d in ready if ready[d] >= 2), key=lambda d: ready[d] * (d + 1), default=None)
+        if depth == self.depth:
+            return
+        self.depth = depth
+        self.cancel.set()
+        self.cancel = Event()
+        self.thread.submit(self.replace, depth, self.cancel)
+
+    def replace(self, depth, cancel):
+        self.owner.close()
+        if depth is None or cancel.is_set():
+            return
+        try:
+            url = self.owner.enter_context(self.factory(depth, cancel))
+        except CancelledError:
+            return
+        except Exception as exc:
+            print(f"GPU 3 replica startup failed for depth {depth}; primary continues: {exc!r}", flush=True)
+            return
+        if cancel.is_set():
+            self.owner.close()
+            return
+        self.routes.add(depth, url)
+        self.owner.callback(self.routes.remove, depth, url)
+        print(f"GPU 3 now serving additional depth-{depth} student at {url}", flush=True)
+
+
+def round_servers(stack, checkpoint, policy, folder, manifest):
+    # The owner stays live until the background lifecycle thread joins at round exit.
+    owner = stack.enter_context(ExitStack())
+    configs = {
+        depth: student_server(checkpoint, policy, folder, depth, depth - 1, FIRST_PORT + depth) for depth in (1, 2, 3)
+    }
+    need_customer = any(
+        not (folder / "episodes" / g["group"] / f"{r['index']}.json").exists()
+        for g in manifest["groups"]
+        if g["domain"] == "support"
+        for r in g["rollouts"]
+    )
+    customer = "gemma-base"
+    if need_customer:
+        configs[0] = server(oprd100.REFERENCE, customer, FIRST_PORT, "3", folder / "customer.log", images=False)
+    raw = {}
     with ThreadPoolExecutor(4) as start:
-        futures = {start.submit(cm.__enter__): (key, alias, cm) for key, alias, cm in configs}
+        futures = {start.submit(cm.__enter__): (key, cm) for key, cm in configs.items()}
         failures = []
-        for future in as_completed(futures):
-            key, alias, cm = futures[future]
+        for f in as_completed(futures):
+            key, cm = futures[f]
             try:
-                url = future.result()
+                raw[key] = f.result()
             except Exception as exc:
                 failures.append(exc)
             else:
-                stack.push(cm)
-                endpoints[key] = (alias, url)
-                print(f"server ready depth={key} {url}", flush=True)
+                (owner if key == 0 else stack).push(cm)
+                print(f"server ready depth={key} {raw[key]}", flush=True)
         if failures:
             raise failures[0]
-    return endpoints
+    customer_url = raw.pop(0, None)
+    routes, urls = stack.enter_context(route_students(raw))
+    students = {d: (actor_alias(policy, d), url) for d, url in urls.items()}
+
+    def duplicate(depth, cancel):
+        return student_server(checkpoint, policy, folder, depth, 3, FIRST_PORT + 5, cancel=cancel)
+
+    return students, (customer, customer_url), SpareReplica(stack, owner, routes, duplicate)
 
 
 def train(run_dir, until):
@@ -271,15 +359,16 @@ def train(run_dir, until):
                     for g in manifest["groups"]
                     if g["domain"] == "software"
                 }
-                endpoints = round_servers(stack, checkpoint, manifest["policy"], folder)
+                students, customer, spare = round_servers(stack, checkpoint, manifest["policy"], folder, manifest)
                 collect(
                     folder,
                     manifest,
                     tasks,
-                    endpoints,
-                    endpoints[0],
+                    students,
+                    customer,
                     controls,
                     workers={"software": 8, "support": 16, "app": 16, "research": 16},
+                    spare=spare,
                 )
         if not (folder / "graded.json").exists():
             subprocess.run(
