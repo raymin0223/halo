@@ -1,0 +1,199 @@
+"""Rotate owned OPRD checkpoints after publishing a complete successor and its round record."""
+
+import fcntl
+import json
+import shutil
+import warnings
+from contextlib import contextmanager
+from pathlib import Path
+from uuid import uuid4
+
+from competition.gemma12b.mixed_rl.pool import atomic, canonical, digest
+
+
+def _read(path):
+    return json.loads(path.read_bytes())
+
+
+def _check_files(path):
+    files = [
+        "config.json",
+        "optimizer.pt",
+        "oprd_update.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "chat_template.jinja",
+        "processor_config.json",
+        "loop_readers.py",
+        "modeling_looped_gemma.py",
+    ]
+    index = path / "model.safetensors.index.json"
+    if index.exists():
+        if index.is_symlink():
+            raise ValueError(f"Unexpected symlink in weight index: {index}")
+        shards = set(_read(index)["weight_map"].values())
+        if not shards or any(Path(s).name != s or not s.endswith(".safetensors") for s in shards):
+            raise ValueError(f"Invalid weight index in {path}")
+        files.extend(shards)
+    else:
+        files.append("model.safetensors")
+    if path.is_symlink() or any(
+        (path / f).is_symlink() or not (path / f).is_file() or not (path / f).stat().st_size for f in files
+    ):
+        raise ValueError(f"Incomplete OPRD model or optimizer in {path}")
+
+
+class CheckpointRun:
+    """The caller holds the run lock from selecting the student through atomic checkpoint publication."""
+
+    def __init__(self, root, base, recipe_id):
+        self.root, self.base = root, base
+        owner = root / "owner.json"
+        if not owner.exists():
+            if any(root.iterdir()):
+                raise ValueError(f"Checkpoint directory already contains unowned files: {root}")
+            atomic(owner, canonical({"recipe": recipe_id, "base": str(base), "id": uuid4().hex}))
+        info = _read(owner)
+        if (info["recipe"], info["base"]) != (recipe_id, str(base)):
+            raise ValueError("Checkpoint run belongs to a different base or recipe")
+        self.owner_id = info["id"]
+        self.history = root / "history"
+        if self.history.is_symlink():
+            raise ValueError("Unexpected symlink in checkpoint history")
+        self.history.mkdir(exist_ok=True)
+        self.records = {}
+        self.update = 0
+        logs = sorted(self.history.glob("round-*.json"), key=lambda p: int(p.stem.removeprefix("round-")))
+        for number, log in enumerate(logs):
+            record = _read(log)
+            if (
+                log.name != f"round-{number}.json"
+                or record["round"] != number
+                or record["next_update"] != self.update + 1
+            ):
+                raise ValueError(f"Checkpoint history is out of sequence at {log}")
+            self.records[number] = record
+            if record["metrics"]["updated"]:
+                self.update += 1
+        self.next_round = len(self.records)
+        pending = self.root / "pending.json"
+        if pending.exists():
+            p = _read(pending)
+            if p["round"] in self.records:
+                if self.records[p["round"]]["manifest_sha256"] != p["manifest_sha256"]:
+                    raise ValueError("Conflicting published and pending round")
+                pending.unlink()
+            elif self.path(p["next_update"]).exists():
+                self.finish_round()
+        if self.update:
+            latest = next(r for r in reversed(self.records.values()) if r["metrics"]["updated"])
+            self._check_owned(self.student, latest)
+            _check_files(self.student)
+            self._prune()
+
+    def path(self, update):
+        return self.root / f"update-{update}"
+
+    @property
+    def student(self):
+        return self.path(self.update) if self.update else self.base
+
+    def begin_round(self, manifest):
+        step = manifest["step"]
+        identity = digest(canonical(manifest))
+        if step in self.records:
+            if self.records[step]["manifest_sha256"] != identity:
+                raise ValueError("This round was already completed with a different manifest")
+            return None
+        if step != self.next_round:
+            raise ValueError(f"Expected rollout round {self.next_round}, got {step}")
+        p = {"round": step, "policy": manifest["policy"], "manifest_sha256": identity, "next_update": self.update + 1}
+        journal = self.root / "pending.json"
+        target = self.path(p["next_update"])
+        if journal.exists() and _read(journal) != p:
+            raise ValueError("Retry the pending round with its original manifest")
+        if target.exists() or target.is_symlink():
+            raise ValueError(f"Checkpoint path already exists: {target}")
+        atomic(journal, canonical(p))
+        return target
+
+    def finish_round(self):
+        """Call after a successful updater exit. A skipped optimizer step leaves no target directory."""
+        journal = self.root / "pending.json"
+        p = _read(journal)
+        number = p["next_update"]
+        if p["round"] != self.next_round or number != self.update + 1:
+            raise ValueError("Pending round sequence is inconsistent")
+        target = self.path(number)
+        if target.is_symlink():
+            raise ValueError(f"Refusing a symlink checkpoint: {target}")
+        if target.exists():
+            _check_files(target)
+            report = _read(target / "oprd_update.json")
+            if report["updated"] is not True or (report["update"], report["round"], report["policy"]) != (
+                number,
+                p["round"],
+                p["policy"],
+            ):
+                raise ValueError("New checkpoint does not belong to the pending update")
+            atomic(target / ".oprd-owner", self._tag(p))
+        else:
+            report = {"updated": False, "tokens": 0}
+        record = {**p, "metrics": report}
+        if report["updated"]:
+            record["checkpoint_inode"] = target.stat().st_ino
+        atomic(self.history / f"round-{p['round']}.json", canonical(record))
+        self.records[p["round"]] = record
+        self.next_round += 1
+        self.update += report["updated"]
+        journal.unlink()
+        self._prune()
+        return record
+
+    def _tag(self, record):
+        return canonical([self.owner_id, record["manifest_sha256"]])
+
+    def _check_owned(self, path, record):
+        tag = path / ".oprd-owner"
+        if (
+            path.is_symlink()
+            or not tag.is_file()
+            or tag.read_bytes() != self._tag(record)
+            or _read(path / "oprd_update.json") != record["metrics"]
+        ):
+            raise ValueError(f"Unrecognized checkpoint: {path}")
+
+    def _prune(self):
+        recovery = self.update // 5 * 5
+        for r in self.records.values():
+            n = r["next_update"]
+            if not r["metrics"]["updated"] or n % 20 == 0 or n in (recovery, self.update):
+                continue
+            path = self.path(n)
+            trash = self.root / f".retired-{self.owner_id}-{n}"
+            if path.exists() or path.is_symlink():
+                try:
+                    self._check_owned(path, r)
+                except (ValueError, OSError):
+                    warnings.warn(f"Leaving a modified checkpoint at {path}", stacklevel=2)
+                    continue
+                if trash.exists() or trash.is_symlink():
+                    warnings.warn(f"Leaving occupied retirement path {trash}", stacklevel=2)
+                    continue
+                path.rename(trash)
+            if trash.exists() and not trash.is_symlink() and trash.stat().st_ino == r["checkpoint_inode"]:
+                shutil.rmtree(trash)
+
+
+@contextmanager
+def checkpoint_run(run_dir: Path, base: Path, recipe_id: str):
+    """Open or resume the experiment's isolated checkpoint ledger; serialize duplicate invocations."""
+    run_dir, base = run_dir.resolve(), base.resolve()
+    root = run_dir / "checkpoints"
+    if root.is_symlink() or root.is_relative_to(base) or base.is_relative_to(root):
+        raise ValueError("The run checkpoint tree and initial model must be disjoint")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    with (run_dir / ".oprd-checkpoints.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        root.mkdir(exist_ok=True)
+        yield CheckpointRun(root, base, recipe_id)

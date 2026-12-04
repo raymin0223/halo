@@ -62,9 +62,15 @@ def sampled_logps(logits, actions, top_k, top_p):
     return target - values.logsumexp(-1)
 
 
-def update_round(student, teacher, reference, optimizer, rows, *, strength, negative_scale, chunk_tokens=128):
+def update_round(
+    student, teacher, reference, optimizer, rows, *, strength, negative_scale, chunk_tokens=128, support_top_k=10
+):
     """Accumulate every admitted student token before exactly one optimizer step."""
-    if chunk_tokens < 1 or not all(math.isfinite(x) and x >= 0 for x in (strength, negative_scale)):
+    if (
+        chunk_tokens < 1
+        or support_top_k < 1
+        or not all(math.isfinite(x) and x >= 0 for x in (strength, negative_scale))
+    ):
         raise ValueError("Invalid OPRD chunk size or branch strength")
     total = sum(len(r.token_ids) for r in rows)
     if not total or not any(r.advantage for r in rows):
@@ -94,7 +100,7 @@ def update_round(student, teacher, reference, optimizer, rows, *, strength, nega
             logits = project_logits(student, leaf).float()
             sampled = actions[chunk]
             if use_teacher:
-                support = student_support(logits, sampled)
+                support = student_support(logits, sampled, topk=support_top_k)
                 t = selected_logits(teacher, teacher_hidden[chunk], support)
                 r = selected_logits(reference, reference_hidden[chunk], support)
                 logits = guided_logits(logits, t, r, support, strength=strength, negative_scale=negative_scale)
@@ -141,7 +147,10 @@ def run(args):
         raise ValueError("Choose a new sibling directory for the updated checkpoint")
     if not math.isfinite(args.lr) or args.lr <= 0 or args.warmup < 1:
         raise ValueError("Learning rate and negative-branch warm-up must be positive")
-    if args.strength:
+    if not all(math.isfinite(x) and x >= 0 for x in (args.strength, args.negative_scale or 0)):
+        raise ValueError("OPRD branch strengths must be finite and nonnegative")
+    guided = bool(args.strength or args.negative_scale)
+    if guided:
         if args.teacher is None or args.reference is None:
             raise ValueError("OPRD requires both a frozen teacher and its reference")
         verify_vocabularies(args.student, args.teacher, args.reference)
@@ -151,16 +160,21 @@ def run(args):
         raise ValueError("This checkpoint already consumed this or a later round")
     update = state.get("update", 0) + 1
     negative_scale = args.strength * (1 if args.warmup == 1 else min((update - 1) / (args.warmup - 1), 1))
+    if args.negative_scale is not None:
+        negative_scale = args.negative_scale
     student = load_gemma(args.student, args.devices[0], frozen=False)
     if getattr(student.config, "loop_variant", None) != "inkling":
         raise ValueError("This mixed round expects the Inkling student")
+    if args.full_loop_backprop:
+        student.requires_grad_(True)
+        student.set_loop_backprop_passes(0)
     student.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": False})
     pair = (
         [
             load_gemma(path, device, frozen=True)
             for path, device in zip((args.teacher, args.reference), args.devices[1:], strict=True)
         ]
-        if args.strength
+        if guided
         else [None, None]
     )
     named = dict(student.named_parameters())
@@ -179,6 +193,7 @@ def run(args):
         strength=args.strength,
         negative_scale=negative_scale,
         chunk_tokens=args.chunk_tokens,
+        support_top_k=args.support_top_k,
     )
     report = {
         **metrics,
@@ -190,6 +205,8 @@ def run(args):
         "lr": args.lr,
         "lambda_plus": args.strength,
         "lambda_minus": negative_scale,
+        "support_top_k": args.support_top_k,
+        "loop_backprop_passes": student.config.loop_backprop_passes,
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=args.output.parent) as directory:
@@ -223,6 +240,11 @@ if __name__ == "__main__":
         "--devices", nargs=3, default=["cuda:0", "cuda:1", "cuda:2"], metavar=("STUDENT", "TEACHER", "REFERENCE")
     )
     train.add_argument("--lr", type=float, required=True)
+    train.add_argument("--support-top-k", type=int, default=10)
+    train.add_argument(
+        "--negative-scale", type=float, help="Absolute negative-branch coefficient; overrides its warm-up"
+    )
+    train.add_argument("--full-loop-backprop", action="store_true")
     train.add_argument("--strength", type=float, default=0.5)
     train.add_argument(
         "--warmup", type=int, default=45, help="Optimizer updates for negative alignment to reach full strength"

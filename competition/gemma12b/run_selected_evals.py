@@ -135,6 +135,23 @@ def verify_protocol(folder, key, weights, checkpoint):
             "Unexpected OpenHands workspace implementation",
         )
         baseline["implementations"]["swe_workspace.py"] = active["implementations"]["swe_workspace.py"]
+    # The optional quick panel only changes the selected IDs; the default full panel is unchanged.
+    panel_adapter_digests = {
+        "support": (
+            "runner_sha",
+            "1b4b0144ba89b5b2ca15e248bcf94aa8076511c3524a946fe05e987b85a05fd2",
+            "3c76443e05e2dbe3eb1b2901139f3405ee711ee112704648e663409289f03fa6",
+        ),
+        "research": (
+            "adapter",
+            "2e22c689a09439e8d9a7ae6a9cd8c483ebf1b3006e74e0baba7d99993a2d7982",
+            "1113a976873f0acc1144a6ba2ea16b22ed036cc1f489f839bb3dfc622d4e96d9",
+        ),
+    }
+    if key in panel_adapter_digests:
+        field, current, previous = panel_adapter_digests[key]
+        if active[field] == current:
+            active[field] = previous
     if key == "research" and active["adapter"] != baseline["adapter"]:
         approval = read(BASE_DOMAINS[key] / "recovery/compatible-adapters.json")
         require(

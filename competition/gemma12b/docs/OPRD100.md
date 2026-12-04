@@ -1,0 +1,71 @@
+# Inkling 12B mixed-domain OPRD, 100 updates
+
+## Models and objective
+
+| Role | Local checkpoint under `private_record/models/` | Use |
+|---|---|---|
+| Student | `looped-gemma-4-12B-it` | Full-parameter fine-tuning from the zero-initialized Inkling conversion of Gemma 4 12B IT. Each trajectory uses the same 1/2/3-pass depth for generation and loss replay. |
+| Teacher | `gemma-4-31B-it` | Frozen scores on the student's exact token prefixes. |
+| Teacher reference | `gemma-4-12B-it` | Frozen stock 12B IT throughout training. |
+
+The direction measures the difference between the 31B IT and stock 12B IT distributions. This difference includes the effects of model capacity and training. Compute the centered, normalized teacher-minus-reference direction over the union of the sampled action and the student's top **100** vocabulary IDs, at most 101 distinct IDs per position. All three checkpoints have the same 262,144-token ID mapping. The rollout samples with temperature 1.0, top-p 0.95 and top-k **64**. The 32,768-token cap and four-domain length penalty apply per the [mixed RL protocol](MIXED-RL.md).
+
+The student tracks all executed recurrent passes (`loop_backprop_passes=0`). The prefix, shared core, suffix and active readers receive gradients through the executed path. One-pass groups bypass the message readers. Trainable parameters only receive a task gradient when used, and these rollout prefixes are text tokens.
+
+## Schedule
+
+All indices below count **completed optimizer updates plus one** for the current update. If a round has no admitted groups it consumes a new draw index while leaving the optimizer, schedule and checkpoint count unchanged.
+
+| Update | Learning rate | Aligned coefficient | Opposing coefficient |
+|---:|---:|---:|---:|
+| 1 | 1e-6 | 0.5000 | 0 |
+| 5 | 5e-6 | 0.4545 | 0 |
+| 20 | 5e-6 | 0.2841 | 0 |
+| 44 | 5e-6 | 0.0114 | 0 |
+| 45–100 | 5e-6 | 0 | 0 |
+
+Linear LR warmup reaches its peak on update 5. The aligned coefficient is `0.5 * max(45 - update, 0) / 44`. From update 45 onward the updater skips both frozen model loads and performs ordinary verifier-driven GRPO. Halo AdamWBF16 uses zero weight decay and gradient norm clipping at 1.0. GRPO uses one update per admitted round, asymmetric ratio clipping at 0.80 and 1.28, mean-centered group advantages without standard-deviation normalization, a token-weighted loss, and no reference KL.
+
+## Data and depth allocation
+
+| Domain | Eligible problems | Drawn each round |
+|---|---:|---:|
+| Software (SWE-smith and SWE-Gym) | 2,757 | 4 |
+| Support (AReaL-τ²) | 1,977 | 4 |
+| Research (SimScholar short answer and paper ID) | 1,337 | 4 |
+| App (AWM and TaskSync) | 3,199 | 4 |
+
+Draw uniformly within domain. Across the 16 drawn problems, assign the two hardest to three passes, the next two to two passes and the remaining twelve to one pass. Break equal difficulties with a seeded shuffle. Generate eight independent trajectories per problem at its assigned depth. Drop invalid or uniform groups without replacement. This gives 128 planned trajectories per round and 12,800 over 100 rounds. A fully skipped round requires another draw to reach 100 updates.
+
+## Checkpoints and evaluation
+
+Each round uses a distinct student checkpoint for serving and policy verification. The updater publishes a complete HF model and optimizer atomically. The latest working checkpoint remains available to the next round. Keep the most recent five-update recovery checkpoint until a newer one is complete. Permanently retain **updates 20, 40, 60, 80 and 100** with optimizer state. Keep a per-round JSON history of metrics after pruning. For example, at update 26 retain 20, 25 and 26. At update 40 retain 20 and 40. Budget approximately 67 GiB per complete checkpoint on this backbone, plus transient space during publication.
+
+At update 20, run a paired development check on the initialized and trained Inkling at depths 1, 2 and 3. Each model/depth uses the same six τ², four AgentHop and four AppWorld tasks, with one trajectory per task. Report the task counts and paired outcomes by benchmark and depth. The small panel measures early regressions and cannot determine a seven-benchmark aggregate. The three candidate depths can run in parallel, alongside the fixed τ² customer on the fourth B200. The first full paired evaluation has 84 task trajectories if neither side has a cached result. Use a fresh set of GPU slots after rollout and training processes exit.
+
+## Run a round
+
+Run these commands from the repository root.
+
+```bash
+py=private_record/.venv-b200/bin/python
+recipe=competition.gemma12b.mixed_rl.oprd100
+run=private_record/phase1/mixed-rl/inkling-oprd100
+"$py" -m "$recipe" plan
+"$py" -m "$recipe" draw
+```
+
+The draw writes `$run/rounds/round-N/{round.json,actor.jsonl}`. Collect one round of depth-bound student receipts into the same directory as `receipts.jsonl`, then grade and update. The following commands use round zero.
+
+```bash
+r="$run/rounds/round-0"
+tau=private_record/phase1/agent-envs/tau2-venv/bin/python
+"$py" -m competition.gemma12b.mixed_rl.prepare_round "$r/round.json"
+# Collect the four domains' actor rows and native evidence here.
+"$tau" -m competition.gemma12b.mixed_rl.rewards "$r/round.json" "$r/receipts.jsonl" "$r/graded.json" --workers 8
+"$py" -m "$recipe" update 0
+```
+
+The round API consumes finished receipts. Support captures student actions through `run_support`. Software, Research and App have tools and graders. Running them unattended still requires connecting the rollout controllers to token and log-probability capture. Use the [rollout capture settings](MIXED-RL.md#one-on-policy-grpo-update-with-oprd) on each student worker. The next draw reports its current checkpoint and planned optimizer update. The update-20 hook runs the quick evaluation after the optimizer process exits. To retry the evaluation explicitly run `"$py" -m "$recipe" evaluate20`. Results live under `$run/eval-20/`.
+
+The first draw and schedule checks use the real local pool and checkpoint metadata. They generate no trajectories. A short test of the optimizer flags with synthetic 48-layer Inkling weights covers the top-100 support, fixed negative coefficient and full-loop backward. Production wall-clock time and development scores must be measured when the run executes.

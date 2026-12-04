@@ -104,7 +104,7 @@ def save(path, obj):
             tmp.unlink(missing_ok=True)
 
 
-async def run(output, model, base_url, workers=16):
+async def run(output, model, base_url, workers=16, *, panel=None):
     from openai import AsyncOpenAI
 
     endpoint = urlsplit(base_url)
@@ -115,7 +115,7 @@ async def run(output, model, base_url, workers=16):
     from data_loader import load_agenthop
     from testbed import evaluate, harness
 
-    compare, _ = prepare()
+    compare = prepare()[0] if panel is None else panel
     cfg = harness.HarnessConfig(
         model=model,
         workers=workers,

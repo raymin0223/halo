@@ -217,7 +217,7 @@ def model_identity(url, model):
     return {k: info[k] for k in ("id", "root", "max_model_len") if k in info}
 
 
-def run(args):
+def run(args, *, panel=None):
     # Upstream normally reads the nearest .env and has provider defaults. Both actors have explicit local URLs.
     os.environ["PYTHON_DOTENV_DISABLED"] = "1"
     os.environ["TAU2_DATA_DIR"] = str(UPSTREAM / "data")
@@ -235,7 +235,8 @@ def run(args):
     if customer_id not in registry.get_users():
         registry.register_user(ConfirmationUser, name=customer_id)
 
-    rows, _ = prepare()
+    rows = prepare()[0] if panel is None else panel
+    counts = COUNTS if panel is None else Counter(r["domain"] for r in rows)
     base_url = args.base_url.rstrip("/")
     user_url = os.environ.get("HALO_TAU2_USER_BASE_URL", "http://127.0.0.1:8001/v1").rstrip("/")
     user_model = os.environ.get("HALO_TAU2_USER_MODEL", "gemma-base")
@@ -307,7 +308,7 @@ def run(args):
         scores, totals = {}, Counter()
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
             jobs = []
-            for domain, count in COUNTS.items():
+            for domain, count in counts.items():
                 expected = {r["task_id"]: r for r in rows if r["domain"] == domain}
                 if len(expected) != count:
                     raise ValueError("Unexpected τ² panel count")
@@ -322,8 +323,8 @@ def run(args):
                 print(f"τ² {len(scores)}/{len(rows)} {key} score={outcome}", flush=True)
         if set(scores) != {r["id"] for r in rows}:
             raise ValueError("Incomplete τ² results")
-        metrics = {d: totals[d] / n for d, n in COUNTS.items()}
-        metrics["macro_success_at_1"] = sum(metrics.values()) / len(COUNTS)
+        metrics = {d: totals[d] / n for d, n in counts.items()}
+        metrics["macro_success_at_1"] = sum(metrics.values()) / len(counts)
         write(args.output / "scores.json", {"scores": scores, "metrics": metrics})
 
 
