@@ -398,3 +398,14 @@ The held step-200 checkpoint completed one trial on each of 18 frozen developmen
 All four SWE trajectories reached the 50-iteration limit. Three produced an empty patch. The nonempty SymPy patch failed the official resolution criteria. The upstream grader reported zero infrastructure errors. The τ² candidate scored 2/2 airline, 2/2 retail and 1/2 telecom. In AgentHop, two episodes submitted answers, one ended at the token limit and one exhausted the tool budget. The AppWorld agent reported completion on all four tasks. An independent check of the persisted worlds reproduced 15/21 passing requirements, with at least one unmet requirement on every task. These small panels support paired diagnostic comparisons. The full 208-task agent panel has not been scored for this checkpoint.
 
 The exact subset, paired item scores, transcripts, patches and official reports are under `private_record/phase1/jobs/quick-agents-step200/`. The checkpoint remains at update 200.
+
+### December 4 — Gemma 4 31B IT on customer support and app use
+
+The unmodified `google/gemma-4-31B-it` checkpoint (Hub revision `842da3794eaa0b77d5f08bae87a17459d91ff475`) ran once per task on the same development IDs as the 12B IT baseline. The candidate used its own tokenizer, chat template and generation config, with thinking enabled, temperature 1.0, top-p 0.95, top-k 64, a 262,144-token context and up to 32,768 output tokens per call. Three B200s served 31B replicas. The fourth served the same greedy 12B IT customer with the confirmation instructions in τ². Both benchmarks ran concurrently.
+
+| Benchmark | Original 12B IT | Original 31B IT | Paired gains / losses | 31B elapsed from evaluation launch |
+| --- | ---: | ---: | ---: | ---: |
+| τ²-bench, domain macro success | 25/48 · 51.75% | 30/48 · 63.68% | 9 / 4 | 38 min 5 s |
+| AppWorld dev, Python ReAct 50, task goal completion | 28/48 · 58.33% | 43/48 · 89.58% | 16 / 1 | 8 min 58 s including independent verification |
+
+The 31B support agent completed 7/10 airline, 13/19 retail and 10/19 telecom tasks. The last telecom conversation finished after the other 47 had been scored. All 48 AppWorld final states reproduced their original per-requirement grades under independent verification. Elapsed times exclude model download and server initialization. The serving command, model identity, stage timings, task evidence and paired scores are under `private_record/phase1/runs/base31b-it-tau-app/`.
