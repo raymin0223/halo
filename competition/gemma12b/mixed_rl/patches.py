@@ -1,0 +1,82 @@
+"""Grade final diffs from one issue inside one warm guest, checking cached receipts before reuse."""
+
+import fcntl
+import json
+import os
+import signal
+import subprocess
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from competition.gemma12b.mixed_rl.pool import BASE, ROOT, atomic, canonical, digest
+from competition.gemma12b.mixed_rl.software_reward import grade
+
+WORKER = Path(__file__).with_name("software_worker.sh")
+
+
+def checked(task, patch, data):
+    record = json.loads(data)
+    if record["patch"] != patch:
+        raise ValueError("Receipt belongs to a different patch")
+    return grade(task, record)
+
+
+def run_worker(uid, jobs, timeout):
+    with jobs.with_name("worker.log").open("wb") as log:
+        proc = subprocess.Popen(
+            ["bash", str(WORKER), "--instance", uid, "--batch", str(jobs)],
+            cwd=ROOT,
+            stdout=log,
+            stderr=log,
+            start_new_session=True,
+        )
+        try:
+            return proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGTERM)
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+            raise
+
+
+def grade_patches(task, patches):
+    """Return aligned raw rewards. An incomplete batch invalidates its on-policy group."""
+    if not patches:
+        return []
+    uid = task["id"]
+    folder = BASE / "software/patch-cache" / digest(canonical([uid, task["env"]["dataset_revision"]]))
+    folder.mkdir(parents=True, exist_ok=True)
+    results = {}
+    with (folder / "worker.lock").open("a") as lock, TemporaryDirectory() as temp:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        work = Path(temp)
+        jobs = []
+        for patch in dict.fromkeys(patches):
+            h = digest(patch.encode())
+            cached = folder / (h + ".json")
+            if cached.exists():
+                try:
+                    results[patch] = checked(task, patch, cached.read_bytes())
+                    continue
+                except (ValueError, KeyError):
+                    pass
+            path = work / (h + ".diff")
+            path.write_bytes(patch.encode())
+            jobs.append({"patch": str(path), "receipt": str(work / (h + ".json"))})
+        if jobs:
+            spec = work / "jobs.jsonl"
+            spec.write_text("".join(json.dumps(job) + "\n" for job in jobs))
+            status = run_worker(uid, spec, timeout=900 + 600 * len(jobs))
+            for job in jobs:
+                receipt = Path(job["receipt"])
+                if receipt.is_file():
+                    data = receipt.read_bytes()
+                    patch = Path(job["patch"]).read_bytes().decode()
+                    results[patch] = checked(task, patch, data)
+                    atomic(folder / receipt.name, data)
+            if status or len(results) != len(set(patches)):
+                raise RuntimeError(f"Native SWE batch incomplete for {uid} (worker exit {status})")
+    return [results[p] for p in patches]

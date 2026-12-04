@@ -146,3 +146,5 @@ HF_HUB_OFFLINE=0 HF_HUB_DISABLE_XET=1 "$PY" "$RECIPE/fetch.py" --verify
 ```
 
 `sources.json` records upstream revisions, selected files and digests. The local SWE-bench Verified pool supports problem-statement overlap checks. The AgentHop corpus and graph are staged for the later harness. `phase1/sft-provenance.jsonl` records source IDs, selection evidence, group and screenshot hashes, split and processed lengths. Split checks cover the pilot's parent keys, exact image bytes, and normalized evaluation stems; paraphrases and upstream pretraining overlap remain possible. The scorer stores raw generations and run metadata under `phase1/runs/`. Copy that directory with the checkpoint when moving to a different filesystem.
+
+The [four-domain RL data and reward guide](docs/MIXED-RL.md) documents the joint sampler, native task grading, source-level exclusions and difficulty annotations.

@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# Run one grader controller against a disposable overlay of the prewarmed private guest.
+set -euo pipefail
+umask 077
+root=${HALO_SWE_CHECKOUT:-$(cd "$(dirname "$0")/../../.." && pwd)}
+# The launcher can outlive a checkout update; copy its current version before any blocking operation.
+if [[ -z ${HALO_SWE_LAUNCH_COPY:-} ]]; then
+    copy=$(mktemp /tmp/halo-mixed-worker-XXXXXXXX.sh)
+    cp "$0" "$copy"
+    code=0
+    HALO_SWE_LAUNCH_COPY=$copy HALO_SWE_CHECKOUT=$root bash "$copy" "$@" || code=$?
+    rm -f "$copy"
+    exit "$code"
+fi
+vm=$root/private_record/phase1/swe-vm
+fixture=$root/private_record/phase1/jobs/smith-prettytable-grader-20261204
+q=$vm/qemu-root
+module=software_native
+image_tar=$fixture/prettytable.tar
+image_tag=jyangballin/swesmith.x86_64.prettytable_1776_prettytable.ca90b055:i-was-a-digest
+args=("$@")
+for ((i=0; i<${#args[@]}; i++)); do
+    if [[ ${args[i]} == --batch ]]; then batch=true; fi
+    if [[ ${args[i]} == --warm ]]; then warm=true; fi
+    if [[ ${args[i]} == --instance ]]; then
+        instance=${args[i+1]:-}
+        if [[ $instance =~ ^[[:alnum:]_.-]+__[[:alnum:]_.-]+-[0-9]+$ ]]; then
+            module=software_gym
+            gym_data=$root/private_record/phase1/mixed-rl/software/gym-fixtures/$instance
+            image_tar="$gym_data/image.tar"
+            if [[ ! -f $gym_data/binding.json || ! -s $image_tar ]]; then
+                echo 'Prepare the Gym image and its pinned inputs with software_gym --prepare first.' >&2
+                exit 75
+            fi
+            image_tag=$(python -c 'import sys,json;print(json.load(open(sys.argv[1]))["image"]+":i-was-a-digest")' "$gym_data/binding.json")
+        elif [[ $instance =~ ^[[:alnum:]_.-]+$ && $instance != prettytable__prettytable.ca90b055.* ]]; then
+            smith_data=$root/private_record/phase1/mixed-rl/software/smith-fixtures/$instance
+            image_tar="$smith_data/image.tar"
+            if [[ ! -f $smith_data/binding.json || ! -s $image_tar ]]; then
+                echo 'Prepare this Smith image and issue branch with software_smith first.' >&2
+                exit 75
+            fi
+            image_tag=$(python -c 'import sys,json;print(json.load(open(sys.argv[1]))["public_image"]+":i-was-a-digest")' "$smith_data/binding.json")
+        fi
+    fi
+done
+slot_root=$root/private_record/phase1/mixed-rl/software/worker-slots
+mkdir -p "$slot_root"
+for slot in {0..7}; do
+    exec 9>"$slot_root/$slot.lock"
+    if flock -n 9; then break; fi
+    exec 9>&-
+    if [[ $slot == 7 ]]; then echo 'All eight grading slots are occupied' >&2; exit 75; fi
+done
+# The backing image is shared with the existing SWE evaluator, whose writes use this lock exclusively.
+exec 8<>"$vm/worker.lock"
+flock -s -n 8 || { echo 'Shared SWE backing image is in use by a writer' >&2; exit 75; }
+# Cache only guest snapshots taken immediately after loading an untouched official image.
+identity=$(stat -Lc '%n %s %i %Y %y' "$vm/grading-overlay.qcow2" "$vm/noble-server-cloudimg-amd64.img" "$image_tar" | sha256sum | cut -d' ' -f1)
+cache="$root/private_record/phase1/mixed-rl/software/worker-images/$identity"
+mkdir -p "$cache"
+backing="$vm/grading-overlay.qcow2"
+if [[ ${warm:-false} == true ]]; then
+    exec 7>"$cache/prepare.lock"
+    flock 7
+    if [[ -s "$cache/guest.qcow2" ]]; then exit 0; fi
+elif [[ -s "$cache/guest.qcow2" ]]; then
+    backing="$cache/guest.qcow2"
+fi
+port=$((23960 + slot))
+work=$(mktemp -d /tmp/halo-swe-XXXXXXXX)
+cleanup() {
+    if [[ -f "$work/qemu.pid" ]]; then
+        pid=$(cat "$work/qemu.pid")
+        if [[ -r /proc/$pid/cmdline ]] && tr '\0' '\n' <"/proc/$pid/cmdline" | grep -Fxq "halo-mixed-$slot"; then
+            kill "$pid" 2>/dev/null || true
+            for _ in {1..20}; do [[ -r /proc/$pid/cmdline ]] || break; sleep 0.1; done
+        fi
+    fi
+    rm -rf "$work"
+}
+trap cleanup EXIT
+export QEMU_MODULE_DIR="$q/usr/lib/x86_64-linux-gnu/qemu"
+export LD_LIBRARY_PATH="$q/usr/lib/x86_64-linux-gnu"
+"$q/usr/bin/qemu-img" create -q -f qcow2 -F qcow2 -b "$backing" "$work/guest.qcow2"
+"$q/usr/bin/qemu-system-x86_64" -name "halo-mixed-$slot" -machine q35 -accel tcg,thread=multi \
+    -cpu max -smp 4 -m 8G -nodefaults -display none -monitor none -daemonize -pidfile "$work/qemu.pid" \
+    -L "$q/usr/share/qemu" -bios "$q/usr/share/seabios/bios-256k.bin" -serial "file:$work/serial.log" \
+    -drive "if=none,id=guest,file=$work/guest.qcow2,format=qcow2" -device virtio-blk-pci,drive=guest,bootindex=1 \
+    -drive "if=none,id=seed,file=$vm/cloud-seed.iso,readonly=on,format=raw" -device virtio-blk-pci,drive=seed \
+    -drive "if=none,id=image,file=$image_tar,readonly=on,format=raw" -device virtio-blk-pci,drive=image,serial=haloimage \
+    -netdev "user,id=nat,restrict=on,hostfwd=tcp:127.0.0.1:$port-:22" -device virtio-net-pci,netdev=nat,romfile= 8>&- 9>&-
+unset LD_LIBRARY_PATH
+ssh_opts=(-o BatchMode=yes -o ConnectTimeout=3 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+    -o "UserKnownHostsFile=$vm/guest-knownhosts" -o 'HostKeyAlias=[127.0.0.1]:23952' -i "$vm/vm-access-ed25519" -p "$port")
+ready=false
+for _ in {1..75}; do
+    if ssh "${ssh_opts[@]}" evaluator@127.0.0.1 sudo -n docker info > /dev/null 2>&1; then ready=true; break; fi
+    sleep 2
+done
+if [[ $ready != true ]]; then tail "$work/serial.log" >&2; exit 75; fi
+ssh "${ssh_opts[@]}" evaluator@127.0.0.1     "sudo -n docker image inspect '$image_tag' >/dev/null 2>&1 || sudo -n docker load --input /dev/disk/by-id/virtio-haloimage"
+if [[ ${warm:-false} == true ]]; then
+    ssh "${ssh_opts[@]}" evaluator@127.0.0.1 'sudo -n sync; sudo -n systemctl poweroff --no-block'
+    for _ in {1..120}; do [[ ! -e "$work/qemu.pid" ]] && break; sleep 1; done
+    if [[ -e "$work/qemu.pid" ]]; then echo 'Guest shutdown incomplete; refusing to cache' >&2; exit 75; fi
+    LD_LIBRARY_PATH="$q/usr/lib/x86_64-linux-gnu" "$q/usr/bin/qemu-img" check -q "$work/guest.qcow2"
+    cp --sparse=always "$work/guest.qcow2" "$cache/guest.tmp"
+    mv "$cache/guest.tmp" "$cache/guest.qcow2"
+    exit 0
+fi
+ssh -fNT -M -S "$work/ssh.sock" "${ssh_opts[@]}" -o ExitOnForwardFailure=yes \
+    -L "$work/docker.sock:/var/run/docker.sock" evaluator@127.0.0.1 8>&- 9>&-
+py=$root/private_record/.venv-swe/bin/python
+# Arguments are absolute paths because native harness logs are isolated per guest invocation.
+if [[ ${batch:-false} == true ]]; then module=software_batch; fi
+cd "$work"
+env -i PATH="$fixture/bin:/usr/local/bin:/usr/bin:/bin" LC_ALL=C.UTF-8 USER=osi_lab \
+    PYTHONPATH="$root:$fixture/SWE-smith-9b74ac08118a85c39c356802f7961893af73e07f" PYTHONDONTWRITEBYTECODE=1 \
+    SMITH_TRAIN_PYTHON="$py" DOCKER_HOST="unix://$work/docker.sock" \
+    "$py" -m "competition.gemma12b.mixed_rl.$module" "$@"
