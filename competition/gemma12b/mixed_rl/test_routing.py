@@ -2,8 +2,10 @@
 
 import unittest
 from collections import Counter
+from unittest.mock import patch
 
 from competition.gemma12b.mixed_rl.pool import DOMAINS, actor_rows, draw, verify_group
+from competition.gemma12b.mixed_rl.rewards import grade_phase
 from competition.gemma12b.mixed_rl.routing import LEVELS, RouteLabels, measurement_level, quotas
 
 
@@ -31,32 +33,50 @@ class RoutingTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 RouteLabels.from_levels(rows, mapping)
 
-    def test_100_round_schedule_and_receipt_binding(self):
-        rows = [{"id": f"{d}_{i}", "domain": d, "prompt": "statement"} for d in DOMAINS for i in range(10)]
+    def test_post_screen_on_policy_routing(self):
+        rows = [{"id": f"{d}_{i}", "domain": d, "prompt": "statement"} for d in DOMAINS for i in range(4)]
         levels = RouteLabels.from_levels(rows, {r["id"]: tuple(LEVELS)[i % 3] for i, r in enumerate(rows)})
-        total = Counter()
-        block = Counter()
-        for step in range(100):
-            m = draw("r", rows, "p", step, difficulty=levels)
-            groups = m["groups"]
-            counts = Counter(g["loop_num_passes"] for g in groups)
-            self.assertEqual(quotas(step, len(groups)), counts)
-            self.assertEqual(Counter(g["domain"] for g in groups), dict.fromkeys(DOMAINS, 4))
-            for g in groups:
-                verify_group(m, g)
-                self.assertEqual(len(g["rollouts"]), 8)
-                for other in groups:
-                    if g["loop_num_passes"] > other["loop_num_passes"]:
-                        self.assertGreaterEqual(LEVELS[g["difficulty"]], LEVELS[other["difficulty"]])
-            total.update(counts)
-            block.update(counts)
-            if step % 5 == 4:
-                self.assertEqual(block, {1: 48, 2: 16, 3: 16})
-                block.clear()
-        self.assertEqual(total, {1: 960, 2: 320, 3: 320})
-        self.assertEqual(m, draw("r", rows[::-1], "p", 99, difficulty=levels))
-        public = list(actor_rows(m, rows))
-        self.assertTrue(all(r["prompt"] == "statement" and "difficulty" not in r for r in public))
-        self.assertEqual([r["loop_num_passes"] for r in public], [g["loop_num_passes"] for g in groups])
-        with self.assertRaises(ValueError):
-            verify_group(m, {**groups[0], "loop_num_passes": groups[0]["loop_num_passes"] % 3 + 1})
+        m = draw("r", rows, "p", 7, difficulty=levels)
+        self.assertEqual(m, draw("r", rows[::-1], "p", 7, difficulty=levels))
+        self.assertEqual(Counter(g["domain"] for g in m["groups"]), dict.fromkeys(DOMAINS, 4))
+        self.assertTrue(all(r["loop_num_passes"] == 1 and "difficulty" not in r for r in actor_rows(m, rows)))
+
+        def receipts(manifest, mixed_ids):
+            for g in manifest["groups"]:
+                for rollout in g["rollouts"]:
+                    bit = int(g["id"] in mixed_ids and rollout["index"] == 0)
+                    yield {
+                        **{k: manifest[k] for k in ("release", "policy", "step")},
+                        **{k: g[k] for k in ("group", "id", "loop_num_passes")},
+                        **rollout,
+                        "evidence": {"report": {}, "bit": bit},
+                    }
+
+        def grade(manifest, mixed_ids):
+            with patch("competition.gemma12b.mixed_rl.rewards.score", side_effect=lambda _, e: (e["bit"], e["bit"])):
+                return grade_phase(manifest, rows, receipts(manifest, mixed_ids))
+
+        for count in range(17):
+            ids = {g["id"] for g in m["groups"][:count]}
+            plan = grade(m, ids)
+            self.assertEqual(plan["screened_by_status"]["update"], count)
+            depths = plan["reused"] + plan["groups"]
+            self.assertEqual({g["id"] for g in depths}, ids)
+            self.assertEqual(Counter(g["loop_num_passes"] for g in depths), Counter(quotas(7, count)))
+            self.assertTrue(all(x["loop_num_passes"] > 1 for x in actor_rows(plan, rows)))
+            for g in plan["groups"]:
+                verify_group(plan, g)
+                self.assertNotEqual(g["group"], g["screen_group"])
+                for h in depths:
+                    if h["loop_num_passes"] < g["loop_num_passes"]:
+                        self.assertLessEqual(LEVELS[h["difficulty"]], LEVELS[g["difficulty"]])
+            final = grade(plan, set())
+            self.assertEqual(final["by_depth"]["1"]["update"], len(plan["reused"]))
+            self.assertTrue(all(g["status"] == "uniform_reward" for g in final["groups"] if g["loop_num_passes"] > 1))
+            final = grade(plan, ids)
+            self.assertEqual(sum(d["update"] for d in final["by_depth"].values()), count)
+            if plan["groups"]:
+                with self.assertRaises(ValueError):
+                    grade_phase(plan, rows, receipts(m, ids))
+        self.assertEqual(quotas(0, 10), {1: 6, 2: 2, 3: 2})
+        self.assertEqual(quotas(0, 16), {1: 10, 2: 3, 3: 3})

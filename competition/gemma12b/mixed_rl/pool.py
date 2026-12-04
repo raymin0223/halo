@@ -148,14 +148,16 @@ def group_digest(manifest, group):
 
 def verify_group(manifest, group):
     """Reject edited routing fields or rollout seeds before admitting receipts."""
-    from competition.gemma12b.mixed_rl.routing import LEVELS, VERSION
+    from competition.gemma12b.mixed_rl.routing import LEGACY_VERSION, LEVELS, VERSION
 
     depth = group.get("loop_num_passes")
     if (
         type(depth) is not int
         or depth not in (1, 2, 3)
         or group.get("difficulty") not in LEVELS
-        or manifest["routing"]["version"] != VERSION
+        or manifest["routing"]["version"] not in (VERSION, LEGACY_VERSION)
+        or (manifest.get("phase") == "screen" and depth != 1)
+        or (manifest.get("phase") == "reroll" and depth == 1)
         or group_digest(manifest, group) != group["group"]
     ):
         raise ValueError("Group identity or routing does not match its manifest")
@@ -168,7 +170,7 @@ def rollout_seeds(group, generations):
 
 
 def draw(key, rows, policy, step, seed=42, each=4, generations=8, verified_only=False, *, difficulty=None):
-    from competition.gemma12b.mixed_rl.routing import VERSION, RouteLabels, route_groups
+    from competition.gemma12b.mixed_rl.routing import VERSION, RouteLabels
 
     if not policy.strip() or step < 0 or each <= 0 or generations <= 0:
         raise ValueError("Invalid round parameters")
@@ -184,6 +186,7 @@ def draw(key, rows, policy, step, seed=42, each=4, generations=8, verified_only=
         "each": each,
         "generations": generations,
         "verified_only": verified_only,
+        "phase": "screen",
         "routing": {"version": VERSION, "labels_sha256": difficulty.sha256},
     }
     groups = []
@@ -197,8 +200,9 @@ def draw(key, rows, policy, step, seed=42, each=4, generations=8, verified_only=
             raise ValueError(f"{domain}: only {len(members)} eligible tasks for {each} draws")
         rng = random.Random(digest(canonical([key, step, seed, domain])))
         groups.extend({"id": uid, "domain": domain} for uid in rng.sample(members, each))
-    route_groups(groups, difficulty, manifest, step)
     for group in groups:
+        group["loop_num_passes"] = 1
+        group["difficulty"] = difficulty.levels[group["id"]]
         group["group"] = group_digest(manifest, group)
         group["rollouts"] = rollout_seeds(group["group"], generations)
     random.Random(digest(canonical(manifest))).shuffle(groups)

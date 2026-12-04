@@ -58,7 +58,7 @@ core_input = norm(x) * unit(direction)
 h = F(core_input)
 ```
 
-Here `norm` is per-token L2 length and `unit` divides by that length with epsilon 1e-12. Layers 37–48 receive the raw final `h`. NVIDIA Dory uses nGPT with unit normalization before and after every recurrent invocation, injects the input anchor at each loop, and shares all recurrent weights. Gemma's pretrained residual stream carries a varying magnitude. A native first pass and anchor-scaled later inputs retain the original one-pass Gemma function while enabling directional refinement on later passes. This checkpoint uses independent KV histories at each depth. [Dory §§3.2–3.3](https://arxiv.org/html/2611.03998v1#S3.SS2)
+Here `norm` is per-token L2 length and `unit` divides by that length with epsilon 1e-12. Layers 37–48 receive the raw final `h`. NVIDIA Dory uses nGPT with unit normalization before and after every recurrent invocation, injects the input anchor at each loop, and shares all recurrent weights. In particular, the original Dory first pass takes unit(2x) as input and passes unit(F(unit(2x))) to its output block when the loop count is one. Gemma's pretrained residual stream carries a varying magnitude. A native first pass and anchor-scaled later inputs retain the original one-pass Gemma function while enabling directional refinement on later passes. This checkpoint uses independent KV histories at each depth. [Dory §§3.2–3.3](https://arxiv.org/html/2611.03998v1#S3.SS2)
 
 ```bash
 python competition/gemma12b/looped/convert.py --variant dory

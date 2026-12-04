@@ -1,16 +1,14 @@
 """Bind the private difficulty sidecar to catalog tasks and allocate a depth per prompt."""
 
 import json
-from collections import Counter
 from dataclasses import dataclass
 from types import MappingProxyType
 
 from competition.gemma12b.mixed_rl.pool import BASE, canonical, digest
 
 LEVELS = {"easy": 1, "medium": 2, "hard": 3}
-VERSION = "difficulty-quota-6-2-2-v1"
-# One- and zero-based round counters both yield the target ratio in every five consecutive rounds.
-CYCLE = (1, 2, 1, 3, 1)
+LEGACY_VERSION = "difficulty-quota-6-2-2-v1"
+VERSION = "post-screen-6-2-2-v2"
 
 
 def measurement_level(measurement):
@@ -94,19 +92,21 @@ class RouteLabels:
 
 
 def quotas(step, size):
-    """Return the 1/2/3-pass capacities before rollout filtering for an independently resumable round."""
-    if step < 0 or size < 1:
+    """Round 3:1:1 to the surviving group count by largest remainder within this step."""
+    if step < 0 or size < 0:
         raise ValueError("Invalid routing schedule position")
-    start = step * size
-    return Counter(CYCLE[i % len(CYCLE)] for i in range(start, start + size))
+    weights = {1: 3, 2: 1, 3: 1}
+    slots = {d: size * w // 5 for d, w in weights.items()}
+    tie_order = (3, 2, 1) if step % 2 == 0 else (2, 3, 1)
+    ranked = sorted(tie_order, key=lambda d: size * weights[d] % 5, reverse=True)
+    for depth in ranked[: size - sum(slots.values())]:
+        slots[depth] += 1
+    return slots
 
 
-def route_groups(groups, labels, identity, step):
-    """Rank within the already drawn problems; ties use a seeded, order-independent shuffle."""
-    slots = quotas(step, len(groups))
-    for g in groups:
-        g["difficulty"] = labels.levels[g["id"]]
-    ranked = sorted(groups, key=lambda g: (-LEVELS[g["difficulty"]], digest(canonical([identity, g["id"], "tie"]))))
+def route_survivors(groups, manifest):
+    """Assign depths only to admitted screen groups, using their frozen difficulty."""
+    slots = quotas(manifest["step"], len(groups))
+    ranked = sorted(groups, key=lambda g: (-LEVELS[g["difficulty"]], digest(canonical([g["group"], "tie"]))))
     depths = [d for d in (3, 2, 1) for _ in range(slots[d])]
-    for g, d in zip(ranked, depths, strict=True):
-        g["loop_num_passes"] = d
+    return {g["group"]: depth for g, depth in zip(ranked, depths, strict=True)}

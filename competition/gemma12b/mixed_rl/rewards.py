@@ -10,7 +10,17 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from competition.gemma12b.mixed_rl.length_reward import output_length_penalty
-from competition.gemma12b.mixed_rl.pool import atomic, canonical, catalog, lines, verify_group
+from competition.gemma12b.mixed_rl.pool import (
+    actor_rows,
+    atomic,
+    canonical,
+    catalog,
+    group_digest,
+    lines,
+    rollout_seeds,
+    verify_group,
+)
+from competition.gemma12b.mixed_rl.routing import LEGACY_VERSION, VERSION, route_survivors
 
 
 def score(task, evidence):
@@ -136,21 +146,63 @@ def depth_summary(groups):
     return result
 
 
+def plan_after_screen(manifest, graded):
+    """Keep one-pass survivors' graded trajectories and queue fresh deeper groups."""
+    survivors = [g for g in graded if g["status"] == "update"]
+    depths = route_survivors(survivors, manifest)
+    plan = {k: v for k, v in manifest.items() if k != "groups"}
+    plan.update(phase="reroll", groups=[], reused=[], screened_by_status=depth_summary(graded)["1"])
+    for g in survivors:
+        depth = depths[g["group"]]
+        if depth == 1:
+            plan["reused"].append(g)
+            continue
+        new = {k: g[k] for k in ("id", "domain", "difficulty")}
+        new.update(loop_num_passes=depth, screen_group=g["group"])
+        new["group"] = group_digest(plan, new)
+        new["rollouts"] = rollout_seeds(new["group"], plan["generations"])
+        plan["groups"].append(new)
+    return plan
+
+
+def grade_phase(manifest, rows, receipts, workers=8):
+    version = manifest["routing"]["version"]
+    phase = manifest.get("phase")
+    if version != LEGACY_VERSION and (version != VERSION or phase not in ("screen", "reroll")):
+        raise ValueError("Unknown grading phase or protocol")
+    graded = adjudicate(manifest, rows, receipts, workers)
+    if phase == "screen":
+        return plan_after_screen(manifest, graded)
+    if phase == "reroll":
+        for g in manifest["reused"]:
+            if g["status"] != "update" or g["loop_num_passes"] != 1 or group_digest(manifest, g) != g["group"]:
+                raise ValueError("Invalid reused one-pass group")
+        graded = manifest["reused"] + graded
+        if len({g["id"] for g in graded}) != len(graded):
+            raise ValueError("Duplicate task in final update")
+    result = {k: manifest[k] for k in ("release", "policy", "step")}
+    if phase == "reroll":
+        result["screened_by_status"] = manifest["screened_by_status"]
+    return {**result, "phase": "graded", "groups": graded, "by_depth": depth_summary(graded)}
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("round", "receipts", "output"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--workers", type=int, choices=range(1, 17), default=8)
+    parser.add_argument("--actor-rows", type=Path, help="Write deeper rollout requests after screening")
     args = parser.parse_args()
     key, rows = catalog()
     manifest = json.loads(args.round.read_bytes())
+    paths = [p.resolve() for p in (args.round, args.receipts, args.output, args.actor_rows) if p]
+    if len(set(paths)) != len(paths):
+        raise ValueError("Grading inputs and outputs need distinct paths")
+    if args.actor_rows and manifest.get("phase") != "screen":
+        raise ValueError("Only screening produces further rollout requests")
     if manifest["release"] != key:
         raise ValueError("Round belongs to a different data release")
-    result = adjudicate(manifest, rows, lines(args.receipts), args.workers)
-    atomic(
-        args.output,
-        canonical(
-            {k: manifest[k] for k in ("release", "policy", "step")}
-            | {"groups": result, "by_depth": depth_summary(result)}
-        ),
-    )
+    result = grade_phase(manifest, rows, lines(args.receipts), args.workers)
+    if args.actor_rows:
+        atomic(args.actor_rows, b"".join(canonical(r) + b"\n" for r in actor_rows(result, rows)))
+    atomic(args.output, canonical(result))
