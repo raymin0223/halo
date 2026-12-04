@@ -5,6 +5,15 @@ from torch import nn
 from torch.nn import functional as F
 
 
+def dory_loop_input(anchor, previous):
+    """Inject the anchor and previous-state directions at the native Gemma residual scale."""
+    x = anchor.float()
+    radius = torch.linalg.vector_norm(x, dim=-1, keepdim=True)
+    # Both inputs have unit length in Dory's nGPT. Gemma stores unconstrained residuals.
+    direction = x / radius.clamp_min(1e-12) + F.normalize(previous.float(), dim=-1, eps=1e-12)
+    return (radius * F.normalize(direction, dim=-1, eps=1e-12)).to(anchor.dtype)
+
+
 class _FloatLinear(nn.Linear):
     def forward(self, x):
         return F.linear(x.float(), self.weight.float(), self.bias.float() if self.bias is not None else None)

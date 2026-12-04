@@ -119,6 +119,7 @@ def actor_rows(manifest, rows):
     """Expose only the public student prompt and opaque environment routing fields."""
     by_id = {r["id"]: r for r in rows}
     for group in manifest["groups"]:
+        verify_group(manifest, group)
         row = by_id[group["id"]]
         yield {
             "prompt": row["prompt"],
@@ -126,6 +127,7 @@ def actor_rows(manifest, rows):
             "domain": row["domain"],
             "group": group["group"],
             "release": manifest["release"],
+            "loop_num_passes": group["loop_num_passes"],
         }
 
 
@@ -137,12 +139,53 @@ def catalog():
     return key, [json.loads(line) for line in data.splitlines()]
 
 
-def draw(key, rows, policy, step, seed=42, each=4, generations=8, verified_only=False):
+def group_digest(manifest, group):
+    identity = [
+        manifest[k] for k in ("release", "policy", "step", "seed", "each", "generations", "verified_only", "routing")
+    ]
+    return digest(canonical([identity, group["id"], group["domain"], group["difficulty"], group["loop_num_passes"]]))
+
+
+def verify_group(manifest, group):
+    """Reject edited routing fields or rollout seeds before admitting receipts."""
+    from competition.gemma12b.mixed_rl.routing import LEVELS, VERSION
+
+    depth = group.get("loop_num_passes")
+    if (
+        type(depth) is not int
+        or depth not in (1, 2, 3)
+        or group.get("difficulty") not in LEVELS
+        or manifest["routing"]["version"] != VERSION
+        or group_digest(manifest, group) != group["group"]
+    ):
+        raise ValueError("Group identity or routing does not match its manifest")
+    if group["rollouts"] != rollout_seeds(group["group"], manifest["generations"]):
+        raise ValueError("Rollout identities do not match the routed group")
+
+
+def rollout_seeds(group, generations):
+    return [{"index": i, "seed": int(digest(canonical([group, i]))[:8], 16)} for i in range(generations)]
+
+
+def draw(key, rows, policy, step, seed=42, each=4, generations=8, verified_only=False, *, difficulty=None):
+    from competition.gemma12b.mixed_rl.routing import VERSION, RouteLabels, route_groups
+
     if not policy.strip() or step < 0 or each <= 0 or generations <= 0:
         raise ValueError("Invalid round parameters")
     if verified_only:
         from competition.gemma12b.mixed_rl.software_reward import is_ready
-    identity = [key, policy, step, seed, each, generations, verified_only]
+    if difficulty is None:
+        difficulty = RouteLabels.load(rows)
+    manifest = {
+        "release": key,
+        "policy": policy,
+        "step": step,
+        "seed": seed,
+        "each": each,
+        "generations": generations,
+        "verified_only": verified_only,
+        "routing": {"version": VERSION, "labels_sha256": difficulty.sha256},
+    }
     groups = []
     for domain in DOMAINS:
         members = sorted(
@@ -153,20 +196,13 @@ def draw(key, rows, policy, step, seed=42, each=4, generations=8, verified_only=
         if len(members) < each:
             raise ValueError(f"{domain}: only {len(members)} eligible tasks for {each} draws")
         rng = random.Random(digest(canonical([key, step, seed, domain])))
-        for uid in rng.sample(members, each):
-            group = digest(canonical([identity, uid]))
-            groups.append(
-                {
-                    "id": uid,
-                    "domain": domain,
-                    "group": group,
-                    "rollouts": [
-                        {"index": i, "seed": int(digest(canonical([group, i]))[:8], 16)} for i in range(generations)
-                    ],
-                }
-            )
-    random.Random(digest(canonical(identity))).shuffle(groups)
-    return {"release": key, "policy": policy, "step": step, "seed": seed, "groups": groups}
+        groups.extend({"id": uid, "domain": domain} for uid in rng.sample(members, each))
+    route_groups(groups, difficulty, manifest, step)
+    for group in groups:
+        group["group"] = group_digest(manifest, group)
+        group["rollouts"] = rollout_seeds(group["group"], generations)
+    random.Random(digest(canonical(manifest))).shuffle(groups)
+    return {**manifest, "groups": groups}
 
 
 def main():

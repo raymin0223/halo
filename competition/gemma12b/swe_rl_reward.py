@@ -3,9 +3,10 @@
 import argparse
 from collections.abc import Sequence
 
-FREE_OUTPUT_TOKENS = 28_672
-MAX_OUTPUT_TOKENS = 32_768
-MAX_LENGTH_DEDUCTION = 0.5
+if __package__:
+    from .mixed_rl.length_reward import output_length_penalty
+else:
+    from mixed_rl.length_reward import output_length_penalty
 
 
 def training_reward(resolved: int, assistant_output_tokens: Sequence[int]) -> float:
@@ -20,17 +21,7 @@ def training_reward(resolved: int, assistant_output_tokens: Sequence[int]) -> fl
     """
     if resolved not in (0, 1) or not isinstance(resolved, int):
         raise ValueError("A valid native SWE verdict must be zero or one.")
-    if not assistant_output_tokens:
-        raise ValueError("The rollout must contain a sampled assistant response.")
-
-    excess_tokens = 0
-    for count in assistant_output_tokens:
-        if type(count) is not int or not 0 <= count <= MAX_OUTPUT_TOKENS:
-            raise ValueError(f"Each assistant output length must be an integer in [0, {MAX_OUTPUT_TOKENS}].")
-        excess_tokens += max(0, count - FREE_OUTPUT_TOKENS)
-    ramp = MAX_OUTPUT_TOKENS - FREE_OUTPUT_TOKENS
-    deduction = MAX_LENGTH_DEDUCTION * min(excess_tokens, ramp) / ramp
-    return resolved - deduction
+    return resolved - output_length_penalty(assistant_output_tokens)
 
 
 if __name__ == "__main__":

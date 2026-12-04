@@ -30,8 +30,25 @@ export VLLM_NO_USAGE_STATS=1 DO_NOT_TRACK=1 TOKENIZERS_PARALLELISM=false
 export VLLM_CACHE_ROOT="$PWD/private_record/cache/vllm-agent" TRITON_CACHE_DIR="$PWD/private_record/cache/triton-agent"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 IFS=, read -ra devices <<< "$4"
+overrides=$("$runtime/bin/python" - "$checkpoint/config.json" "$5" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+config = json.loads(Path(sys.argv[1]).read_bytes())
+if config.get("architectures") != ["LoopedGemmaForConditionalGeneration"]:
+    raise ValueError("Expected a converted Gemma 4 12B checkpoint")
+variant = config.get("loop_variant", "inkling")
+if variant not in {"inkling", "dory"}:
+    raise ValueError(f"Unsupported loop variant {variant!r}")
+options = dict(architectures=config["architectures"], loop_variant=variant, loop_num_passes=int(sys.argv[2]))
+if variant == "inkling":
+    options["loop_gate_rank"] = config["loop_gate_rank"]
+print(json.dumps(options))
+PY
+)
 exec "$runtime/bin/vllm" serve "$checkpoint" --tokenizer "$base" --chat-template "$base/chat_template.jinja" \
-    --hf-config-path "$base" --hf-overrides "{\"architectures\":[\"LoopedGemmaForConditionalGeneration\"],\"loop_num_passes\":$5}" \
+    --hf-config-path "$base" --hf-overrides "$overrides" \
     --generation-config "$base" --override-generation-config '{"max_new_tokens":32768}' \
     --host 127.0.0.1 --port "$3" --served-model-name "$2" \
     --default-chat-template-kwargs '{"enable_thinking":true}' --tool-call-parser gemma4 \

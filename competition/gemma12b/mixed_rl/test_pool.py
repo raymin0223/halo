@@ -2,19 +2,23 @@
 
 import copy
 import unittest
+from unittest.mock import patch
 
+from competition.gemma12b.mixed_rl.length_reward import output_length_penalty
 from competition.gemma12b.mixed_rl.pool import DOMAINS, Panel, draw
-from competition.gemma12b.mixed_rl.rewards import adjudicate
+from competition.gemma12b.mixed_rl.rewards import adjudicate, depth_summary, score
+from competition.gemma12b.mixed_rl.routing import RouteLabels
 
 
 class SamplingTests(unittest.TestCase):
     def test_balanced_reproducible(self):
         rows = [{"id": f"{d}{i}", "domain": d} for d in DOMAINS for i in range(8)]
-        first = draw("release", rows, "policy-1", 0)
-        self.assertEqual(first, draw("release", list(reversed(rows)), "policy-1", 0))
+        labels = RouteLabels.from_levels(rows, {r["id"]: "medium" for r in rows})
+        first = draw("release", rows, "policy-1", 0, difficulty=labels)
+        self.assertEqual(first, draw("release", list(reversed(rows)), "policy-1", 0, difficulty=labels))
         self.assertEqual(len({g["id"] for g in first["groups"]}), 16)
         self.assertEqual(sum(len(g["rollouts"]) for g in first["groups"]), 128)
-        self.assertNotEqual(first, draw("release", rows, "policy-1", 1))
+        self.assertNotEqual(first, draw("release", rows, "policy-1", 1, difficulty=labels))
         self.assertFalse(any("private" in g or "prompt" in g for g in first["groups"]))
 
     def test_overlap(self):
@@ -25,7 +29,8 @@ class SamplingTests(unittest.TestCase):
 
     def test_grade(self):
         rows = [{"id": str(i), "domain": d, "private": {"gold_answer": "A"}} for i, d in enumerate(DOMAINS)]
-        manifest = draw("v", rows, "p", 3, each=1)
+        labels = RouteLabels.from_levels(rows, {r["id"]: "medium" for r in rows})
+        manifest = draw("v", rows, "p", 3, each=1, difficulty=labels)
         group = next(g for g in manifest["groups"] if g["domain"] == "research")
         receipts = [
             dict(
@@ -34,8 +39,9 @@ class SamplingTests(unittest.TestCase):
                 step=3,
                 id=group["id"],
                 group=group["group"],
+                loop_num_passes=group["loop_num_passes"],
                 **attempt,
-                evidence={"final_answer": "A" if attempt["index"] < 2 else "B"},
+                evidence={"final_answer": "A" if attempt["index"] < 2 else "B", "assistant_output_tokens": [120]},
             )
             for attempt in group["rollouts"]
         ]
@@ -55,3 +61,31 @@ class SamplingTests(unittest.TestCase):
             results(receipts + receipts[:1])
         with self.assertRaises(ValueError):
             results([dict(receipts[0], policy="stale")])
+
+        wrong_depth = receipts[0]["loop_num_passes"] % 3 + 1
+        with self.assertRaisesRegex(ValueError, "depth"):
+            results([dict(receipts[0], loop_num_passes=wrong_depth)])
+        # An all-correct group stays out even when lengths alone would create a signal.
+        uniform[0]["evidence"]["assistant_output_tokens"] = [32_768]
+        self.assertEqual(results(uniform)["status"], "uniform_reward")
+        self.assertEqual(sum(c["selected"] for c in depth_summary(adjudicate(manifest, rows, receipts)).values()), 4)
+        missing = copy.deepcopy(receipts)
+        del missing[0]["evidence"]["assistant_output_tokens"]
+        self.assertEqual(results(missing)["status"], "invalid_group")
+        with patch(
+            "competition.gemma12b.mixed_rl.research.score", side_effect=lambda _, answer: 0.5 if answer == "A" else 0.0
+        ):
+            for r in receipts:
+                if r["evidence"]["final_answer"] == "A":
+                    r["evidence"]["assistant_output_tokens"] = [32_768]
+            self.assertEqual(results(receipts)["status"], "zero_advantage")
+
+    def test_length_deduction(self):
+        self.assertEqual(output_length_penalty([20_000, 20_000]), 0)
+        self.assertEqual(output_length_penalty([30_720]), 0.25)
+        self.assertEqual(output_length_penalty([30_720, 30_720, 32_768]), 0.5)
+        for invalid in ([], [True], [32_769], [-1]):
+            with self.assertRaises(ValueError):
+                output_length_penalty(invalid)
+        with patch("competition.gemma12b.mixed_rl.app_reward.grade_app", return_value=0.375):
+            self.assertEqual(score({"domain": "app"}, {"assistant_output_tokens": [30_720]}), (0.375, 0.125))

@@ -2,7 +2,7 @@
 
 from copy import copy
 
-from loop_readers import MessageReader
+from loop_readers import MessageReader, dory_loop_input
 from torch import nn
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
@@ -47,7 +47,7 @@ def _core_pass(layers, positions, anchor, previous, pass_index, collect, kwargs)
                 message = update if message is None else message + update
         if collect:
             blocks.append(message)
-    return state, tuple(blocks)
+    return state, tuple(blocks) if collect else None
 
 
 class LoopedGemmaForConditionalGeneration(Gemma4UnifiedForConditionalGeneration):
@@ -55,6 +55,9 @@ class LoopedGemmaForConditionalGeneration(Gemma4UnifiedForConditionalGeneration)
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         config = self.config.text_config
         self.num_passes = self.config.loop_num_passes
+        self.variant = getattr(self.config, "loop_variant", "inkling")
+        if self.variant not in {"inkling", "dory"}:
+            raise ValueError(f"Unknown loop variant: {self.variant}")
         parallel = vllm_config.parallel_config
         if (
             self.num_passes not in (1, 2, 3)
@@ -73,8 +76,10 @@ class LoopedGemmaForConditionalGeneration(Gemma4UnifiedForConditionalGeneration)
         layers = self.language_model.model.layers
         for i in range(12, 36):
             layer = layers[i]
-            layer.attention_reader = MessageReader(config.hidden_size, rank=64, eps=config.rms_norm_eps)
-            layer.mlp_reader = MessageReader(config.hidden_size, rank=64, eps=config.rms_norm_eps)
+            if self.variant == "inkling":
+                rank = getattr(self.config, "loop_gate_rank", 64)
+                layer.attention_reader = MessageReader(config.hidden_size, rank=rank, eps=config.rms_norm_eps)
+                layer.mlp_reader = MessageReader(config.hidden_size, rank=rank, eps=config.rms_norm_eps)
             layer.repeat_attention = nn.ModuleList()
             for repeat in range(self.num_passes - 1):
                 slot = 48 + repeat * 24 + i - 12
@@ -87,8 +92,12 @@ class LoopedGemmaForConditionalGeneration(Gemma4UnifiedForConditionalGeneration)
                 if i in full_attention:
                     full_attention.add(slot)
         self._full_attn_layer_idxs = frozenset(full_attention)
-        logger.info("Looped Gemma: %d passes, 48 physical layers, %d independent KV slots.",
-                    self.num_passes, 48 + 24 * (self.num_passes - 1))
+        logger.info(
+            "Looped Gemma: %d passes, 48 physical layers, %d independent KV slots. Variant: %s.",
+            self.num_passes,
+            48 + 24 * (self.num_passes - 1),
+            self.variant,
+        )
 
     def forward(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None, **kwargs):
         if intermediate_tensors is not None:
@@ -101,9 +110,9 @@ class LoopedGemmaForConditionalGeneration(Gemma4UnifiedForConditionalGeneration)
         anchor = state
         previous = None
         for pass_index in range(self.num_passes):
-            state, previous = _core_pass(
-                model.layers, positions, anchor, previous, pass_index, pass_index + 1 < self.num_passes, kwargs
-            )
+            start = dory_loop_input(anchor, state) if self.variant == "dory" and pass_index else anchor
+            collect = self.variant == "inkling" and pass_index + 1 < self.num_passes
+            state, previous = _core_pass(model.layers, positions, start, previous, pass_index, collect, kwargs)
         for layer in model.layers[36:]:
             state, _ = layer(positions, state, None, **kwargs)
         return model.norm(state)

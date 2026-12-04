@@ -18,7 +18,34 @@ BACKBONE = "model-00001-of-00002.safetensors"
 READERS = "model-00002-of-00002.safetensors"
 
 
-def convert(source, target, seed=42):
+def _write_inkling_readers(stage, text, seed):
+    with safe_open(stage / BACKBONE, "pt", device="cpu") as tensors:
+        index = dict.fromkeys(tensors.keys(), BACKBONE)
+    reader_weights = {}
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(seed)
+        for i in range(12, 36):
+            for name in ("attention_reader", "mlp_reader"):
+                reader = MessageReader(text["hidden_size"], 64, text["rms_norm_eps"]).to(torch.bfloat16)
+                for key, tensor in reader.state_dict().items():
+                    full_name = f"model.language_model.layers.{i}.{name}.{key}"
+                    reader_weights[full_name] = tensor
+                    index[full_name] = READERS
+    save_file(reader_weights, stage / READERS, metadata={"format": "pt"})
+    # The shard headers include metadata outside the tensor payload.
+    total = 0
+    for name in (BACKBONE, READERS):
+        with (stage / name).open("rb") as handle:
+            header = int.from_bytes(handle.read(8), "little")
+        total += (stage / name).stat().st_size - header - 8
+    (stage / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {"total_size": total}, "weight_map": index}, indent=2, sort_keys=True) + "\n"
+    )
+
+
+def convert(source, target, seed=42, variant="inkling"):
+    if variant not in ("inkling", "dory"):
+        raise ValueError(f"Unknown loop_variant: {variant!r}")
     source, target = source.resolve(strict=True), target.resolve()
     if target.exists():
         raise FileExistsError(f"{target} already exists")
@@ -29,7 +56,7 @@ def convert(source, target, seed=42):
         stage.mkdir()
         for filename, expected in release["files"].items():
             path = source / filename
-            copied = stage / (BACKBONE if filename == "model.safetensors" else filename)
+            copied = stage / (BACKBONE if filename == "model.safetensors" and variant == "inkling" else filename)
             shutil.copyfile(path, copied)
             if "sha256" in expected:
                 with copied.open("rb") as stream:
@@ -47,36 +74,18 @@ def convert(source, target, seed=42):
         config.update(
             architectures=["LoopedGemmaForConditionalGeneration"],
             loop_num_passes=3,
-            loop_gate_rank=64,
-            loop_init_seed=seed,
+            loop_variant=variant,
+            loop_backprop_passes=int(variant == "dory"),
             loop_base_revision=release["revision"],
             auto_map={"AutoModelForImageTextToText": "modeling_looped_gemma.LoopedGemmaForConditionalGeneration"},
         )
+        if variant == "inkling":
+            config.update(loop_gate_rank=64, loop_init_seed=seed)
         (stage / "config.json").write_text(json.dumps(config, indent=2) + "\n")
         for module in ("modeling_looped_gemma.py", "loop_readers.py"):
             shutil.copyfile(HERE / module, stage / module)
-        with safe_open(stage / BACKBONE, "pt", device="cpu") as tensors:
-            index = dict.fromkeys(tensors.keys(), BACKBONE)
-        reader_weights = {}
-        with torch.random.fork_rng(devices=[]):
-            torch.manual_seed(seed)
-            for i in range(12, 36):
-                for name in ("attention_reader", "mlp_reader"):
-                    reader = MessageReader(text["hidden_size"], 64, text["rms_norm_eps"]).to(torch.bfloat16)
-                    for key, tensor in reader.state_dict().items():
-                        full_name = f"model.language_model.layers.{i}.{name}.{key}"
-                        reader_weights[full_name] = tensor
-                        index[full_name] = READERS
-        save_file(reader_weights, stage / READERS, metadata={"format": "pt"})
-        # The shard headers include metadata outside the tensor payload.
-        total = 0
-        for name in (BACKBONE, READERS):
-            with (stage / name).open("rb") as handle:
-                header = int.from_bytes(handle.read(8), "little")
-            total += (stage / name).stat().st_size - header - 8
-        (stage / "model.safetensors.index.json").write_text(
-            json.dumps({"metadata": {"total_size": total}, "weight_map": index}, indent=2, sort_keys=True) + "\n"
-        )
+        if variant == "inkling":
+            _write_inkling_readers(stage, text, seed)
         stage.rename(target)
     return target
 
@@ -84,7 +93,9 @@ def convert(source, target, seed=42):
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--source", type=Path, default=MODELS / "gemma-4-12B-it")
-    cli.add_argument("--output", type=Path, default=MODELS / "looped-gemma-4-12B-it")
+    cli.add_argument("--output", type=Path)
+    cli.add_argument("--variant", choices=["inkling", "dory"], default="inkling")
     cli.add_argument("--seed", type=int, default=42)
     args = cli.parse_args()
-    convert(args.source, args.output, args.seed)
+    default_name = "looped-gemma-4-12B-it" if args.variant == "inkling" else "dory-gemma-4-12B-it"
+    convert(args.source, args.output or MODELS / default_name, args.seed, args.variant)

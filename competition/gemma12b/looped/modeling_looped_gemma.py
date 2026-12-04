@@ -1,5 +1,6 @@
 """A shared 24-layer recurrent core in the 48-layer Gemma 4 Unified decoder."""
 
+from contextlib import nullcontext
 from copy import deepcopy
 
 import torch
@@ -14,7 +15,19 @@ from transformers.models.gemma4_unified.modeling_gemma4_unified import (
 from transformers.utils.generic import merge_with_config_defaults
 from transformers.utils.output_capturing import capture_outputs
 
-from .loop_readers import MessageReader
+from .loop_readers import MessageReader, dory_loop_input
+
+
+def _validate_passes(passes):
+    if type(passes) is not int or passes not in (1, 2, 3):
+        raise ValueError("loop_num_passes must be 1, 2 or 3.")
+    return passes
+
+
+def _validate_backprop(passes):
+    if type(passes) is not int or passes < 0:
+        raise ValueError("loop_backprop_passes must be 0 (full BPTT) or a positive integer.")
+    return passes
 
 
 class _CoreCacheView:
@@ -68,12 +81,17 @@ class LoopedGemmaTextModel(Gemma4UnifiedTextModel):
         inputs_embeds=None,
         use_cache=None,
         logits_to_keep=0,
+        loop_num_passes=None,
+        loop_backprop_passes=None,
         **kwargs,
     ):
         if (input_ids is None) == (inputs_embeds is None):
             raise ValueError("Specify exactly one of input_ids and inputs_embeds.")
         h = self.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
-        passes = self.loop_num_passes
+        passes = self.loop_num_passes if loop_num_passes is None else _validate_passes(loop_num_passes)
+        backprop = (
+            self.loop_backprop_passes if loop_backprop_passes is None else _validate_backprop(loop_backprop_passes)
+        )
         if use_cache and cache is None:
             cache = DynamicCache(config=self.config)
         if cache is not None:
@@ -110,22 +128,19 @@ class LoopedGemmaTextModel(Gemma4UnifiedTextModel):
         for i in range(12):
             h = self.layers[i](h, cache=cache, **layer_args[self.config.layer_types[i]])
         anchor = h
-        message_b = message_c = None
+        previous = (None, None)
         for p in range(passes):
-            h = anchor
-            previous = (message_b, message_c)
-            message_b = message_c = None
             pass_cache = _CoreCacheView(cache, p) if p and cache is not None else cache
-            collect = p + 1 < passes
-            for i in range(12, 36):
-                h, delta = self.layers[i](
-                    h, *previous, collect_delta=collect, cache=pass_cache, **layer_args[self.config.layer_types[i]]
-                )
-                if collect:
-                    if i < 24:
-                        message_b = delta if message_b is None else message_b + delta
-                    else:
-                        message_c = delta if message_c is None else message_c + delta
+            # Keep the prefix graph alive via the fresh anchor in each tracked pass.
+            # The untracked prefix of the recurrence retains no intermediate activations.
+            grad_context = torch.no_grad() if backprop and p < passes - backprop else nullcontext()
+            with grad_context:
+                if self.loop_variant == "dory":
+                    h = anchor if p == 0 else dory_loop_input(anchor, h)
+                    for i in range(12, 36):
+                        h = self.layers[i](h, cache=pass_cache, **layer_args[self.config.layer_types[i]])
+                else:
+                    h, previous = self._inkling_pass(anchor, previous, p + 1 < passes, pass_cache, layer_args)
         for i in range(36, 48):
             h = self.layers[i](h, cache=cache, **layer_args[self.config.layer_types[i]])
         return Gemma4UnifiedTextModelOutputWithPast(
@@ -133,6 +148,20 @@ class LoopedGemmaTextModel(Gemma4UnifiedTextModel):
             cache=cache,
             shared_kv_states=shared if kwargs.get("return_shared_kv_states", False) else None,
         )
+
+    def _inkling_pass(self, anchor, previous, collect, cache, layer_args):
+        h = anchor
+        message_b = message_c = None
+        for i in range(12, 36):
+            h, delta = self.layers[i](
+                h, *previous, collect_delta=collect, cache=cache, **layer_args[self.config.layer_types[i]]
+            )
+            if collect:
+                if i < 24:
+                    message_b = delta if message_b is None else message_b + delta
+                else:
+                    message_c = delta if message_c is None else message_c + delta
+        return h, (message_b, message_c)
 
 
 class LoopedGemmaForConditionalGeneration(Gemma4UnifiedForConditionalGeneration):
@@ -146,18 +175,42 @@ class LoopedGemmaForConditionalGeneration(Gemma4UnifiedForConditionalGeneration)
         # Retain every stock parameter, module hook and buffer produced by the native constructor.
         # Change the dispatch only on this model's text decoder and its 24 core blocks.
         text.__class__ = LoopedGemmaTextModel
-        for block in text.layers[12:36]:
-            block.__class__ = LoopedGemmaDecoderLayer
-            for name in ("attention_reader", "mlp_reader"):
-                setattr(
-                    block,
-                    name,
-                    MessageReader(text.config.hidden_size, config.loop_gate_rank, text.config.rms_norm_eps),
-                )
+        variant = getattr(config, "loop_variant", "inkling")
+        if variant not in ("inkling", "dory"):
+            raise ValueError(f"Unknown loop_variant: {variant!r}")
+        config.loop_variant = text.loop_variant = variant
+        if variant == "inkling":
+            for block in text.layers[12:36]:
+                block.__class__ = LoopedGemmaDecoderLayer
+                for name in ("attention_reader", "mlp_reader"):
+                    setattr(
+                        block,
+                        name,
+                        MessageReader(text.config.hidden_size, config.loop_gate_rank, text.config.rms_norm_eps),
+                    )
         self.set_loop_passes(config.loop_num_passes)
+        self.set_loop_backprop_passes(getattr(config, "loop_backprop_passes", int(variant == "dory")))
 
     def set_loop_passes(self, passes):
-        if type(passes) is not int or passes not in (1, 2, 3):
-            raise ValueError("loop_num_passes must be 1, 2 or 3.")
-        self.config.loop_num_passes = passes
-        self.model.language_model.loop_num_passes = passes
+        self.config.loop_num_passes = self.model.language_model.loop_num_passes = _validate_passes(passes)
+
+    def set_loop_backprop_passes(self, passes):
+        self.config.loop_backprop_passes = self.model.language_model.loop_backprop_passes = _validate_backprop(passes)
+
+    def prepare_inputs_for_generation(
+        self,
+        input_ids,
+        use_cache=True,
+        is_first_iteration=False,
+        loop_num_passes=None,
+        loop_backprop_passes=None,
+        **kwargs,
+    ):
+        inputs = super().prepare_inputs_for_generation(
+            input_ids, use_cache=use_cache, is_first_iteration=is_first_iteration, **kwargs
+        )
+        if loop_num_passes is not None:
+            inputs["loop_num_passes"] = loop_num_passes
+        if loop_backprop_passes is not None:
+            inputs["loop_backprop_passes"] = loop_backprop_passes
+        return inputs

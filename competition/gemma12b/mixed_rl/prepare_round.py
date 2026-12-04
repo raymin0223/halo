@@ -9,7 +9,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from competition.gemma12b.mixed_rl.pool import ROOT, catalog
+from competition.gemma12b.mixed_rl.pool import ROOT, catalog, verify_group
 
 
 def prepare(task):
@@ -43,6 +43,8 @@ if __name__ == "__main__":
     manifest = json.loads(args.round.read_bytes())
     if release != manifest["release"]:
         raise ValueError("Cannot warm a round from a different catalog")
+    for group in manifest["groups"]:
+        verify_group(manifest, group)
     selected = {g["id"] for g in manifest["groups"] if g["domain"] == "software"}
     targets = [r for r in rows if r["id"] in selected and r["domain"] == "software"]
     if len(targets) != len(selected) or not targets:

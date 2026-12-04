@@ -1,0 +1,112 @@
+"""Bind the private difficulty sidecar to catalog tasks and allocate a depth per prompt."""
+
+import json
+from collections import Counter
+from dataclasses import dataclass
+from types import MappingProxyType
+
+from competition.gemma12b.mixed_rl.pool import BASE, canonical, digest
+
+LEVELS = {"easy": 1, "medium": 2, "hard": 3}
+VERSION = "difficulty-quota-6-2-2-v1"
+# One- and zero-based round counters both yield the target ratio in every five consecutive rounds.
+CYCLE = (1, 2, 1, 3, 1)
+
+
+def measurement_level(measurement):
+    """Bin exact integer outcomes; ungraded retained patches do not contribute to the denominator."""
+    denominators = [measurement[k] for k in ("attempts", "graded_retained_patches") if k in measurement]
+    successes = measurement.get("successes")
+    if len(denominators) != 1 or type(successes) is not int:
+        raise ValueError("Published difficulty requires integer successes and one graded attempt count")
+    attempts = denominators[0]
+    if type(attempts) is not int or attempts <= 0 or not 0 <= successes <= attempts:
+        raise ValueError("Invalid published success/attempt counts")
+    if 3 * successes <= attempts:
+        return "hard"
+    if 3 * successes >= 2 * attempts:
+        return "easy"
+    return "medium"
+
+
+@dataclass(frozen=True)
+class RouteLabels:
+    levels: MappingProxyType
+    sha256: str
+
+    @classmethod
+    def from_levels(cls, rows, levels_by_id):
+        """Use an explicit, content-addressed curriculum for a complete catalog."""
+        ids = {r["id"] for r in rows}
+        if len(ids) != len(rows) or levels_by_id.keys() != ids or any(v not in LEVELS for v in levels_by_id.values()):
+            raise ValueError("Difficulty mapping must label each catalog task exactly once as easy, medium or hard")
+        levels = dict(levels_by_id)
+        return cls(MappingProxyType(levels), digest(canonical(levels)))
+
+    @classmethod
+    def load(cls, rows, directory=None):
+        from competition.gemma12b.mixed_rl.difficulty import MODEL_REV, RUBRIC, known, statement  # noqa: PLC0415
+
+        directory = directory or BASE / "labels"
+        report = json.loads((directory / "summary.json").read_bytes())
+        data = (directory / "difficulty.jsonl").read_bytes()
+        rows_hash = digest(data)
+        ids = {row["id"]: row for row in rows}
+        if (
+            rows_hash != report["rows_sha256"]
+            or len(rows) != len(ids)
+            or report["rows"] != len(ids)
+            or report["total_tasks"] != len(ids)
+            or report["task_ids_sha256"] != digest(canonical(sorted(ids)))
+            or report["model_revision"] != MODEL_REV
+            or report["rubric_sha256"] != digest(RUBRIC.encode())
+        ):
+            raise ValueError("Difficulty sidecar checksum, task identity, model revision or completeness mismatch")
+        levels = {}
+        for line in data.splitlines():
+            rec = json.loads(line)
+            uid = rec["id"]
+            row = ids.get(uid)
+            if uid in levels or row is None or (row["domain"], row["source"]) != (rec["domain"], rec["source"]):
+                raise ValueError(f"Unexpected or duplicated difficulty identity: {uid}")
+            native = known(row)
+            if native is not None:
+                if any(rec.get(k) != v for k, v in native.items()):
+                    raise ValueError(f"Difficulty disagrees with source for {uid}")
+                if rec["origin"] == "published_measurement":
+                    level = measurement_level(rec["measurement"])
+                else:
+                    level = rec["level"]
+            else:
+                if (
+                    rec["origin"] != "model_estimate"
+                    or rec.get("revision") != MODEL_REV
+                    or rec.get("key") != digest(canonical([MODEL_REV, RUBRIC, statement(row)]))
+                ):
+                    raise ValueError(f"Difficulty estimate does not match current task statement: {uid}")
+                level = rec["level"]
+            if level not in LEVELS:
+                raise ValueError(f"Unknown difficulty level for {uid}: {level}")
+            levels[uid] = level
+        if levels.keys() != ids.keys():
+            raise ValueError("Incomplete difficulty sidecar")
+        return cls(MappingProxyType(levels), rows_hash)
+
+
+def quotas(step, size):
+    """Return the 1/2/3-pass capacities before rollout filtering for an independently resumable round."""
+    if step < 0 or size < 1:
+        raise ValueError("Invalid routing schedule position")
+    start = step * size
+    return Counter(CYCLE[i % len(CYCLE)] for i in range(start, start + size))
+
+
+def route_groups(groups, labels, identity, step):
+    """Rank within the already drawn problems; ties use a seeded, order-independent shuffle."""
+    slots = quotas(step, len(groups))
+    for g in groups:
+        g["difficulty"] = labels.levels[g["id"]]
+    ranked = sorted(groups, key=lambda g: (-LEVELS[g["difficulty"]], digest(canonical([identity, g["id"], "tie"]))))
+    depths = [d for d in (3, 2, 1) for _ in range(slots[d])]
+    for g, d in zip(ranked, depths, strict=True):
+        g["loop_num_passes"] = d
