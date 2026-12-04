@@ -218,7 +218,7 @@ def test_each_issue_keeps_one_guest_through_native_grading(tmp_path, local_round
 
 
 def test_patch_cache_uses_warm_socket_only_for_missing_distinct_diffs(tmp_path, monkeypatch):
-    task = {"id": "issue", "env": {"dataset_revision": "r"}}
+    task = {"id": "issue", "source": "swe_smith", "env": {"dataset_revision": "r"}}
     calls = []
 
     def run(uid, spec, timeout, *, guest_socket):
@@ -231,6 +231,7 @@ def test_patch_cache_uses_warm_socket_only_for_missing_distinct_diffs(tmp_path, 
 
     monkeypatch.setattr(patches, "run_worker", run)
     monkeypatch.setattr(patches, "BASE", tmp_path)
+    monkeypatch.setattr(patches, "asset_dir", lambda _: tmp_path)
     monkeypatch.setattr(patches, "grade", lambda _, data: data["raw"])
     diffs = ["fix", "", "fix"]
     assert patches.grade_patches(task, diffs, guest_socket="warm") == [1, 0, 1]
