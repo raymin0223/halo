@@ -180,7 +180,7 @@ def comparison(before, after):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, required=True)
-    parser.add_argument("--baseline", type=Path, default=PHASE.parent / "models/looped-gemma-4-12B-it")
+    parser.add_argument("--baseline", type=Path, default=PHASE.parent / "models/looped-gemma-4-12B-it-split-qkv")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--depths", nargs="+", type=int, choices=(1, 2, 3), default=[1, 2, 3])
     parser.add_argument(
@@ -206,6 +206,7 @@ def main():
     if len(set(args.depths)) != len(args.depths):
         parser.error("Depths must be unique")
     paths = {"step0": args.baseline.resolve(), "step20": args.checkpoint}
+    layouts = set()
     for path in paths.values():
         config = read(path / "config.json")
         if (
@@ -213,10 +214,13 @@ def main():
             or config.get("loop_variant", "inkling") != "inkling"
         ):
             raise ValueError(f"Expected a converted Inkling checkpoint at {path}")
+        layouts.add(config.get("loop_reader_layout", "shared"))
         index = read(path / "model.safetensors.index.json") if (path / "model.safetensors.index.json").exists() else {}
         for name in set(index.get("weight_map", {}).values()) or {"model.safetensors"}:
             if not (path / name).is_file():
                 raise FileNotFoundError(path / name)
+    if len(layouts) != 1:
+        raise ValueError("The paired checkpoints require the same Inkling reader layout")
     rows = panel()
     archived = {}
     for key, items in rows.items():
@@ -236,6 +240,8 @@ def main():
                 Path(__file__).resolve(),
                 HERE / "looped/vllm_serve.sh",
                 HERE / "looped/vllm_plugin/vllm_looped_gemma.py",
+                HERE / "looped/vllm_plugin/split_reader_kernels.py",
+                HERE / "looped/loop_readers.py",
                 HERE / "agents/support.py",
                 HERE / "agents/research.py",
                 HERE / "agents/run_app_react.py",

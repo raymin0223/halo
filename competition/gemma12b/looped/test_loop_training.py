@@ -7,7 +7,7 @@ from transformers import Gemma4UnifiedConfig, Gemma4UnifiedTextConfig
 from competition.gemma12b.looped.modeling_looped_gemma import LoopedGemmaForConditionalGeneration
 
 
-@pytest.fixture(params=["inkling", "dory"])
+@pytest.fixture(params=["inkling", "dory", "split_qkv"])
 def model(request):
     torch.manual_seed(42)
     text = Gemma4UnifiedTextConfig(
@@ -23,6 +23,7 @@ def model(request):
         sliding_window=4,
         layer_types=(["sliding_attention"] * 5 + ["full_attention"]) * 8,
         hidden_size_per_layer_input=0,
+        attention_k_eq_v=True,
         enable_moe_block=False,
     )
     cfg = Gemma4UnifiedConfig(
@@ -30,15 +31,21 @@ def model(request):
         vision_config=None,
         audio_config=None,
         loop_num_passes=3,
-        loop_variant=request.param,
+        loop_variant="inkling" if request.param == "split_qkv" else request.param,
+        loop_reader_layout="split_qkv" if request.param == "split_qkv" else "shared",
         loop_boundary="l2",
         loop_gate_rank=4,
     )
     net = LoopedGemmaForConditionalGeneration(cfg)
     # Open the gates so earlier Inkling messages have a measurable influence on the loss.
-    if request.param == "inkling":
+    if request.param != "dory":
         for block in net.model.language_model.layers[12:36]:
-            for reader in (block.attention_reader, block.mlp_reader):
+            if block.split_readers:
+                torch.nn.init.normal_(block.attention_readers.up_weight, std=0.05)
+                readers = (block.mlp_reader,)
+            else:
+                readers = (block.attention_reader, block.mlp_reader)
+            for reader in readers:
                 for head in (reader.gain, reader.forget):
                     torch.nn.init.normal_(head.weight, std=0.05)
     return net
@@ -154,3 +161,49 @@ def test_dory_normalizes_every_core_boundary(model):
     finally:
         for handle in handles:
             handle.remove()
+
+
+@pytest.mark.parametrize("model", ["split_qkv"], indirect=True)
+@pytest.mark.parametrize("index,streams", [(12, 3), (17, 2)])
+def test_split_inputs_are_routed_to_native_projections(model, index, streams):
+    layer = model.model.language_model.layers[index]
+    attention = layer.self_attn
+    assert layer.attention_readers.query.shape[0] == streams
+    assert (attention.v_proj is None) == (streams == 2)
+    u, b, c = torch.randn(3, 2, 4, model.config.text_config.hidden_size)
+    rope = model.model.language_model.rotary_emb(u, torch.arange(4)[None], attention.layer_type)
+    observed = {}
+    hooks = []
+    for key in ("q_proj", "k_proj", "v_proj"):
+        projection = getattr(attention, key)
+        if projection is not None:
+            hooks.append(
+                projection.register_forward_pre_hook(
+                    lambda _module, args, name=key: observed.update({name: args[0].detach()})
+                )
+            )
+    try:
+        expected = [layer.input_layernorm(stream).detach() for stream in layer.attention_readers(u, (b, c))]
+        output, _ = layer(u, b, c, position_embeddings=rope, attention_mask=None, shared_kv_states={})
+    finally:
+        for hook in hooks:
+            hook.remove()
+    for stream, key in enumerate(("q_proj", "k_proj", "v_proj")[:streams]):
+        torch.testing.assert_close(observed[key], expected[stream], rtol=0, atol=0)
+        if stream:
+            assert not torch.equal(observed[key], expected[0])
+    output.square().mean().backward()
+    for parameter in layer.attention_readers.parameters():
+        assert parameter.grad is not None and (parameter.grad.flatten(1).abs().amax(dim=1) > 0).all()
+
+
+@pytest.mark.parametrize("model", ["split_qkv"], indirect=True)
+def test_open_split_readers_survive_hf_save_reload(model, tmp_path):
+    tokens = torch.tensor([[2, 5, 17]])
+    model.eval().save_pretrained(tmp_path)
+    restored = LoopedGemmaForConditionalGeneration.from_pretrained(tmp_path).eval()
+    assert restored.config.loop_reader_layout == "split_qkv"
+    with torch.no_grad():
+        for depth in (1, 2, 3):
+            args = {"input_ids": tokens, "loop_num_passes": depth, "use_cache": False}
+            torch.testing.assert_close(restored(**args).logits, model(**args).logits, atol=0, rtol=0)

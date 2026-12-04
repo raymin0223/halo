@@ -2,7 +2,7 @@
 
 ## Inkling-style checkpoint
 
-This experiment converts the original multimodal `google/gemma-4-12B-it` at revision `43c9d014b231474fa7212dbb48a762566c2b255d`. The conversion verifies the pinned files in [sources.json](../sources.json), copies the original weight shard byte for byte, and writes the 47,738,880 reader parameters in a separate shard. The tokenizer and thinking chat template come from the same release.
+This experiment converts the original multimodal `google/gemma-4-12B-it` at revision `43c9d014b231474fa7212dbb48a762566c2b255d`. The conversion verifies the pinned files in [sources.json](../sources.json), copies the original weight shard byte for byte, and writes 91,499,520 reader parameters in a separate shard for the default split-QKV layout. The tokenizer and thinking chat template come from the same release.
 
 | Physical layers (one-based) | Visits | State |
 | --- | ---: | --- |
@@ -10,7 +10,9 @@ This experiment converts the original multimodal `google/gemma-4-12B-it` at revi
 | 13–24, 25–36 | 1, 2 or 3 | Each pass restarts from the anchor and reuses the same 24 layers. |
 | 37–48 | 1 | Consume the output of the last pass. |
 
-Each core block of 12 layers produces one message per token by summing its post-norm attention and feed-forward residual updates in FP32. From pass two onward, every core layer has two readers, one before the attention pre-norm and one before the MLP pre-norm. Each uses a learned query and a softmax over the preceding pass's two messages at the same token position. The sublayer's residual bypass retains its original input. This two-reader architecture adapts [Inkling 2 Mini](https://thinkingmachines.ai/news/inkling-2-mini/) to Gemma.
+Each core block of 12 layers produces one message per token by summing its post-norm attention and feed-forward residual updates in FP32. From pass two onward, the 20 sliding-attention layers each have independent Q, K, V and MLP readers. The four global-attention layers each have Q, shared KV and MLP readers. The global KV stream runs the original K projection once and feeds its raw output to the separate native K and V normalizations. The 92 readers share weights across visits to the same physical layer. Each learns a token-local query over the previous pass's two messages. The sublayer's residual bypass retains its original input. The earlier shared-attention layout has 48 readers and is available with `--reader-layout shared`. [Inkling 2 Mini](https://thinkingmachines.ai/news/inkling-2-mini/)
+
+The training path batches the attention reader projections over a stream dimension and retains autograd through all streams. The vLLM plugin batches the scoring, RMS normalization and controller operations on the B200. It uses the original packed QKV weights for pass one. In later sliding passes it computes Q from its stream and batches the equal-width K and V projections across their own input streams. Later global passes use one projection each for Q and KV. The MLP reader runs after the attention residual. The paged attention operator and its per-visit KV slots retain the native Gemma layout.
 
 For sublayer input `u` and the selected message mixture `m`, each reader computes:
 
@@ -29,18 +31,29 @@ Run from the Halo repository root with the experiment's Gemma-capable Transforme
 python competition/gemma12b/looped/convert.py
 export PYTHONPATH="$PWD:$PWD/competition/gemma12b${PYTHONPATH:+:$PYTHONPATH}"
 python competition/gemma12b/looped/verify.py \
-    private_record/models/gemma-4-12B-it private_record/models/looped-gemma-4-12B-it \
+    private_record/models/gemma-4-12B-it private_record/models/looped-gemma-4-12B-it-split-qkv \
     --output private_record/looped-parity.json
-python competition/gemma12b/looped/run_tau.py
+python competition/gemma12b/looped/run_tau.py --checkpoint private_record/models/looped-gemma-4-12B-it-split-qkv \
+    --output private_record/phase1/runs/looped-gemma12b-split-qkv-step0-tau
 ```
 
 Halo's `auto_load_model(path, trust_remote_code=True)` loads the custom multimodal model. Call `model.set_loop_passes(1)`, `(2)` or `(3)` before forward or generation. The saved default is three. Start each new depth with a fresh cache. A forward visits 48, 72 or 96 decoder layers and uses that many independent KV slots. The model retains 48 physical layers at every depth.
 
 The GPU verification compares full-vocabulary logits against stock Gemma for text and image prompts, including a cached prefill and three cached decode tokens. It counts actual layer calls, inspects each logical cache slot, and takes one in-memory optimizer step on the readers. The evaluation consumes the saved step-zero checkpoint.
 
-The τ² runner uses the local single-GPU BF16 vLLM plugin, with one candidate replica per depth and one frozen original 12B IT customer on a fourth GPU. Each depth receives the same airline (10), retail (19) and telecom (19) tasks, one scored trial each. The candidate uses thinking, temperature 1.0, top-p 0.95, top-k 64, a 262,144-token context and a 32,768-token generation cap per call. The customer uses greedy decoding and the existing confirmation instructions. Reports include task outcomes and the unweighted mean of the three domain success rates. The private output directory is `private_record/phase1/runs/looped-gemma12b-step0-tau/`.
+The τ² runner uses the local single-GPU BF16 vLLM plugin, with one candidate replica per depth and one frozen original 12B IT customer on a fourth GPU. Each depth receives the same airline (10), retail (19) and telecom (19) tasks, one scored trial each. The candidate uses thinking, temperature 1.0, top-p 0.95, top-k 64, a 262,144-token context and a 32,768-token generation cap per call. The customer uses greedy decoding and the existing confirmation instructions. Reports include task outcomes and the unweighted mean of the three domain success rates. The command above writes to `private_record/phase1/runs/looped-gemma12b-split-qkv-step0-tau/`. Historical shared-reader scores are under `private_record/phase1/runs/looped-gemma12b-step0-tau/`.
 
-## What the B200 verification measured
+## Split-reader B200 validation
+
+The BF16 Hugging Face model matched the original 12B IT logits exactly in 18 step-zero comparisons: one, two and three passes on text and image inputs, each with full forward, cached prefill and cached decode. A reader-only gradient probe opened all gain and forget heads on its first training step. The next backward produced gradients in every stream's query and down projection. Separate tests cover stream-specific projection inputs, tied global K/V, full backward, save and reload. The detailed HF results are in `private_record/phase1/jobs/looped-gemma12b/split-qkv-hf-parity.json`.
+
+On one B200, a 3-pass local BF16 vLLM 0.26.0 server completed 16 concurrent prompts with 64 greedy output tokens each. Both layouts used the same GPU, a 512-token test context, eager execution, one warmup request batch and three timed batches using the same prompts. Median aggregate generation throughput was 274.3 tokens/s for shared attention readers and 304.3 tokens/s for split readers. For a 16-token layer input, packed versus sequential split-reader and projection time was 0.236 versus 0.652 ms for sliding attention and 0.218 versus 0.441 ms for global attention. The two measurements cover different workloads. Long-context agent throughput and task scores require separate evaluation. End-to-end timings are in `private_record/phase1/jobs/split-qkv/{shared3-bench,split3-bench}.json`.
+
+One three-pass, reader-only AdamW update at LR 1e-6 on the full 12B model provided an early check of rollout and trainer probabilities. For 16 sampled vLLM actions on one prompt, HF replay gave a mean absolute log-probability difference of 0.0069 and a maximum of 0.0868. All 16 policy ratios were within the configured [0.80, 1.28] clipping range. The training launcher explicitly enables the full vocabulary. The measurement is in `private_record/phase1/jobs/split-qkv/early-replay.json`.
+
+Larger gates can amplify BF16 implementation differences across repeated passes. With strong synthetic perturbations to every reader, the three-pass vLLM and HF greedy continuations diverged, and the maximum forced-action log-probability difference reached 25.21. A sequential vLLM reader implementation also diverged from HF. On identical layer inputs the batched versus sequential readers and sliding K/V projections had relative RMS differences below 0.0003 in this probe. Compare rollout and trainer action probabilities again at trained checkpoints. The stress reports are in `private_record/phase1/jobs/split-qkv-serving/`.
+
+## Earlier shared-reader B200 verification
 
 The text and image prompts occupied 24 and 283 tokens. All 18 comparisons (three depths, two inputs, three forward modes) had a maximum absolute difference of zero against stock BF16 logits. In a separate reader-only, unclipped SGD probe on one next-token target (learning rate 2.5e-6), the gain-weight gradient norms ranged from 40.05 to 2,850.95 and the forget-weight norms from 2.50 to 41.74. Query and down-projection gradients were zero at initialization. On the second backward, all 48 query gradients and all 48 down-projection gradients were finite and nonzero. After the single update, the maximum absolute logit change was 0 at one pass, 38.25 at two and 39.625 at three. These are sensitivity measurements on one input. Training and evaluation metrics require their own runs.
 

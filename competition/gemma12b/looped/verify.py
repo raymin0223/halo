@@ -73,13 +73,38 @@ def max_abs(a, b):
     return (a.float() - b.float()).abs().max().item()
 
 
+def reader_grad_norms(readers, name):
+    """Return one gradient norm for each logical reader, including packed attention streams."""
+    norms = []
+    for reader in readers:
+        if hasattr(reader, "up_weight"):
+            if name in ("gain", "forget"):
+                grad = reader.up_weight.grad
+                assert grad is not None
+                grad = grad.chunk(2, dim=1)[int(name == "forget")]
+            else:
+                param = reader.query if name == "query" else reader.down_weight
+                grad = param.grad
+            assert grad is not None and torch.isfinite(grad).all()
+            norms.extend(grad.float().flatten(1).norm(dim=1).tolist())
+        else:
+            field = getattr(reader, name)
+            param = field if isinstance(field, torch.nn.Parameter) else field.weight
+            assert param.grad is not None and torch.isfinite(param.grad).all()
+            norms.append(param.grad.float().norm().item())
+    return norms
+
+
 def check_update(model, inputs, suffix, baseline):
     # Use an in-memory copy of the freshly loaded checkpoint. Only the reader weights receive an optimizer step.
     model.train().requires_grad_(False)
     readers = [
         reader
         for layer in model.model.language_model.layers[12:36]
-        for reader in (layer.attention_reader, layer.mlp_reader)
+        for reader in (
+            layer.attention_readers if hasattr(layer, "attention_readers") else layer.attention_reader,
+            layer.mlp_reader,
+        )
     ]
     for reader in readers:
         reader.requires_grad_(True)
@@ -92,12 +117,7 @@ def check_update(model, inputs, suffix, baseline):
     loss.backward()
     gradients = {}
     for name in ("gain", "forget", "down", "query"):
-        norms = []
-        for reader in readers:
-            field = getattr(reader, name)
-            p = field if isinstance(field, torch.nn.Parameter) else field.weight
-            assert p.grad is not None and p.grad.isfinite().all()
-            norms.append(p.grad.float().norm().item())
+        norms = reader_grad_norms(readers, name)
         if name in ("gain", "forget"):
             assert min(norms) > 0, (name, min(norms))
         else:
@@ -109,9 +129,7 @@ def check_update(model, inputs, suffix, baseline):
     F.cross_entropy(second.logits[:, -1].float(), suffix[:, 0]).backward()
     second_gradients = {}
     for name in ("down", "query"):
-        params_with_grads = [reader.down.weight if name == "down" else reader.query for reader in readers]
-        assert all(p.grad is not None and p.grad.isfinite().all() for p in params_with_grads)
-        norms = [p.grad.float().norm().item() for p in params_with_grads]
+        norms = reader_grad_norms(readers, name)
         assert min(norms) > 0, (name, min(norms))
         second_gradients[name] = {"min": min(norms), "max": max(norms)}
     optimizer.zero_grad(set_to_none=True)
@@ -246,6 +264,7 @@ def verify(base, converted):
         "max_abs_difference_vs_stock": results,
         "variant": "dory" if dory else "inkling",
         "loop_boundary": getattr(model.config, "loop_boundary", None),
+        "loop_reader_layout": getattr(model.config, "loop_reader_layout", "shared") if not dory else None,
         "backprop_probe" if dory else "update_probe": dory_backward_probe(model, cases["text"], suffix)
         if dory
         else check_update(model, cases["text"], suffix, expected["text"]),

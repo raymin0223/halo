@@ -60,3 +60,36 @@ class MessageReader(nn.Module):
             z = self.down(features)
             mixed = (1 - self.forget(z).tanh()) * u.float() + self.gain(z).tanh() * m
             return mixed.to(u.dtype)
+
+
+class PackedMessageReaders(nn.Module):
+    """Independent token-local message readers with a leading attention-stream axis."""
+
+    def __init__(self, hidden_size, streams, rank=64, eps=1e-6):
+        super().__init__()
+        self.eps = eps
+        self.query = nn.Parameter(torch.zeros(streams, hidden_size))
+        self.down_weight = nn.Parameter(torch.empty(streams, rank, 2 * hidden_size))
+        self.up_weight = nn.Parameter(torch.zeros(streams, 2 * hidden_size, rank))
+        self.up_bias = nn.Parameter(torch.zeros(streams, 2 * hidden_size))
+        with torch.no_grad():
+            for weight in self.down_weight.unbind():
+                nn.init.xavier_uniform_(weight)
+
+    def forward(self, u, messages):
+        streams, width = self.query.shape
+        with torch.autocast(device_type=u.device.type, enabled=False):
+            values = torch.stack(messages, dim=-2).reshape(-1, 2, width).float()
+            keys = F.rms_norm(values, (width,), eps=self.eps)
+            logits = F.linear(keys, self.query.float()).permute(2, 0, 1)
+            probs = (logits * width**-0.5).softmax(-1)
+            msg = probs[:, :, :1] * values[:, 0] + probs[:, :, 1:] * values[:, 1]
+            state = u.reshape(-1, width).float()
+            dest_norm = F.rms_norm(state, (width,), eps=self.eps).expand(streams, -1, -1)
+            msg_norm = F.rms_norm(msg, (width,), eps=self.eps)
+            pair = torch.cat((dest_norm, msg_norm), dim=-1)
+            hidden = torch.bmm(pair, self.down_weight.float().transpose(1, 2))
+            heads = torch.bmm(hidden, self.up_weight.float().transpose(1, 2)) + self.up_bias.float()[:, None]
+            gain, forget = heads.tanh().chunk(2, dim=-1)
+            result = (1 - forget) * state + gain * msg
+        return result.reshape(streams, *u.shape).to(u.dtype)

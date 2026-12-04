@@ -6,16 +6,20 @@ from copy import deepcopy
 import torch
 from transformers.cache_utils import DynamicCache, KVSharingDict
 from transformers.masking_utils import create_causal_mask, create_sliding_window_causal_mask
+from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.models.gemma4_unified.modeling_gemma4_unified import (
     Gemma4UnifiedForConditionalGeneration,
+    Gemma4UnifiedTextAttention,
     Gemma4UnifiedTextDecoderLayer,
     Gemma4UnifiedTextModel,
     Gemma4UnifiedTextModelOutputWithPast,
+    apply_rotary_pos_emb,
+    eager_attention_forward,
 )
 from transformers.utils.generic import merge_with_config_defaults
 from transformers.utils.output_capturing import capture_outputs
 
-from .loop_readers import MessageReader, dory_loop_input, dory_unit
+from .loop_readers import MessageReader, PackedMessageReaders, dory_loop_input, dory_unit
 
 
 def _validate_passes(passes):
@@ -52,12 +56,69 @@ def _prepare_cache(cache, config, passes):
         raise ValueError(f"Expected {required} KV slots for {passes} passes; start a fresh cache when changing depth.")
 
 
+class SplitInputAttention(Gemma4UnifiedTextAttention):
+    """Use Gemma's original projections and attention backend with per-stream reader inputs."""
+
+    def forward(
+        self,
+        hidden_states,
+        *,
+        split_inputs=False,
+        position_embeddings,
+        attention_mask,
+        shared_kv_states,
+        cache=None,
+        **kwargs,
+    ):
+        if not split_inputs:
+            return super().forward(
+                hidden_states, position_embeddings, attention_mask, shared_kv_states, cache=cache, **kwargs
+            )
+        # Global K and V share the raw K projection. Each input retains its native batch and token axes.
+        query_input, kv_input = hidden_states[0], hidden_states[1]
+        batch, length = query_input.shape[:2]
+        head_shape = (batch, length, -1, self.head_dim)
+        q = self.q_proj(query_input).view(head_shape)
+        k = self.k_proj(kv_input).view(head_shape)
+        v = self.v_proj(hidden_states[2]).view(head_shape) if self.is_sliding else k
+
+        cos, sin = position_embeddings
+        q = apply_rotary_pos_emb(self.q_norm(q), cos, sin, unsqueeze_dim=2).transpose(1, 2)
+        k = apply_rotary_pos_emb(self.k_norm(k), cos, sin, unsqueeze_dim=2).transpose(1, 2)
+        v = self.v_norm(v).transpose(1, 2)
+        if cache is not None:
+            k, v = cache.update(k, v, self.layer_idx, kwargs=kwargs)
+        if self.store_full_length_kv:
+            shared_kv_states[self.layer_type] = k, v
+        attention = ALL_ATTENTION_FUNCTIONS.get_interface(self.config._attn_implementation, eager_attention_forward)
+        context, weights = attention(
+            self,
+            q,
+            k,
+            v,
+            attention_mask,
+            dropout=self.attention_dropout if self.training else 0.0,
+            scaling=self.scaling,
+            sliding_window=self.sliding_window,
+            **kwargs,
+        )
+        return self.o_proj(context.reshape(batch, length, -1).contiguous()), weights
+
+
 class LoopedGemmaDecoderLayer(Gemma4UnifiedTextDecoderLayer):
     def forward(self, hidden_states, message_b=None, message_c=None, *, collect_delta=False, **kwargs):
-        attn_input = hidden_states
-        if message_b is not None:
-            attn_input = self.attention_reader(hidden_states, (message_b, message_c))
-        attention, _ = self.self_attn(hidden_states=self.input_layernorm(attn_input), **kwargs)
+        if self.split_readers and message_b is not None:
+            streams = self.attention_readers(hidden_states, (message_b, message_c))
+            # Stock BF16 decode normalizes one [batch, tokens, width] tensor. Folding streams
+            # into the row count can change the reduction kernel and its rounding at one token.
+            attn_input = tuple(self.input_layernorm(stream) for stream in streams.unbind(0))
+            kwargs["split_inputs"] = True
+        else:
+            state = (
+                hidden_states if message_b is None else self.attention_reader(hidden_states, (message_b, message_c))
+            )
+            attn_input = self.input_layernorm(state)
+        attention, _ = self.self_attn(hidden_states=attn_input, **kwargs)
         attention = self.post_attention_layernorm(attention)
         intermediate = hidden_states + attention
         mlp_input = intermediate
@@ -189,14 +250,23 @@ class LoopedGemmaForConditionalGeneration(Gemma4UnifiedForConditionalGeneration)
         text.unit_boundary = variant == "dory" and boundary == "l2"
         config.loop_variant = text.loop_variant = variant
         if variant == "inkling":
+            layout = getattr(config, "loop_reader_layout", "shared")
+            if layout not in ("shared", "split_qkv"):
+                raise ValueError(f"Unknown loop_reader_layout: {layout}")
+            reader_args = {"rank": config.loop_gate_rank, "eps": text.config.rms_norm_eps}
             for block in text.layers[12:36]:
                 block.__class__ = LoopedGemmaDecoderLayer
-                for name in ("attention_reader", "mlp_reader"):
-                    setattr(
-                        block,
-                        name,
-                        MessageReader(text.config.hidden_size, config.loop_gate_rank, text.config.rms_norm_eps),
-                    )
+                block.split_readers = layout == "split_qkv"
+                if block.split_readers:
+                    attention = block.self_attn
+                    if attention.is_sliding != (attention.v_proj is not None):
+                        raise ValueError("Split readers require separate sliding-window V and tied global K/V")
+                    attention.__class__ = SplitInputAttention
+                    streams = 3 if attention.is_sliding else 2
+                    block.attention_readers = PackedMessageReaders(text.config.hidden_size, streams, **reader_args)
+                else:
+                    block.attention_reader = MessageReader(text.config.hidden_size, **reader_args)
+                block.mlp_reader = MessageReader(text.config.hidden_size, **reader_args)
         self.set_loop_passes(config.loop_num_passes)
         self.set_loop_backprop_passes(getattr(config, "loop_backprop_passes", int(variant == "dory")))
 

@@ -44,6 +44,7 @@ if variant not in {"inkling", "dory"}:
 options = dict(architectures=config["architectures"], loop_variant=variant, loop_num_passes=int(sys.argv[2]))
 if variant == "inkling":
     options["loop_gate_rank"] = config["loop_gate_rank"]
+    options["loop_reader_layout"] = config.get("loop_reader_layout", "shared")
 else:
     options["loop_boundary"] = config.get("loop_boundary", "anchor_scale_v1")
 print(json.dumps(options))
@@ -52,7 +53,7 @@ PY
 served_names=("$2")
 generation_options=(--generation-config "$base" --override-generation-config '{"max_new_tokens":32768}')
 if [[ ${HALO_OPRD_ROLLOUT:-0} == 1 ]]; then
-    generation_options=(--generation-config vllm --override-generation-config '{"max_new_tokens":32768,"temperature":1.0,"top_p":1.0,"top_k":-1}' --logprobs-mode processed_logprobs)
+    generation_options=(--generation-config vllm --override-generation-config '{"max_new_tokens":32768,"temperature":1.0,"top_p":1.0,"top_k":-1,"suppress_tokens":[]}' --logprobs-mode processed_logprobs)
     alias=$("$runtime/bin/python" - "$checkpoint" "$5" <<'PYTHON'
 import sys
 from pathlib import Path

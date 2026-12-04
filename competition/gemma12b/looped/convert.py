@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import torch
-from loop_readers import MessageReader
+from loop_readers import MessageReader, PackedMessageReaders
 from safetensors import safe_open
 from safetensors.torch import save_file
 
@@ -18,16 +18,21 @@ BACKBONE = "model-00001-of-00002.safetensors"
 READERS = "model-00002-of-00002.safetensors"
 
 
-def _write_inkling_readers(stage, text, seed):
+def _write_inkling_readers(stage, text, seed, layout):
     with safe_open(stage / BACKBONE, "pt", device="cpu") as tensors:
         index = dict.fromkeys(tensors.keys(), BACKBONE)
     reader_weights = {}
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(seed)
         for i in range(12, 36):
-            for name in ("attention_reader", "mlp_reader"):
-                reader = MessageReader(text["hidden_size"], 64, text["rms_norm_eps"]).to(torch.bfloat16)
-                for key, tensor in reader.state_dict().items():
+            hidden, eps = text["hidden_size"], text["rms_norm_eps"]
+            if layout == "split_qkv":
+                streams = 3 if text["layer_types"][i] == "sliding_attention" else 2
+                attention = ("attention_readers", PackedMessageReaders(hidden, streams, rank=64, eps=eps))
+            else:
+                attention = ("attention_reader", MessageReader(hidden, 64, eps))
+            for name, reader in (attention, ("mlp_reader", MessageReader(hidden, 64, eps))):
+                for key, tensor in reader.to(torch.bfloat16).state_dict().items():
                     full_name = f"model.language_model.layers.{i}.{name}.{key}"
                     reader_weights[full_name] = tensor
                     index[full_name] = READERS
@@ -43,9 +48,15 @@ def _write_inkling_readers(stage, text, seed):
     )
 
 
-def convert(source, target, seed=42, variant="inkling"):
+def convert(source, target, seed=42, variant="inkling", reader_layout=None):
     if variant not in ("inkling", "dory"):
         raise ValueError(f"Unknown loop_variant: {variant!r}")
+    if variant == "inkling":
+        reader_layout = "split_qkv" if reader_layout is None else reader_layout
+        if reader_layout not in ("split_qkv", "shared"):
+            raise ValueError(f"Unknown Inkling reader layout: {reader_layout}")
+    elif reader_layout is not None:
+        raise ValueError("Only Inkling uses message readers")
     source, target = source.resolve(strict=True), target.resolve()
     if target.exists():
         raise FileExistsError(f"{target} already exists")
@@ -80,14 +91,14 @@ def convert(source, target, seed=42, variant="inkling"):
             auto_map={"AutoModelForImageTextToText": "modeling_looped_gemma.LoopedGemmaForConditionalGeneration"},
         )
         if variant == "inkling":
-            config.update(loop_gate_rank=64, loop_init_seed=seed)
+            config.update(loop_gate_rank=64, loop_init_seed=seed, loop_reader_layout=reader_layout)
         else:
             config["loop_boundary"] = "l2"
         (stage / "config.json").write_text(json.dumps(config, indent=2) + "\n")
         for module in ("modeling_looped_gemma.py", "loop_readers.py"):
             shutil.copyfile(HERE / module, stage / module)
         if variant == "inkling":
-            _write_inkling_readers(stage, text, seed)
+            _write_inkling_readers(stage, text, seed, reader_layout)
         stage.rename(target)
     return target
 
@@ -97,7 +108,10 @@ if __name__ == "__main__":
     cli.add_argument("--source", type=Path, default=MODELS / "gemma-4-12B-it")
     cli.add_argument("--output", type=Path)
     cli.add_argument("--variant", choices=["inkling", "dory"], default="inkling")
+    cli.add_argument("--reader-layout", choices=["split_qkv", "shared"], help="Inkling only, defaults to split_qkv")
     cli.add_argument("--seed", type=int, default=42)
     args = cli.parse_args()
     default_name = "looped-gemma-4-12B-it" if args.variant == "inkling" else "dory-gemma-4-12B-it"
-    convert(args.source, args.output or MODELS / default_name, args.seed, args.variant)
+    if args.variant == "inkling" and args.reader_layout != "shared":
+        default_name += "-split-qkv"
+    convert(args.source, args.output or MODELS / default_name, args.seed, args.variant, args.reader_layout)

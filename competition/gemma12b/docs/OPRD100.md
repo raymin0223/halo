@@ -4,7 +4,7 @@
 
 | Role | Local checkpoint under `private_record/models/` | Use |
 |---|---|---|
-| Student | `looped-gemma-4-12B-it` | Full-parameter fine-tuning from the zero-initialized Inkling conversion of Gemma 4 12B IT. Each trajectory uses the same 1/2/3-pass depth for generation and loss replay. |
+| Student | `looped-gemma-4-12B-it-split-qkv` | Full-parameter fine-tuning from the zero-initialized Inkling conversion of Gemma 4 12B IT. Each trajectory uses the same 1/2/3-pass depth for generation and loss replay. |
 | Teacher | `gemma-4-31B-it` | Frozen scores on the student's exact token prefixes. |
 | Teacher reference | `gemma-4-12B-it` | Frozen stock 12B IT throughout training. |
 
@@ -12,7 +12,7 @@ The direction measures the difference between the 31B IT and stock 12B IT distri
 
 The student tracks all executed recurrent passes (`loop_backprop_passes=0`). The prefix, shared core, suffix and active readers receive gradients through the executed path. One-pass groups bypass the message readers. Trainable parameters only receive a task gradient when used, and these rollout prefixes are text tokens.
 
-There are 48 readers, two for each of the 24 shared layers. The zero query gives equal weight to the B and C messages. The rank-64 down projection uses Xavier uniform initialization. Both gain and forget projections start with zero weights and biases, so each reader initially returns its input. A three-pass gradient probe on the converted 12B showed that the gain and forget projections receive gradients on the first backward, followed by the down projection and query after the gates have been updated.
+There are 92 readers. Each of the 20 sliding layers has Q, K, V and MLP readers. Each of the four global layers has Q, shared KV and MLP readers. Global K and V share their original pre-normalization projection. The zero query gives equal weight to the B and C messages. The rank-64 down projection uses Xavier uniform initialization. Both gain and forget projections start with zero weights and biases, so each reader initially returns its input. A three-pass gradient probe on the converted 12B showed that the gain and forget projections receive gradients on the first backward, followed by the down projection and query after the gates have been updated.
 
 ## Schedule
 
@@ -56,7 +56,7 @@ Run these commands from the repository root.
 ```bash
 py=private_record/.venv-b200/bin/python
 recipe=competition.gemma12b.mixed_rl.oprd100
-run=private_record/phase1/mixed-rl/inkling-oprd100
+run=private_record/phase1/mixed-rl/inkling-oprd100-split-qkv
 "$py" -m "$recipe" plan
 "$py" -m "$recipe" draw
 ```

@@ -12,11 +12,11 @@ from competition.gemma12b.mixed_rl.oprd_replay import policy_revision
 from competition.gemma12b.mixed_rl.pool import BASE, ROOT, actor_rows, atomic, canonical, catalog, draw
 
 MODELS = ROOT / "private_record/models"
-STUDENT = MODELS / "looped-gemma-4-12B-it"
+STUDENT = MODELS / "looped-gemma-4-12B-it-split-qkv"
 TEACHER = MODELS / "gemma-4-31B-it"
 REFERENCE = MODELS / "gemma-4-12B-it"
-RUN = BASE / "inkling-oprd100"
-RECIPE = "inkling-oprd100-31bit-minus-12bit-v1"
+RUN = BASE / "inkling-oprd100-split-qkv"
+RECIPE = "inkling-oprd100-split-qkv-31bit-minus-12bit-v1"
 UPDATES = 100
 ANNEAL = 45
 LR_WARMUP = 5
