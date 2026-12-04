@@ -1,6 +1,8 @@
 """Regression checks for overlapping SWE-smith pytest file lists."""
 
+from competition.gemma12b.mixed_rl import software_evidence
 from competition.gemma12b.mixed_rl.software_native import unique_pytest_files
+from competition.gemma12b.mixed_rl.software_reward import digest
 
 
 def test_shared_test_file_runs_once():
@@ -25,9 +27,6 @@ def test_custom_selector_is_preserved():
 
 
 def test_native_call_evidence_for_uninitialized_local():
-    from competition.gemma12b.mixed_rl import software_evidence
-    from competition.gemma12b.mixed_rl.software_reward import digest
-
     receipt = {
         "plugin_sha256": digest(software_evidence.PLUGIN.read_bytes()),
         "spec_sha256": "fixture",

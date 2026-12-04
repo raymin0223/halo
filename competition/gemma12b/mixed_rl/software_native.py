@@ -169,7 +169,9 @@ def run(iid, patch_path, output_path, *, control_run=False):
     try:
         with (
             patch.object(registry, "get_from_inst", return_value=profile),
-            patch.object(profile, "get_test_cmd", partial(unique_pytest_files, profile.get_test_cmd, profile.test_cmd)),
+            patch.object(
+                profile, "get_test_cmd", partial(unique_pytest_files, profile.get_test_cmd, profile.test_cmd)
+            ),
             patch.object(ContainerCollection, "create", create),
             patch.object(Container, "start", start),
             patch.object(utils, "cleanup_container", capture),
