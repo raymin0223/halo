@@ -21,10 +21,14 @@ def checked(task, patch, data):
     return grade(task, record)
 
 
-def run_worker(uid, jobs, timeout):
+def run_worker(uid, jobs, timeout, guest_socket=None):
+    cmd = ["bash", str(WORKER)]
+    if guest_socket is not None:
+        cmd += ["--reuse-guest", str(guest_socket)]
+    cmd += ["--instance", uid, "--batch", str(jobs)]
     with jobs.with_name("worker.log").open("wb") as log:
         proc = subprocess.Popen(
-            ["bash", str(WORKER), "--instance", uid, "--batch", str(jobs)],
+            cmd,
             cwd=ROOT,
             stdout=log,
             stderr=log,
@@ -42,7 +46,7 @@ def run_worker(uid, jobs, timeout):
             raise
 
 
-def grade_patches(task, patches):
+def grade_patches(task, patches, *, guest_socket=None):
     """Return aligned raw rewards. An incomplete batch invalidates its on-policy group."""
     if not patches:
         return []
@@ -69,7 +73,7 @@ def grade_patches(task, patches):
         if jobs:
             spec = work / "jobs.jsonl"
             spec.write_text("".join(json.dumps(job) + "\n" for job in jobs))
-            status = run_worker(uid, spec, timeout=900 + 600 * len(jobs))
+            status = run_worker(uid, spec, timeout=900 + 600 * len(jobs), guest_socket=guest_socket)
             for job in jobs:
                 receipt = Path(job["receipt"])
                 if receipt.is_file():

@@ -26,7 +26,7 @@ HERE = Path(__file__).resolve().parents[1]
 FIRST_PORT = 19380
 
 
-def collect_one(folder, manifest, group, draw, task, student, customer, control=None):
+def collect_one(folder, manifest, group, draw, task, student, customer, control=None, guest=None):
     from competition.gemma12b.mixed_rl.support import run_support
     from competition.gemma12b.mixed_rl.tool_rollout import run_tool_domain
 
@@ -46,7 +46,7 @@ def collect_one(folder, manifest, group, draw, task, student, customer, control=
     if task["domain"] == "software":
         from competition.gemma12b.mixed_rl.software_rollout import run_software
 
-        evidence = run_software(task, student, draw["seed"], attempt)
+        evidence = run_software(task, student, draw["seed"], attempt, guest=guest)
     elif task["domain"] == "support":
         evidence = run_support(task, student, customer, draw["seed"], logprobs_mode="processed_logprobs")
     else:
@@ -60,6 +60,7 @@ def collect_one(folder, manifest, group, draw, task, student, customer, control=
 def collect(folder, manifest, tasks, student, customer, controls, *, workers):
     # Independent domain queues keep slow guest preparation out of the other three GPU workloads.
     from competition.gemma12b.mixed_rl.patches import grade_patches
+    from competition.gemma12b.mixed_rl.software_rollout import IssueGuest
 
     outputs = []
     valid = Counter()
@@ -67,6 +68,9 @@ def collect(folder, manifest, tasks, student, customer, controls, *, workers):
     completed = defaultdict(list)
     started = monotonic()
     with ExitStack() as stack:
+        guests = {g["id"]: IssueGuest(g["id"]) for g in manifest["groups"] if g["domain"] == "software"}
+        for guest in guests.values():
+            stack.callback(guest.close)
         queues = {d: stack.enter_context(ThreadPoolExecutor(n)) for d, n in workers.items()}
 
         graders = stack.enter_context(ThreadPoolExecutor(4))
@@ -83,7 +87,15 @@ def collect(folder, manifest, tasks, student, customer, controls, *, workers):
                 student[group["loop_num_passes"]],
                 customer,
                 controls.get(group["id"]),
+                guests.get(group["id"]),
             )
+
+        def warm_patch_cache(task, patches):
+            guest = guests[task["id"]]
+            try:
+                grade_patches(task, patches, guest_socket=guest.socket)
+            finally:
+                guest.close()
 
         running = {}
         for group in manifest["groups"]:
@@ -124,7 +136,7 @@ def collect(folder, manifest, tasks, student, customer, controls, *, workers):
                     peers.append(path)
                     if len(peers) == len(group["rollouts"]):
                         patches = [json.loads(p.read_bytes())["evidence"]["patch"] for p in peers]
-                        warming.append(graders.submit(grade_patches, tasks[group["id"]], patches))
+                        warming.append(graders.submit(warm_patch_cache, tasks[group["id"]], patches))
                 print(
                     f"round {manifest['step']} receipts {len(outputs)}/{len(running)} "
                     f"{group['domain']} depth={group['loop_num_passes']} elapsed={monotonic() - started:.0f}s",

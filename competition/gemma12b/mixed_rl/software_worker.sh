@@ -14,6 +14,34 @@ if [[ -z ${HALO_SWE_LAUNCH_COPY:-} ]]; then
 fi
 vm=$root/private_record/phase1/swe-vm
 fixture=$root/private_record/phase1/jobs/smith-prettytable-grader-20261204
+run_native() (
+    local cwd=$1 socket=$2 module=$3
+    shift 3
+    local py=$root/private_record/.venv-swe/bin/python
+    cd "$cwd"
+    env -i PATH="$fixture/bin:/usr/local/bin:/usr/bin:/bin" LC_ALL=C.UTF-8 USER=osi_lab \
+        PYTHONPATH="$root:$fixture/SWE-smith-9b74ac08118a85c39c356802f7961893af73e07f" PYTHONDONTWRITEBYTECODE=1 \
+        SMITH_TRAIN_PYTHON="$py" DOCKER_HOST="unix://$socket" \
+        "$py" -m "competition.gemma12b.mixed_rl.$module" "$@"
+)
+if [[ ${1:-} == --reuse-guest ]]; then
+    if [[ $# != 6 || $3 != --instance || $5 != --batch || ! $2 =~ ^/tmp/halo-swe-[[:alnum:]_]{8}/docker\.sock$ ]]; then
+        echo 'Expected a local guest socket, issue and patch batch.' >&2
+        exit 2
+    fi
+    socket=$2
+    guest_dir=${socket%/*}
+    if [[ ! -S $socket || ! -f $guest_dir/instance || $(<"$guest_dir/instance") != "$4" ]]; then
+        echo 'Missing live socket for this SWE issue.' >&2
+        exit 75
+    fi
+    # Native harnesses write per-issue logs relative to cwd. Each batch gets a fresh directory.
+    scratch=$(mktemp -d "$guest_dir/grade-XXXXXXXX")
+    trap 'rm -rf "$scratch"' EXIT
+    shift 2
+    run_native "$scratch" "$socket" software_batch "$@"
+    exit 0
+fi
 q=$vm/qemu-root
 module=software_native
 image_tar=$fixture/prettytable.tar
@@ -125,17 +153,13 @@ fi
 ssh -fNT -M -S "$work/ssh.sock" "${ssh_opts[@]}" -o ExitOnForwardFailure=yes \
     -L "$work/docker.sock:/var/run/docker.sock" evaluator@127.0.0.1 8>&- 9>&-
 if [[ -n ${actor_ready:-} ]]; then
+    printf '%s\n' "$instance" > "$work/instance"
     printf '%s\n' "$work/docker.sock" > "$actor_ready.tmp"
     mv "$actor_ready.tmp" "$actor_ready"
     # The owner holds stdin open until the last independent rollout container is gone.
     read -r _ || true
     exit 0
 fi
-py=$root/private_record/.venv-swe/bin/python
 # Arguments are absolute paths because native harness logs are isolated per guest invocation.
 if [[ ${batch:-false} == true ]]; then module=software_batch; fi
-cd "$work"
-env -i PATH="$fixture/bin:/usr/local/bin:/usr/bin:/bin" LC_ALL=C.UTF-8 USER=osi_lab \
-    PYTHONPATH="$root:$fixture/SWE-smith-9b74ac08118a85c39c356802f7961893af73e07f" PYTHONDONTWRITEBYTECODE=1 \
-    SMITH_TRAIN_PYTHON="$py" DOCKER_HOST="unix://$work/docker.sock" \
-    "$py" -m "competition.gemma12b.mixed_rl.$module" "$@"
+run_native "$work" "$work/docker.sock" "$module" "$@"

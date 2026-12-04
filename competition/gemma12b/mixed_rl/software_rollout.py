@@ -6,7 +6,7 @@ import json
 import subprocess
 import tarfile
 import time
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryFile
@@ -67,14 +67,38 @@ def shared_guest(instance, directory):
             process.wait()
 
 
-def run_software(row, student, seed, episode_dir):
+class IssueGuest:
+    """Hold one lazily acquired grading socket through all actor containers and final scoring."""
+
+    def __init__(self, instance):
+        self.instance = instance
+        self.socket = None
+        self._stack = ExitStack()
+        self._lock = Lock()
+
+    def acquire(self, directory):
+        with self._lock:
+            if self.socket is None:
+                self.socket = self._stack.enter_context(shared_guest(self.instance, directory))
+            return self.socket
+
+    def close(self):
+        with self._lock:
+            self._stack.close()
+            self.socket = None
+
+
+def run_software(row, student, seed, episode_dir, *, guest=None):
     """Collect one independently seeded trajectory via the dedicated OpenHands runtime."""
     directory = Path(episode_dir).resolve()
     directory.mkdir(parents=True, exist_ok=True)
     request = directory / "actor-request.json"
     with request.open("x") as out:
         json.dump({"row": row, "student": student, "seed": seed}, out)
-    with shared_guest(row["id"], directory) as socket, (directory / "actor.log").open("xb") as log:
+    if guest is not None and guest.instance != row["id"]:
+        raise ValueError("Guest belongs to another SWE issue")
+    lease = nullcontext(guest.acquire(directory)) if guest is not None else shared_guest(row["id"], directory)
+    with lease as socket, (directory / "actor.log").open("xb") as log:
         subprocess.run(
             [str(RUNTIME), "-m", "competition.gemma12b.mixed_rl.software_rollout", str(request), socket],
             cwd=ROOT,

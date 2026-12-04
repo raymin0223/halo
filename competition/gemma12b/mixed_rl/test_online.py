@@ -1,14 +1,20 @@
 """Verify local round collection with deterministic fake actors and failed fixture futures."""
 
 import json
+import os
+import socket
+import subprocess
 import sys
 from collections import Counter
 from concurrent.futures import Future
+from contextlib import contextmanager
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import pytest
 
-from competition.gemma12b.mixed_rl import online, oprd100, patches, tool_rollout
+from competition.gemma12b.mixed_rl import online, oprd100, patches, software_rollout, tool_rollout
 from competition.gemma12b.mixed_rl.pool import DOMAINS, draw
 from competition.gemma12b.mixed_rl.routing import RouteLabels
 
@@ -27,14 +33,24 @@ def local_round(monkeypatch):
     def tool(task, student, seed, path):
         return sample(task, student, seed)
 
+    def software(task, student, seed, path, *, guest=None):
+        if guest is not None:
+            guest.acquire(path)
+        return sample(task, student, seed)
+
+    @contextmanager
+    def simulated_guest(uid, directory):
+        yield f"socket-{uid}"
+
     def support(task, student, customer, seed, *, logprobs_mode):
         return sample(task, student, seed)
 
     prefix = "competition.gemma12b.mixed_rl."
-    monkeypatch.setitem(sys.modules, prefix + "software_rollout", SimpleNamespace(run_software=tool))
+    monkeypatch.setattr(software_rollout, "run_software", software)
+    monkeypatch.setattr(software_rollout, "shared_guest", simulated_guest)
     monkeypatch.setitem(sys.modules, prefix + "support", SimpleNamespace(run_support=support))
     monkeypatch.setattr(tool_rollout, "run_tool_domain", tool)
-    monkeypatch.setattr(patches, "grade_patches", lambda _, batch: [0] * len(batch))
+    monkeypatch.setattr(patches, "grade_patches", lambda _, batch, **kwargs: [0] * len(batch))
     students = {depth: (f"policy-p{depth}", "local") for depth in (1, 2, 3)}
     return manifest, tasks, calls, students
 
@@ -166,3 +182,94 @@ def test_cached_outage_is_archived_and_same_receipts_are_regraded(tmp_path, monk
         "competition.gemma12b.mixed_rl.rewards",
         "competition.gemma12b.mixed_rl.oprd100",
     ]
+
+
+def test_each_issue_keeps_one_guest_through_native_grading(tmp_path, local_round, monkeypatch):
+    active, closes, grades = {}, [], []
+
+    @contextmanager
+    def guest(uid, directory):
+        assert uid not in active
+        active[uid] = f"socket-{uid}"
+        try:
+            yield active[uid]
+        finally:
+            del active[uid]
+            closes.append(uid)
+
+    def grade(task, samples, *, guest_socket):
+        uid = task["id"]
+        grades.append((uid, guest_socket, active.get(uid), len(samples)))
+        return [1, 1]
+
+    monkeypatch.setattr(software_rollout, "shared_guest", guest)
+    monkeypatch.setattr(patches, "grade_patches", grade)
+    collect(tmp_path, local_round, set())
+    assert sorted(grades) == [(f"software-{i}", f"socket-software-{i}", f"socket-software-{i}", 2) for i in range(2)]
+    assert sorted(closes) == ["software-0", "software-1"] and not active
+    grades.clear()
+    collect(tmp_path, local_round, set())
+    assert sorted(grades) == [(f"software-{i}", None, None, 2) for i in range(2)]
+    assert len(closes) == 2 and not active
+
+
+def test_patch_cache_uses_warm_socket_only_for_missing_distinct_diffs(tmp_path, monkeypatch):
+    task = {"id": "issue", "env": {"dataset_revision": "r"}}
+    calls = []
+
+    def run(uid, spec, timeout, *, guest_socket):
+        jobs = [json.loads(line) for line in spec.read_text().splitlines()]
+        calls.append((uid, len(jobs), timeout, guest_socket))
+        for job in jobs:
+            diff = Path(job["patch"]).read_text()
+            Path(job["receipt"]).write_text(json.dumps({"patch": diff, "raw": int(bool(diff))}))
+        return 0
+
+    monkeypatch.setattr(patches, "run_worker", run)
+    monkeypatch.setattr(patches, "BASE", tmp_path)
+    monkeypatch.setattr(patches, "grade", lambda _, data: data["raw"])
+    diffs = ["fix", "", "fix"]
+    assert patches.grade_patches(task, diffs, guest_socket="warm") == [1, 0, 1]
+    assert patches.grade_patches(task, diffs) == [1, 0, 1]
+    assert calls == [("issue", 2, 2100, "warm")]
+
+
+def test_socket_handoff_checks_issue_and_runs_the_native_batch_in_a_clean_cwd(tmp_path):
+    # Only the harness Python is stubbed; execute the real shell launcher/socket guards.
+    launcher = Path(software_rollout.WORKER)
+    runner = tmp_path / "private_record/.venv-swe/bin/python"
+    runner.parent.mkdir(parents=True)
+    report = tmp_path / "observed.json"
+    runner.symlink_to(sys.executable)
+    batch = tmp_path / "competition/gemma12b/mixed_rl/software_batch.py"
+    batch.parent.mkdir(parents=True)
+    batch.write_text(
+        "import json, os, sys\n"
+        f"with open({str(report)!r}, 'w') as f: json.dump([sys.orig_argv[1:], os.getcwd(), dict(os.environ)], f)\n"
+    )
+    env = {**os.environ, "HALO_SWE_CHECKOUT": str(tmp_path), "UNRELATED_ROLLOUT_TOKEN": "dummy"}
+    with TemporaryDirectory(dir="/tmp", prefix="halo-swe-") as name, socket.socket(socket.AF_UNIX) as sock:
+        # tempfile can include underscores but production mktemp generates only alnum.
+        directory = Path(name)
+        path = directory / "docker.sock"
+        sock.bind(str(path))
+        (directory / "instance").write_text("correct-issue\n")
+        args = [
+            "bash",
+            str(launcher),
+            "--reuse-guest",
+            str(path),
+            "--instance",
+            "incorrect",
+            "--batch",
+            str(tmp_path / "jobs.jsonl"),
+        ]
+        assert subprocess.run(args, env=env, capture_output=True).returncode != 0
+        assert not report.exists()
+        args[-3] = "correct-issue"
+        subprocess.run(args, env=env, check=True, capture_output=True)
+        arguments, cwd, clean_env = json.loads(report.read_text())
+        assert arguments == ["-m", "competition.gemma12b.mixed_rl.software_batch", *args[-4:]]
+        assert clean_env["DOCKER_HOST"] == "unix://" + str(path) and clean_env["SMITH_TRAIN_PYTHON"] == str(runner)
+        assert "UNRELATED_ROLLOUT_TOKEN" not in clean_env
+        assert Path(cwd).parent == directory and not Path(cwd).exists()
