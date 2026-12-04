@@ -77,7 +77,11 @@ For selected environments use `bash "$RUN" agent-eval --name base --domains supp
 
 Each pilot example contains a single supervised assistant turn. Earlier agent messages and tool observations stay in the prompt. Android examples use official train episode IDs and omit step instructions. The training subset contains 16 Android screenshots. The mixed dataset embeds image bytes so paths remain valid inside a container.
 
-## Three-epoch common SFT run
+## Selected data for the next SFT
+
+Use `private_record/phase1/sft-thought-only` as the Halo dataset for the next SFT. Its train split contains 3,131 conversations and 16,798 selected assistant turns with nonempty native reasoning. Customer support contributes 1,531 conversations, research 960 and app use 640. The software domain has zero qualifying conversations. The 16 original holdout rows remain in the test split. To reproduce the filter from the archived 6,400-row dataset, run `bash competition/gemma12b/b200.sh prepare-thought-sft`. The output includes per-row provenance and source counts.
+
+## Archived three-epoch common SFT run
 
 The next experiment uses the final SFT checkpoint if its paired development results support proceeding. The SWE specialist runbook records the 8×8 sampling plan, binary reward, failure-first test order and CPU grading budget. [SWE specialist RL](docs/SWE-RL.md)
 
