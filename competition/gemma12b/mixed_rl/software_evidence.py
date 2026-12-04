@@ -11,6 +11,7 @@ PLUGIN = Path(__file__).with_name("software_pytest_evidence.py")
 BUG_EXCEPTIONS = {
     "AssertionError",
     "TypeError",
+    "UnboundLocalError",
     "ValueError",
     "KeyError",
     "IndexError",
