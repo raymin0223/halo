@@ -372,3 +372,14 @@ The run starts from the original Gemma 4 12B IT weights and uses 18,590 decision
 ### Resumable checkpoints and the step-200 decision
 
 The participant stopped the original final-only run after 44 completed updates and restarted from the original IT weights. The replacement uses the same data, sampler, seed, four B200s, batch size, 20-step warmup and constant 2.5e-6 learning rate. The first training process has a hard cap of 200 optimizer updates. It writes the policy weights, all four optimizer shards, scheduler, trainer state and rank RNG states to `checkpoints-native-app6k-resumable/checkpoint-200` under the phase directory. After the process exits, `quick_checkpoint_eval.py 200` checks checkpoint completeness and scores the fixed 26 items. The workflow holds at that point for the continuation decision. Resumed training uses `--resume_from_checkpoint` with the full checkpoint. Logs and paired evaluation scores are under `private_record/phase1/jobs/sft-native-app6k-resumable/`.
+
+The restarted run stopped at optimizer update 200 after 1 h 48 min 39 s of training including the step-200 save. Mean training loss was 1.286 across updates 1–10 and 0.638 across updates 191–200. The checkpoint integrity check found the weights, four optimizer shards, optimizer metadata, scheduler, trainer state and four RNG states. The quick evaluation finished at 16:47 KST on December 4. Each of the 26 candidate responses included nonempty parsed reasoning and a nonempty visible answer, with a normal stop and no output cap.
+
+| Frozen quick panel | Original IT | Previous SFT (step 600) | Thinking-aligned SFT (step 200) |
+| --- | ---: | ---: | ---: |
+| AIME | 4/4 | 0/4 | 4/4 |
+| MMLU-Pro | 11/14 | 5/14 | 12/14 |
+| ScreenSpot | 7/8 | 0/8 | 4/8 |
+| Total | 22/26 | 5/26 | 20/26 |
+
+Training remains stopped at step 200 under the participant's performance gate. The two-answer deficit on this sampled panel comprises three fewer ScreenSpot hits and one additional MMLU-Pro answer relative to the base. All four GPUs were released after evaluation. The paired counts are in `private_record/phase1/jobs/sft-native-app6k-resumable/quick-comparison-200.json`. Item-level predictions and reasoning are archived under `private_record/phase1/runs/sft-native-app6k-resumable-step200-quick.responses/`.
