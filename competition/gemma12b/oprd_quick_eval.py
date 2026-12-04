@@ -1,4 +1,4 @@
-"""Compare two local Inkling checkpoints at matched depths on 14 frozen development tasks."""
+"""Compare two local Inkling checkpoints at matched depths with four paired trials on 14 frozen development tasks."""
 
 # ruff: noqa: PLC0415, T201
 # Each benchmark has a separate pinned interpreter. Only load its harness in that worker.
@@ -18,6 +18,7 @@ PHASE = HERE.parents[1] / "private_record/phase1"
 PILOT = ["df61dc5_3", "396c5a2_1", "3ab5b8b_3", "383cbac_2"]
 COMPARE_SHA = "477961ec4999bd9f2a78907cefd352131097e395399e1debd22cfba811d7a727"
 DOMAINS = ("support", "research", "app")
+TRIAL_SEEDS = (42, 43, 44, 45)
 
 
 def read(path):
@@ -51,11 +52,11 @@ def worker(args):
     if key == "support":
         import support
 
-        support.run(args, panel=rows)
+        support.run(args, panel=rows, seed=args.seed)
     elif key == "research":
         import research
 
-        asyncio.run(research.run(args.output, args.model, args.base_url, args.workers, panel=rows))
+        asyncio.run(research.run(args.output, args.model, args.base_url, args.workers, panel=rows, seed=args.seed))
     else:
         import run_app_react
 
@@ -63,7 +64,7 @@ def worker(args):
             raise ValueError("AppWorld pilot changed")
         args.stage = "pilot"
         args.weights = os.environ["HALO_EVAL_CHECKPOINT_SHA256"]
-        run_app_react.run(args)
+        run_app_react.run(args, seed=args.seed)
 
 
 def run_depth(checkpoint, weights, depth, folder):
@@ -74,7 +75,9 @@ def run_depth(checkpoint, weights, depth, folder):
     started = time.monotonic()
     scores_path = folder / "scores.json"
     if scores_path.exists():
-        return read(scores_path)
+        cached = read(scores_path)
+        validate_trials(cached)
+        return cached
     folder.mkdir(parents=True, exist_ok=True)
     alias = f"gemma-{weights[:16]}-p{depth}"
     port = 18761 + depth
@@ -94,8 +97,9 @@ def run_depth(checkpoint, weights, depth, folder):
             if architecture.encode() not in stream.read():
                 raise ValueError(f"Serving engine did not confirm depth {depth}")
 
-        def run_domain(key):
-            out = folder / key
+        def run_trial(key, seed):
+            out = folder / f"seed-{seed}" / key
+            out.mkdir(parents=True, exist_ok=True)
             env = {
                 **os.environ,
                 "PYTHONPATH": os.pathsep.join([str(AGENTS), str(HERE), os.getenv("PYTHONPATH", "")]),
@@ -108,6 +112,8 @@ def run_depth(checkpoint, weights, depth, folder):
                 __file__,
                 "--worker",
                 key,
+                "--seed",
+                str(seed),
                 "--checkpoint",
                 str(checkpoint),
                 "--output",
@@ -117,36 +123,56 @@ def run_depth(checkpoint, weights, depth, folder):
                 "--base-url",
                 url,
             ]
-            with (folder / f"{key}.log").open("ab") as handle:
+            with (out / "worker.log").open("ab") as handle:
                 subprocess.run(command, env=env, check=True, stdout=handle, stderr=subprocess.STDOUT)
             return read(out / ("pilot-scores.json" if key == "app" else "scores.json"))["scores"]
 
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            scores = dict(zip(DOMAINS, pool.map(run_domain, DOMAINS), strict=True))
-    validate_scores(scores)
+        def run_domain(key):
+            return {str(seed): run_trial(key, seed) for seed in TRIAL_SEEDS}
+
+        with ThreadPoolExecutor(max_workers=len(DOMAINS)) as pool:
+            domains = dict(zip(DOMAINS, pool.map(run_domain, DOMAINS), strict=True))
+    scores = {str(seed): {key: domains[key][str(seed)] for key in DOMAINS} for seed in TRIAL_SEEDS}
+    validate_trials(scores)
     save(folder / "timing.json", {"elapsed_seconds_this_invocation": time.monotonic() - started})
     save(scores_path, scores)
     return scores
 
 
 def validate_scores(scores):
+    if set(scores) != set(DOMAINS):
+        raise ValueError("Expected all three evaluation domains")
     for key, rows in panel().items():
         if set(scores[key]) != {r["id"] for r in rows} or any(x not in (0, 1) for x in scores[key].values()):
             raise ValueError(f"Invalid or incomplete official rewards for {key}")
 
 
+def validate_trials(trials):
+    if set(trials) != {str(s) for s in TRIAL_SEEDS}:
+        raise ValueError("Expected four complete, distinct evaluation seeds")
+    for scores in trials.values():
+        validate_scores(scores)
+
+
 def comparison(before, after):
-    validate_scores(before)
-    validate_scores(after)
+    validate_trials(before)
+    validate_trials(after)
     result = {}
-    for key, prior in before.items():
-        current = after[key]
+    for key, rows in panel().items():
+        task_means = {}
+        for row in rows:
+            uid = row["id"]
+            prior = sum(scores[key][uid] for scores in before.values()) / len(TRIAL_SEEDS)
+            current = sum(scores[key][uid] for scores in after.values()) / len(TRIAL_SEEDS)
+            task_means[uid] = {"step0": prior, "step20": current, "delta": current - prior}
         result[key] = {
-            "total": len(prior),
-            "step0": sum(prior.values()),
-            "step20": sum(current.values()),
-            "gained": [i for i in prior if current[i] > prior[i]],
-            "lost": [i for i in prior if current[i] < prior[i]],
+            "tasks": len(rows),
+            "trials_per_checkpoint": len(rows) * len(TRIAL_SEEDS),
+            "mean_at_4": {
+                label: sum(pair[label] for pair in task_means.values()) / len(rows)
+                for label in ("step0", "step20", "delta")
+            },
+            "per_task_mean_at_4": task_means,
         }
     return result
 
@@ -161,12 +187,15 @@ def main():
         "--preflight", action="store_true", help="verify available inputs without starting model servers"
     )
     parser.add_argument("--worker", choices=DOMAINS, help=argparse.SUPPRESS)
+    parser.add_argument("--seed", type=int, choices=TRIAL_SEEDS, help=argparse.SUPPRESS)
     parser.add_argument("--model", help=argparse.SUPPRESS)
     parser.add_argument("--base-url", help=argparse.SUPPRESS)
     args = parser.parse_args()
     args.checkpoint = args.checkpoint.resolve()
     args.output = args.output.resolve()
     if args.worker:
+        if args.seed is None:
+            parser.error("Each evaluation worker requires a trial seed")
         worker(args)
         return
     from agent_eval import USER_PORT, python_for, server
@@ -198,6 +227,8 @@ def main():
     plan = {
         "checkpoints": {k: str(v) for k, v in paths.items()},
         "depths": args.depths,
+        "trial_seeds": list(TRIAL_SEEDS),
+        "scored_episodes": len(paths) * len(args.depths) * len(TRIAL_SEEDS) * sum(map(len, rows.values())),
         "configs_sha256": {k: sha(v / "config.json") for k, v in paths.items()},
         "implementations_sha256": {
             str(p.relative_to(HERE)): sha(p)
@@ -244,7 +275,7 @@ def main():
                     }
                     results[label] = {p: f.result() for p, f in futures.items()}
         summary = {f"p{p}": comparison(results["step0"][p], results["step20"][p]) for p in args.depths}
-        save(args.output / "summary.json", {"weights_sha256": weights, "paired": summary, "per_task": results})
+        save(args.output / "summary.json", {"weights_sha256": weights, "paired": summary, "per_seed": results})
 
 
 if __name__ == "__main__":

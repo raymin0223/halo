@@ -135,23 +135,43 @@ def verify_protocol(folder, key, weights, checkpoint):
             "Unexpected OpenHands workspace implementation",
         )
         baseline["implementations"]["swe_workspace.py"] = active["implementations"]["swe_workspace.py"]
-    # The optional quick panel only changes the selected IDs; the default full panel is unchanged.
+    # These revisions add optional panel/seed overrides. Full-panel settings still match the baseline.
     panel_adapter_digests = {
         "support": (
             "runner_sha",
-            "1b4b0144ba89b5b2ca15e248bcf94aa8076511c3524a946fe05e987b85a05fd2",
+            {
+                "1b4b0144ba89b5b2ca15e248bcf94aa8076511c3524a946fe05e987b85a05fd2",
+                "523d98a8fded91e5c008da8405858c6a015212a3b2a94cb6c14aaf8ccabd61db",
+            },
             "3c76443e05e2dbe3eb1b2901139f3405ee711ee112704648e663409289f03fa6",
         ),
         "research": (
             "adapter",
-            "2e22c689a09439e8d9a7ae6a9cd8c483ebf1b3006e74e0baba7d99993a2d7982",
+            {
+                "2e22c689a09439e8d9a7ae6a9cd8c483ebf1b3006e74e0baba7d99993a2d7982",
+                "3cbe3e6885f9ee223141a618c5f5083213ecf41aebb6d050824f46c4a5eb94a0",
+            },
             "1113a976873f0acc1144a6ba2ea16b22ed036cc1f489f839bb3dfc622d4e96d9",
         ),
     }
     if key in panel_adapter_digests:
         field, current, previous = panel_adapter_digests[key]
-        if active[field] == current:
+        if active[field] in current:
             active[field] = previous
+    if key == "app":
+        compatible = {
+            "run_app_react.py": (
+                "1a773f238907c56e030dd50c8a7e9c6a2d7129a3b7b303ab17d7c8f8a6f7424d",
+                "3fb6eb30fedbefb3917b461c7c21d5707ed1b6a785e605d120185c7363e72434",
+            ),
+            "app.py": (
+                "83ce89fd361374a72c96e27e6c0484c1cd70f7d6814fd9d237d831af1f6ddf70",
+                "73e3a6a14526389ad56cfb79bb189cb8ceb9bccbccf0e7cba44a3d500b15ff5f",
+            ),
+        }
+        for file, (current, previous) in compatible.items():
+            if active["implementations"][file] == current:
+                active["implementations"][file] = previous
     if key == "research" and active["adapter"] != baseline["adapter"]:
         approval = read(BASE_DOMAINS[key] / "recovery/compatible-adapters.json")
         require(

@@ -217,7 +217,7 @@ def model_identity(url, model):
     return {k: info[k] for k in ("id", "root", "max_model_len") if k in info}
 
 
-def run(args, *, panel=None):
+def run(args, *, panel=None, seed=42):
     # Upstream normally reads the nearest .env and has provider defaults. Both actors have explicit local URLs.
     os.environ["PYTHON_DOTENV_DISABLED"] = "1"
     os.environ["TAU2_DATA_DIR"] = str(UPSTREAM / "data")
@@ -227,6 +227,10 @@ def run(args, *, panel=None):
     from tau2.user.user_simulator import UserSimulator
 
     class ConfirmationUser(UserSimulator):
+        def set_seed(self, seed):
+            # The native harness forwards the candidate seed to both actors. Keep the customer fixed.
+            super().set_seed(42)
+
         @property
         def global_simulation_guidelines(self):
             return super().global_simulation_guidelines + "\n\n" + CUSTOMER_GUIDELINES_ADDITION
@@ -256,6 +260,8 @@ def run(args, *, panel=None):
             "extra_body": {"chat_template_kwargs": {"enable_thinking": True}},
         },
     }
+    if panel is not None:
+        settings["agent"]["caching"] = False
     protocol = {
         "panel_digest": sha(rows),
         "harness_sha": REV,
@@ -270,7 +276,7 @@ def run(args, *, panel=None):
         "max_steps": 200,
         "max_errors": 10,
         "trials": 1,
-        "seed": 42,
+        "seed": seed,
     }
     args.output.mkdir(parents=True, exist_ok=True)
     with (args.output / "support.lock").open("a") as lock:
@@ -294,7 +300,7 @@ def run(args, *, panel=None):
                     llm_args_user=dict(settings["simulator"]),
                     max_steps=200,
                     max_errors=10,
-                    seed=42,
+                    seed=seed,
                 )
                 if result.termination_reason.value == "user_error":
                     raise RuntimeError(f"Simulator failure on {key}; retry with a working simulator.")

@@ -104,7 +104,7 @@ def save(path, obj):
             tmp.unlink(missing_ok=True)
 
 
-async def run(output, model, base_url, workers=16, *, panel=None):
+async def run(output, model, base_url, workers=16, *, panel=None, seed=42):
     from openai import AsyncOpenAI
 
     endpoint = urlsplit(base_url)
@@ -132,7 +132,7 @@ async def run(output, model, base_url, workers=16, *, panel=None):
     protocol = {**asdict(cfg), "disabled_tools": list(cfg.disabled_tools)}
     del protocol["api_key"]
     protocol.update(
-        seed=42,
+        seed=seed,
         thinking=True,
         ids=[r["id"] for r in compare],
         checkpoint=os.environ.get("HALO_EVAL_CHECKPOINT_SHA256"),
@@ -180,7 +180,7 @@ async def run(output, model, base_url, workers=16, *, panel=None):
                 temperature=config.temperature,
                 top_p=config.top_p,
                 max_tokens=config.max_tokens,
-                seed=42,
+                seed=seed,
                 extra_body={"top_k": config.top_k, "chat_template_kwargs": {"enable_thinking": True}},
             )
 

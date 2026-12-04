@@ -119,7 +119,7 @@ def evaluate_task(args, key, smoke=False):
     return key, result["score"]
 
 
-def run(args):
+def run(args, *, seed=42):
     url = urlparse(args.base_url)
     if url.scheme != "http" or url.hostname not in {"127.0.0.1", "localhost", "::1"} or url.path.rstrip("/") != "/v1":
         raise ValueError("Expected a local /v1 model endpoint")
@@ -152,7 +152,7 @@ def run(args):
         "method": "python-react-50",
         "split": "compare",
         "ids": ids,
-        "seed": 42,
+        "seed": seed,
         "attempts_per_task": 1,
         "max_turns": MAX_STEPS,
         "max_new_tokens": OUTPUT,
@@ -184,10 +184,12 @@ def run(args):
     )
     save(timing, times)
     print(f"Train preflight {train}", flush=True)
+    args.generation_seed = 42
     evaluate_task(args, train, smoke=True)
     times.setdefault("smoke_finished_at", now())
     times.setdefault("dev_started_at", now())
     save(timing, times)
+    args.generation_seed = seed
     scores = {}
     errors = {}
     selected = pilot if args.stage == "pilot" else ids

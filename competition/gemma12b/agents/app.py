@@ -140,7 +140,8 @@ def action_code(content, api_docs):
 
 
 def generate(session, args, messages, task_id, step):
-    seed = int.from_bytes(hashlib.sha256(f"42/{task_id}/{step}".encode()).digest()[:4], "big")
+    trial_seed = getattr(args, "generation_seed", 42)
+    seed = int.from_bytes(hashlib.sha256(f"{trial_seed}/{task_id}/{step}".encode()).digest()[:4], "big")
     response = session.post(
         args.base_url.rstrip("/") + "/chat/completions",
         json={

@@ -23,6 +23,7 @@ LR_WARMUP = 5
 PEAK_LR = 5e-6
 SUPPORT_TOP_K = 100
 EVAL_UPDATE = 20
+EVAL_FOLDER = "eval-20-mean4"
 
 
 def schedule(update):
@@ -107,7 +108,7 @@ def evaluate20(run_dir):
             "--checkpoint",
             str(checkpoint),
             "--output",
-            str(run_dir / "eval-20"),
+            str(run_dir / EVAL_FOLDER),
         ],
         cwd=ROOT,
         check=True,
@@ -146,7 +147,7 @@ def run(args):
                 raise ValueError("Round number differs from the stored draw")
             if args.round_index >= checkpoints.next_round and checkpoints.update >= UPDATES:
                 raise ValueError("The 100-update run is complete")
-            if checkpoints.update == EVAL_UPDATE and not (run_dir / "eval-20/summary.json").is_file():
+            if checkpoints.update == EVAL_UPDATE and not (run_dir / EVAL_FOLDER / "summary.json").is_file():
                 evaluate20(run_dir)
             output = checkpoints.begin_round(manifest)
             if output is not None:
@@ -154,7 +155,7 @@ def run(args):
                     updater_command(folder, checkpoints.student, output, checkpoints.update + 1), cwd=ROOT, check=True
                 )
                 checkpoints.finish_round()
-            if checkpoints.update == EVAL_UPDATE and not (run_dir / "eval-20/summary.json").is_file():
+            if checkpoints.update == EVAL_UPDATE and not (run_dir / EVAL_FOLDER / "summary.json").is_file():
                 evaluate20(run_dir)
 
 
