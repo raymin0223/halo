@@ -15,9 +15,9 @@ def training_reward(resolved: int, assistant_output_tokens: Sequence[int]) -> fl
     >>> training_reward(1, [28_672] * 50)
     1.0
     >>> training_reward(1, [30_720])
-    0.75
+    1.0
     >>> training_reward(0, [30_720, 30_720, 32_768])
-    -0.5
+    0.0
     """
     if resolved not in (0, 1) or not isinstance(resolved, int):
         raise ValueError("A valid native SWE verdict must be zero or one.")

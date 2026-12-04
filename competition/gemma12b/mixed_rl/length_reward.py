@@ -4,7 +4,7 @@ from collections.abc import Sequence
 
 FREE_OUTPUT_TOKENS = 28_672
 MAX_OUTPUT_TOKENS = 32_768
-MAX_LENGTH_DEDUCTION = 0.5
+MAX_LENGTH_DEDUCTION = 0.0
 
 
 def output_length_penalty(assistant_output_tokens: Sequence[int]) -> float:

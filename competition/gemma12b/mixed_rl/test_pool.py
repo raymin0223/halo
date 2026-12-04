@@ -65,7 +65,7 @@ class SamplingTests(unittest.TestCase):
         wrong_depth = receipts[0]["loop_num_passes"] % 3 + 1
         with self.assertRaisesRegex(ValueError, "depth"):
             results([dict(receipts[0], loop_num_passes=wrong_depth)])
-        # An all-correct group stays out even when lengths alone would create a signal.
+        # Equal task scores remain tied across different generation lengths.
         uniform[0]["evidence"]["assistant_output_tokens"] = [32_768]
         self.assertEqual(results(uniform)["status"], "uniform_reward")
         self.assertEqual(sum(c["selected"] for c in depth_summary(adjudicate(manifest, rows, receipts)).values()), 4)
@@ -78,14 +78,17 @@ class SamplingTests(unittest.TestCase):
             for r in receipts:
                 if r["evidence"]["final_answer"] == "A":
                     r["evidence"]["assistant_output_tokens"] = [32_768]
-            self.assertEqual(results(receipts)["status"], "zero_advantage")
+            group_result = results(receipts)
+            self.assertEqual(group_result["status"], "update")
+            self.assertEqual(group_result["outcomes"][0]["reward"], 0.5)
+            self.assertEqual(group_result["outcomes"][0]["advantage"], 0.375)
 
-    def test_length_deduction(self):
+    def test_native_reward_across_valid_lengths(self):
         self.assertEqual(output_length_penalty([20_000, 20_000]), 0)
-        self.assertEqual(output_length_penalty([30_720]), 0.25)
-        self.assertEqual(output_length_penalty([30_720, 30_720, 32_768]), 0.5)
+        self.assertEqual(output_length_penalty([30_720]), 0)
+        self.assertEqual(output_length_penalty([30_720, 30_720, 32_768]), 0)
         for invalid in ([], [True], [32_769], [-1]):
             with self.assertRaises(ValueError):
                 output_length_penalty(invalid)
         with patch("competition.gemma12b.mixed_rl.app_reward.grade_app", return_value=0.375):
-            self.assertEqual(score({"domain": "app"}, {"assistant_output_tokens": [30_720]}), (0.375, 0.125))
+            self.assertEqual(score({"domain": "app"}, {"assistant_output_tokens": [30_720]}), (0.375, 0.375))
