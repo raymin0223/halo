@@ -5,6 +5,8 @@
 
 import hashlib
 import json
+import re
+import subprocess
 from functools import lru_cache
 from pathlib import Path
 
@@ -169,7 +171,7 @@ def grade(task, evidence):
         from competition.gemma12b.mixed_rl import software_gym
 
         return software_gym.verdict(task, evidence)
-    return adjudicate(task, evidence)
+    return adjudicate(task, evidence, calibrated_candidate=True)
 
 
 def observed_skips(report):
@@ -236,7 +238,41 @@ def matched_control_failure(iid, pin, required, report):
     return any(k in base and candidate.get(k) == base[k] and observed.get(k) == phases_passed for k in nodes)
 
 
-def adjudicate(task, evidence):
+def added_test_collection_failure(iid, evidence):
+    """Verify that the only collection error occurred inside a newly added, patch-bound test file."""
+    report = evidence["report"]
+    actual = report.get("actual_failures", {})
+    pin = report["binding"]
+    errors = actual.get("collection_attribute_errors", {})
+    if (
+        report["native"].get("resolved") is not False
+        or report["gate"].get("exitstatus") != 2
+        or actual.get("exitstatus") != 2
+        or actual.get("plugin_sha256") != software_evidence.COLLECTION_PLUGIN_SHA256
+        or actual.get("spec_sha256") != pin["gate_spec_sha256"]
+        or len(errors) != 1
+    ):
+        return False
+    node, blob = next(iter(errors.items()))
+    if not re.fullmatch(r"(?:[A-Za-z0-9_-]+/)*(?:test_[A-Za-z0-9_-]+|[A-Za-z0-9_-]+_test)\.py", node):
+        return False
+    if not re.fullmatch(r"[a-f0-9]{40}", blob):
+        return False
+    header = (
+        f"diff --git a/{node} b/{node}\nnew file mode 100644\nindex {'0' * 40}..{blob}\n--- /dev/null\n+++ b/{node}\n"
+    )
+    if "\n" + header not in "\n" + evidence["patch"]:
+        return False
+    repo = asset_dir(iid) / "branches.git"
+    if not repo.is_dir():
+        return False
+    listing = subprocess.run(
+        ["git", "--git-dir=" + str(repo), "ls-tree", pin["base_commit"], "--", node], capture_output=True, timeout=15
+    )
+    return listing.returncode == 0 and not listing.stdout
+
+
+def adjudicate(task, evidence, *, calibrated_candidate=False):
     """Validate a bound native receipt, including for the pre-admission controls themselves."""
     if task["source"] != "swe_smith":
         raise ValueError("This native adapter is for SWE-smith")
@@ -282,5 +318,7 @@ def adjudicate(task, evidence):
     if native.get("resolved") is False and matched_control_failure(
         task["id"], expectation, required["FAIL_TO_PASS"], report
     ):
+        return 0.0
+    if calibrated_candidate and added_test_collection_failure(task["id"], evidence):
         return 0.0
     raise ValueError("No confirmed required assertion failure or complete native pass")

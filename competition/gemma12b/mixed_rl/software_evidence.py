@@ -9,11 +9,18 @@ from pathlib import Path
 
 PLUGIN = Path(__file__).with_name("software_pytest_evidence.py")
 LEGACY_PLUGIN_SHA256 = "c11fc1c8f7cc9771345facae724b9549d8b5e921786a3c479bc514a69a65aca2"
+COLLECTION_PLUGIN_SHA256 = "384270cfecd0d355d54c000abb42fb06b8251a876d4e328775d5a479eec52c0f"
+UNITTEST_PLUGIN_SHA256 = "3191ca6317898479d41b189a59266f6caa40386ef568863316379d22b810890b"
 TYPED_PLUGIN_SHA256 = "caa034dfa55e7b9abb29f247547b21a1ae99314c6dc6255f92b025fbd0a1b315"
 
 
 def typed_observer(digest):
-    return digest in (TYPED_PLUGIN_SHA256, hashlib.sha256(PLUGIN.read_bytes()).hexdigest())
+    return digest in (
+        TYPED_PLUGIN_SHA256,
+        UNITTEST_PLUGIN_SHA256,
+        COLLECTION_PLUGIN_SHA256,
+        hashlib.sha256(PLUGIN.read_bytes()).hexdigest(),
+    )
 
 
 BUG_EXCEPTIONS = {

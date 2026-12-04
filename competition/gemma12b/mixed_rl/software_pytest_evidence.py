@@ -16,6 +16,7 @@ class RequiredFailures:
         self.exceptions = {}
         self.local_errors = {}
         self.phases = {}
+        self.collection_faults = {}
 
     @pytest.hookimpl(hookwrapper=True)
     def pytest_runtest_makereport(self, item, call):
@@ -38,6 +39,21 @@ class RequiredFailures:
                     self.local_errors[item.nodeid] = type(exc).__module__ + "." + type(exc).__qualname__
                     break
 
+    def pytest_exception_interact(self, node, call, report):
+        if not isinstance(report, pytest.CollectReport) or not report.failed or call.excinfo is None:
+            return
+        exc = call.excinfo.value
+        if type(exc) is not AttributeError or exc.__cause__ is not None or exc.__context__ is not None:
+            return
+        # Tie a module-level failure directly to the exact file pytest tried to collect.
+        path = Path(node.path)
+        if path.is_symlink() or not path.is_file() or Path(call.excinfo.traceback[-1].path) != path:
+            return
+        if path.stat().st_size > 1024 * 1024:
+            return
+        data = path.read_bytes()
+        self.collection_faults[node.nodeid] = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+
     def pytest_runtest_logreport(self, report):
         if report.nodeid in self.required:
             self.phases.setdefault(report.nodeid, {})[report.when] = report.outcome
@@ -50,6 +66,8 @@ class RequiredFailures:
         }
         body = {"spec_sha256": self.fingerprint, "exitstatus": int(exitstatus), "call_failures": failures}
         body["local_error_types"] = {k: self.local_errors[k] for k in failures if k in self.local_errors}
+        if self.collection_faults and len(self.collection_faults) == session.testsfailed:
+            body["collection_attribute_errors"] = self.collection_faults
         with Path("/tmp/halo-swe-actual-exceptions.json").open("x") as receipt:
             json.dump(body, receipt)
 
