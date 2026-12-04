@@ -4,7 +4,7 @@ One shared policy draws four distinct problems from each domain per optimizer ro
 
 | Domain | Eligible local tasks | Environment and terminal reward |
 |---|---:|---|
-| Software | 2,110 SWE-smith + 647 SWE-Gym | Apply the final patch, including the patch present at the 50-turn cap. Award 1 for all required F2P and P2P tests passing. The worker validates each issue's clean negative and positive controls before scoring policy code. |
+| Software | 2,110 SWE-smith + 647 SWE-Gym | Apply the final patch, including the patch present at the 50-turn cap. Award 1 for a native resolved patch with complete required F2P and P2P coverage. For SWE-smith, a required P2P that pytest explicitly skips in both the gold control and candidate on the same pinned fixture counts as an environment skip. The worker validates each issue's clean negative and positive controls before scoring policy code. |
 | Support | 1,977 AReaL-τ² | Restore the issue's original airline, retail or telecom DB. Replay the trusted native transcript. Multiply the applicable checks for DB state, required communication, tool actions and telecom state assertions. |
 | Research | 516 extractive SimScholar questions + 821 paper-ID tasks | Search and read a local index of 17,511 public titles and abstracts. Award 1 for the normalized short answer or the correct paper ID. Each task passed source lookup, positive, incorrect and empty-answer controls. |
 | App | 3,032 AWM + 167 TaskSync | Execute Python cells against per-episode APIs. AWM uses a binary database verifier. TaskSync uses its native fractional rubric. All 3,199 empty episodes scored zero and all 167 TaskSync oracle solutions scored one. |

@@ -9,6 +9,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from competition.gemma12b.mixed_rl import software_evidence
+from competition.gemma12b.mixed_rl.pool import atomic, canonical
 
 ROOT = Path(__file__).resolve().parents[3]
 FIXTURE = ROOT / "private_record/phase1/jobs/smith-prettytable-grader-20261204"
@@ -115,6 +116,39 @@ def has_controls(iid):
     return True
 
 
+def restore_verified_controls(task):
+    """Recover both calibration receipts from completed source-native runs on the exact fixture."""
+    if task["source"] != "swe_smith":
+        return False
+    folder = asset_dir(task["id"])
+    paths = {k: folder / f"logs-{k}/native-receipt.json" for k in ("negative", "positive")}
+    if not all(path.is_file() for path in paths.values()):
+        return False
+    _, pin = native_inputs(task["id"])
+    saved = {}
+    for label, score in (("negative", 0.0), ("positive", 1.0)):
+        patch = b"" if label == "negative" else (folder / "positive.diff").read_bytes()
+        report = json.loads(paths[label].read_bytes())
+        if report.get("status") != "completed" or report.get("binding") != pin:
+            return False
+        evidence = {"patch": patch.decode(), "patch_sha256": digest(patch), "report": report}
+        if label == "positive" and digest(patch) != pin["positive_diff_sha256"]:
+            return False
+        try:
+            result = adjudicate(task, evidence)
+        except (KeyError, ValueError):
+            return False
+        if result != score:
+            return False
+        saved[label] = canonical(evidence)
+    for label, data in saved.items():
+        atomic(folder / (label + ".json"), data)
+    atomic(
+        folder / "controls.json", canonical({"binding": pin, **{k + "_sha256": digest(v) for k, v in saved.items()}})
+    )
+    return has_controls(task["id"])
+
+
 def is_ready(task):
     """Recheck current native controls; a materialized pool can predate on-demand admission."""
     try:
@@ -138,6 +172,33 @@ def grade(task, evidence):
     return adjudicate(task, evidence)
 
 
+def observed_skips(report):
+    gate = report["gate"]
+    if gate.get("exitstatus") != 0 or gate.get("decision") != "native_full_suite":
+        return set()
+    return {
+        name
+        for name, phases in gate["observed"].items()
+        if phases == {"setup": "passed", "call": "skipped", "teardown": "passed"}
+    }
+
+
+def gold_skips(iid, binding):
+    path = asset_dir(iid) / "logs-positive/native-receipt.json"
+    if not path.exists():
+        return set()
+    gold = json.loads(path.read_bytes())
+    if (
+        gold.get("binding") != binding
+        or gold.get("patch_sha256") != binding["positive_diff_sha256"]
+        or gold.get("status") != "completed"
+        or gold.get("native", {}).get("resolved") is not True
+        or gold.get("gate", {}).get("spec_sha256") != binding["gate_spec_sha256"]
+    ):
+        return set()
+    return observed_skips(gold)
+
+
 def adjudicate(task, evidence):
     """Validate a bound native receipt, including for the pre-admission controls themselves."""
     if task["source"] != "swe_smith":
@@ -158,7 +219,11 @@ def adjudicate(task, evidence):
     if native.get("resolved") is True:
         for name, ids in required.items():
             result = native["tests_status"][name]
-            if set(result["success"]) != ids or result["failure"]:
+            passed = set(result["success"])
+            missing = ids - passed
+            if missing and name == "PASS_TO_PASS":
+                missing -= observed_skips(report) & gold_skips(task["id"], expectation)
+            if missing or passed - ids or result["failure"]:
                 raise ValueError("Incomplete successful native report")
         return 1.0
     failed = gate.get("first_failure")

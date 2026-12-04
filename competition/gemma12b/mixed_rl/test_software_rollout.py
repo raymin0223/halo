@@ -90,3 +90,23 @@ def test_missing_pytest_artifact_preserves_native_timeout():
 
     assert software_evidence.get_json(Interrupted(), "/tmp/halo-swe-gate-result.json") == {}
     assert software_evidence.failures(software_evidence.actual(Interrupted()), "expected") == set()
+
+
+def test_fixture_timeout_requires_matching_fresh_control(tmp_path, monkeypatch):
+    from competition.gemma12b.mixed_rl import software_gym  # noqa: PLC0415
+    from competition.gemma12b.mixed_rl.pool import digest  # noqa: PLC0415
+    from competition.gemma12b.mixed_rl.prepare_round import control_disposition  # noqa: PLC0415
+
+    task = {"id": "repo__package-1", "source": "swe_gym", "env": {"dataset_revision": "r"}}
+    pin = {"dataset_revision": "r", "image_digest": "img", "positive_diff_sha256": "fix"}
+    monkeypatch.setattr(software_gym, "source", lambda _: ({}, pin))
+    monkeypatch.setattr(software_gym, "directory", lambda _: tmp_path)
+    path = tmp_path / "logs-negative/native-receipt.json"
+    path.parent.mkdir()
+    record = {"status": "timeout", "source_timeout": 290, "binding": pin, "patch_sha256": digest(b"")}
+    path.write_text(json.dumps(record))
+    assert control_disposition(task, fresh_since=0)
+    assert control_disposition(task) is None
+    assert control_disposition(task, fresh_since=path.stat().st_mtime_ns + 1) is None
+    path.write_text(json.dumps({**record, "binding": {**pin, "image_digest": "other"}}))
+    assert control_disposition(task, fresh_since=0) is None

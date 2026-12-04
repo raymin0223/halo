@@ -24,10 +24,10 @@ def control_disposition(task, *, fresh_since=None):
     iid = task["id"]
     try:
         if task["source"] == "swe_gym":
-            row, pin = software_gym.source(iid)
+            _, pin = software_gym.source(iid)
             folder = software_gym.directory(iid)
         else:
-            row, pin = software_reward.native_inputs(iid)
+            _, pin = software_reward.native_inputs(iid)
             folder = software_reward.asset_dir(iid)
     except (FileNotFoundError, KeyError, ValueError):
         return None
@@ -43,16 +43,6 @@ def control_disposition(task, *, fresh_since=None):
         if fresh_since is not None and path.stat().st_mtime_ns >= fresh_since and record.get("status") == "timeout":
             deadline = record.get("deadline", "source_test")
             return f"{iid} {label} control exceeded its {deadline} deadline ({record['source_timeout']} s)"
-        if label != "positive" or record.get("native", {}).get("resolved") is not True:
-            continue
-        gate = record.get("gate", {})
-        required = ("FAIL_TO_PASS", "PASS_TO_PASS")
-        if task["source"] != "swe_smith" or gate.get("spec_sha256") != pin["gate_spec_sha256"]:
-            continue
-        outcomes = record["native"]["tests_status"]
-        absent = {test for k in required for test in set(row[k]) - set(outcomes[k]["success"])}
-        if absent and all(gate.get("observed", {}).get(t, {}).get("call") == "skipped" for t in absent):
-            return f"{iid} gold control skipped {len(absent)} required tests"
     return None
 
 
@@ -66,10 +56,10 @@ def prepare(task):
 
 
 def _prepare(task):
-    from competition.gemma12b.mixed_rl.software_reward import is_ready
+    from competition.gemma12b.mixed_rl.software_reward import is_ready, restore_verified_controls
 
     uid = task["id"]
-    if is_ready(task):
+    if is_ready(task) or restore_verified_controls(task):
         return uid
     if reason := control_disposition(task):
         raise FixtureUnscorable(reason)
