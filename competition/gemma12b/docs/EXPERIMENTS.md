@@ -409,3 +409,14 @@ The unmodified `google/gemma-4-31B-it` checkpoint (Hub revision `842da3794eaa0b7
 | AppWorld dev, Python ReAct 50, task goal completion | 28/48 · 58.33% | 43/48 · 89.58% | 16 / 1 | 8 min 58 s including independent verification |
 
 The 31B support agent completed 7/10 airline, 13/19 retail and 10/19 telecom tasks. The last telecom conversation finished after the other 47 had been scored. All 48 AppWorld final states reproduced their original per-requirement grades under independent verification. Elapsed times exclude model download and server initialization. The serving command, model identity, stage timings, task evidence and paired scores are under `private_record/phase1/runs/base31b-it-tau-app/`.
+
+### December 4 — Gemma 4 E4B IT on customer support and app use
+
+The unmodified `google/gemma-4-E4B-it` checkpoint at revision `4ecc2ba63bcac23ba4a767fc87025b1450f84c9c` completed the same 48 τ² and 48 AppWorld development tasks as 12B IT and 31B IT. E4B used its own tokenizer and chat template, its native 131,072-token context, thinking enabled, temperature 1.0, top-p 0.95, top-k 64 and a 32,768-token output limit per call. E4B generated all evaluated actions. The frozen 12B IT customer generated the other side of the τ² conversation at temperature zero.
+
+| Benchmark | E4B IT | 12B IT | 31B IT |
+| --- | ---: | ---: | ---: |
+| τ², domain macro success | 20/48 · 39.82% | 25/48 · 51.75% | 30/48 · 63.68% |
+| AppWorld dev, Python ReAct 50, task goal completion | 7/48 · 14.58% | 28/48 · 58.33% | 43/48 · 89.58% |
+
+E4B completed 3/10 airline, 12/19 retail and 5/19 telecom tasks. The customer simulator hit its output limit and returned an empty message on the first attempt at retail/86. The harness produced no score for that attempt. The runner preserved the other 47 completed trials and restarted retail/86 with the same settings; its scored trial failed. Independent AppWorld grading reproduced all 48 scores. The run artifacts are under `private_record/phase1/runs/base-e4b-it-tau-app/`.
