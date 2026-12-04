@@ -11,7 +11,7 @@ import subprocess
 from functools import lru_cache
 from pathlib import Path
 
-from competition.gemma12b.mixed_rl import software_evidence
+from competition.gemma12b.mixed_rl import software_evidence, software_syntax
 from competition.gemma12b.mixed_rl.pool import atomic, canonical
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -334,6 +334,27 @@ def adjudicate(task, evidence, *, calibrated_candidate=False):
     if report["binding"] != expectation or report["patch_sha256"] != patch_hash or report["status"] != "completed":
         raise ValueError("Mismatched or incomplete grader receipt")
     native, gate = report["native"], report["gate"]
+    if (
+        calibrated_candidate
+        and not gate
+        and report.get("pytest_bootstrap_trace")
+        and native.get("resolved") is False
+        and native.get("patch_exists")
+    ):
+        failed_required = set().union(
+            *(
+                set(row[group]).intersection(native["tests_status"][group]["failure"])
+                for group in ("FAIL_TO_PASS", "PASS_TO_PASS")
+            )
+        )
+        if software_syntax.verified(
+            asset_dir(task["id"]) / "branches.git",
+            expectation,
+            failed_required,
+            evidence["patch"],
+            report.get("pytest_bootstrap_trace"),
+        ):
+            return 0.0
     if gate.get("spec_sha256") != expectation["gate_spec_sha256"] or not native.get("patch_exists"):
         raise ValueError("Missing required native evidence")
     required = {name: set(row[name]) for name in ("FAIL_TO_PASS", "PASS_TO_PASS")}

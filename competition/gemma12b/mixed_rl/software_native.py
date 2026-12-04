@@ -16,7 +16,7 @@ from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
-from competition.gemma12b.mixed_rl import software_evidence, software_offline_data, software_selection
+from competition.gemma12b.mixed_rl import software_evidence, software_offline_data, software_selection, software_syntax
 from competition.gemma12b.mixed_rl.software_reward import (
     FAMILY,
     FIXTURE,
@@ -234,6 +234,11 @@ def run(iid, patch_path, output_path, *, control_run=False, select_required=Fals
     native = json.loads((RUN_EVALUATION_LOG_DIR / run_id / row["instance_id"] / LOG_REPORT).read_bytes())
     patch_hash = digest(patch_text.encode())
     report = {"binding": expected, "patch_sha256": patch_hash, "native": native, "gate": gate, "status": "completed"}
+    if not gate and native.get("resolved") is False:
+        log = RUN_EVALUATION_LOG_DIR / run_id / iid / "test_output.txt"
+        trace = software_syntax.bootstrap_trace(log)
+        if trace:
+            report["pytest_bootstrap_trace"] = trace
     report.update(upstream_timeout=upstream_timeout, source_timeout=profile.timeout, actual_failures=actual)
     if select_required:
         report["required_only_selector_sha256"] = digest(software_selection.PLUGIN.read_bytes())
