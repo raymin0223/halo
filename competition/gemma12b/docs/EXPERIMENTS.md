@@ -383,3 +383,18 @@ The restarted run stopped at optimizer update 200 after 1 h 48 min 39 s of train
 | Total | 22/26 | 5/26 | 20/26 |
 
 Training remains stopped at step 200 under the participant's performance gate. The two-answer deficit on this sampled panel comprises three fewer ScreenSpot hits and one additional MMLU-Pro answer relative to the base. All four GPUs were released after evaluation. The paired counts are in `private_record/phase1/jobs/sft-native-app6k-resumable/quick-comparison-200.json`. Item-level predictions and reasoning are archived under `private_record/phase1/runs/sft-native-app6k-resumable-step200-quick.responses/`.
+
+### Step-200 quick agent evaluation
+
+The held step-200 checkpoint completed one trial on each of 18 frozen development tasks. Task IDs were selected before reading paired outcomes. SWE uses the first case in panel order from each of SymPy, Matplotlib, scikit-learn and xarray. Support uses the first two cases from each domain. AgentHop uses the first two single-target and first two multi-target cases. AppWorld reuses the previous four-scenario pilot. Each paired baseline and previous-SFT count below uses these exact IDs.
+
+| Agent benchmark | Cases | Original IT | Previous SFT (step 600) | Current SFT (step 200) |
+| --- | ---: | ---: | ---: | ---: |
+| SWE-bench Verified, OpenHands 50, resolved | 4 | 2 | 0 | 0 |
+| τ², frozen greedy base customer, official success | 6 | 4 | 2 | 5 |
+| AgentHop, native accuracy | 4 | 2 | 0 | 0 |
+| AppWorld dev, Python ReAct 50, task goal completion | 4 | 1 | 0 | 0 |
+
+All four SWE trajectories reached the 50-iteration limit. Three produced an empty patch. The nonempty SymPy patch failed the official resolution criteria. The upstream grader reported zero infrastructure errors. The τ² candidate scored 2/2 airline, 2/2 retail and 1/2 telecom. In AgentHop, two episodes submitted answers, one ended at the token limit and one exhausted the tool budget. The AppWorld agent reported completion on all four tasks. An independent check of the persisted worlds reproduced 15/21 passing requirements, with at least one unmet requirement on every task. These small panels support paired diagnostic comparisons. The full 208-task agent panel has not been scored for this checkpoint.
+
+The exact subset, paired item scores, transcripts, patches and official reports are under `private_record/phase1/jobs/quick-agents-step200/`. The checkpoint remains at update 200.
