@@ -75,7 +75,13 @@ def accumulate_rows(
     device = student.get_input_embeddings().weight.device
     statistics = torch.zeros(3, device=device)
     use_teacher = strength > 0 or negative_scale > 0
-    for row in rows:
+    last_report = monotonic()
+    action_tokens = 0
+    for index, row in enumerate(rows, start=1):
+        if index == 1:
+            print(
+                f"Replay {device}: {len(rows)} calls, {sum(len(r.token_ids) for r in rows)} sampled tokens", flush=True
+            )
         # Predictor p-1 scores the first sampled action. The final action need not enter the backbone.
         ids = torch.tensor([row.prompt_token_ids + row.token_ids[:-1]], dtype=torch.long)
         positions = torch.arange(len(row.prompt_token_ids) - 1, ids.size(1))
@@ -116,6 +122,11 @@ def accumulate_rows(
                 statistics[2] += torch.isneginf(new).sum()
         # Vocabulary-sized intermediates are gone; run the transformer backward just once per call.
         hidden.backward(hidden_grad)
+        action_tokens += len(row.token_ids)
+        now = monotonic()
+        if now - last_report >= 60 or index == len(rows):
+            print(f"Replay {device}: {index}/{len(rows)} calls, {action_tokens} sampled tokens processed", flush=True)
+            last_report = now
     return statistics.detach()
 
 
