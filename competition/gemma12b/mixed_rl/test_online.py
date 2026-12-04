@@ -239,6 +239,22 @@ def test_patch_cache_uses_warm_socket_only_for_missing_distinct_diffs(tmp_path, 
     assert calls == [("issue", 2, 2100, "warm")]
 
 
+@pytest.mark.parametrize("spare_status", [0, 75])
+def test_patch_batch_borrows_one_guest_and_falls_back_when_busy(tmp_path, monkeypatch, spare_status):
+    jobs = [{"patch": str(i)} for i in range(5)]
+    calls = []
+
+    def run(uid, spec, timeout, *, guest_socket):
+        items = [json.loads(line)["patch"] for line in spec.read_text().splitlines()]
+        calls.append((guest_socket, items))
+        return spare_status if guest_socket is None else 0
+
+    monkeypatch.setattr(patches, "run_worker", run)
+    assert patches.grade_batch("issue", tmp_path, jobs, "warm") == 0
+    assert (None, ["1", "3"]) in calls and ("warm", ["0", "2", "4"]) in calls
+    assert (("warm", ["1", "3"]) in calls) == (spare_status == 75)
+
+
 def test_socket_handoff_checks_issue_and_runs_the_native_batch_in_a_clean_cwd(tmp_path):
     # Only the harness Python is stubbed; execute the real shell launcher/socket guards.
     launcher = Path(software_rollout.WORKER)
