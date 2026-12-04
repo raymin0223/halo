@@ -1,0 +1,90 @@
+"""Replay student prefixes through Gemma backbones and project only the required logit rows."""
+
+import json
+from pathlib import Path
+
+import torch
+from tokenizers import Tokenizer
+from torch import nn
+from torch.nn import functional as F
+
+from halo.model_loading.model_preparation import auto_load_model
+from halo.models.head_transform import HeadTransform
+
+
+def _token_ids(path):
+    path = Path(path)
+    vocab = Tokenizer.from_file(str(path / "tokenizer.json")).get_vocab(with_added_tokens=True)
+    width = json.loads((path / "config.json").read_bytes())["text_config"]["vocab_size"]
+    if len(vocab) != width or set(vocab.values()) != set(range(width)):
+        raise ValueError(f"Tokenizer must name every output column exactly once: {path}")
+    return vocab
+
+
+def verify_vocabularies(student_path, teacher_path, reference_path):
+    """Ensure every logit and context ID has the same meaning before loading the three checkpoints."""
+    student = _token_ids(student_path)
+    for path in (teacher_path, reference_path):
+        if _token_ids(path) != student:
+            raise ValueError(f"OPRD needs the same token-to-ID mapping as the student: {path}")
+    return len(student)
+
+
+def load_gemma(path, device, *, frozen):
+    """Load a local dense Gemma 4 composite, retaining its original output transform and loop implementation."""
+    model = auto_load_model(
+        str(path),
+        trust_remote_code=True,
+        local_files_only=True,
+        dtype=torch.bfloat16,
+        attn_implementation="sdpa",
+        device_map={"": str(device)},
+    )
+    if model.config.model_type not in {"gemma4", "gemma4_unified"}:
+        raise ValueError(f"Expected a Gemma 4 backbone, got {model.config.model_type}")
+    head = model.get_output_embeddings()
+    width = model.config.get_text_config().vocab_size
+    if type(head) is not nn.Linear or head.out_features != width:
+        raise ValueError("OPRD requires a plain output projection with one row per vocabulary ID")
+    if frozen:
+        model.eval().requires_grad_(False)
+    else:
+        model.train()
+    return model
+
+
+def active_hidden(model, inputs, positions, *, depth=None):
+    """Return [active,H] from flat [B,T] predictor indices, with each target at predictor+1 in its row."""
+    device = model.get_input_embeddings().weight.device
+    kwargs = {k: v.to(device, non_blocking=True) for k, v in inputs.items()}
+    if depth is not None:
+        if (
+            getattr(model.config, "loop_variant", None) != "inkling"
+            or type(depth) is not int
+            or depth not in (1, 2, 3)
+        ):
+            raise ValueError("Score each student group with its assigned Inkling depth (1, 2 or 3)")
+        kwargs["loop_num_passes"] = depth
+    hidden = model.base_model(**kwargs, use_cache=False, return_dict=True).last_hidden_state
+    return hidden.flatten(0, 1).index_select(0, positions.to(device, non_blocking=True))
+
+
+def project_logits(model, hidden):
+    """Apply the native differentiable student output head to a chunk of active hidden rows."""
+    transform = HeadTransform(softcap=model.config.get_text_config().final_logit_softcapping)
+    return transform.project(model.get_output_embeddings(), hidden)
+
+
+@torch.no_grad()
+def selected_logits(model, hidden, ids):
+    """Score student-selected token IDs on the frozen head's device and return only [N,K] values."""
+    if hidden.ndim != 2 or ids.ndim != 2 or ids.size(0) != hidden.size(0):
+        raise ValueError("Expected hidden rows [N,H] paired with output vocabulary indices [N,K]")
+    head = model.get_output_embeddings()
+    local_ids = ids.to(head.weight.device, non_blocking=True)
+    weights = F.embedding(local_ids, head.weight)
+    logits = torch.bmm(weights, hidden.unsqueeze(-1)).squeeze(-1)
+    if head.bias is not None:
+        logits = logits + head.bias[local_ids]
+    transform = HeadTransform(softcap=model.config.get_text_config().final_logit_softcapping)
+    return transform.scale_logits(logits).to(ids.device, non_blocking=True)

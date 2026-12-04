@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from competition.gemma12b.mixed_rl.length_reward import output_length_penalty
+from competition.gemma12b.mixed_rl.oprd_replay import replay_digest
 from competition.gemma12b.mixed_rl.pool import (
     actor_rows,
     atomic,
@@ -69,6 +70,7 @@ def adjudicate(manifest, rows, receipts, workers=8):
         verify_group(manifest, group)
     expected = {(g["group"], r["index"]): (g, r["seed"]) for g in manifest["groups"] for r in g["rollouts"]}
     observed, results = set(), defaultdict(dict)
+    replay_hashes = {}
     with ThreadPoolExecutor(max_workers=workers) as pool:
         pending = {}
         batches = defaultdict(list)
@@ -87,6 +89,10 @@ def adjudicate(manifest, rows, receipts, workers=8):
             if line.get("infrastructure_error"):
                 results[key[0]][key[1]] = {"error": "upstream_infrastructure_error"}
                 continue
+            if "student_turns" in line["evidence"]:
+                replay_hashes[key] = replay_digest(line["evidence"])
+                # Keep long repeated prompt prefixes out of the CPU verifier queue.
+                line = {**line, "evidence": {k: v for k, v in line["evidence"].items() if k != "student_turns"}}
             if g["domain"] == "software" and "report" not in line["evidence"]:
                 batch = batches[key[0]]
                 batch.append(line)
@@ -107,6 +113,8 @@ def adjudicate(manifest, rows, receipts, workers=8):
                 values = future.result()
                 for (group, index), (raw, shaped) in zip(keys, values if many else [values], strict=True):
                     results[group][index] = {"raw": raw, "reward": shaped}
+                    if (group, index) in replay_hashes:
+                        results[group][index]["replay_sha256"] = replay_hashes[group, index]
             except Exception as exc:
                 for group, index in keys:
                     results[group][index] = {"error": f"{type(exc).__name__}: {str(exc)[:300]}"}

@@ -1,0 +1,231 @@
+"""Apply one verifier-driven OPRD update to the frozen round's Inkling student."""
+
+# ruff: noqa: T201
+
+import argparse
+import json
+import math
+import shutil
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import torch
+
+from competition.gemma12b.mixed_rl.oprd import guided_logits, student_support
+from competition.gemma12b.mixed_rl.oprd_replay import policy_revision, replay_rows
+from competition.gemma12b.mixed_rl.oprd_scoring import (
+    active_hidden,
+    load_gemma,
+    project_logits,
+    selected_logits,
+    verify_vocabularies,
+)
+from competition.gemma12b.mixed_rl.pool import canonical, lines
+from halo.kernels.logprobs import selective_logprobs
+from halo.optimizers.adamw_bf16 import AdamWBF16
+
+
+def sampled_logps(logits, actions, top_k, top_p):
+    """Score the same temperature-one categorical policy as the rollout, including top-k/nucleus truncation."""
+    width = logits.size(-1)
+    k = min(top_k, width) if top_k > 0 else width
+    if k == width and top_p == 1:
+        return selective_logprobs(logits[None], actions[None])[0]
+    # The common top-64 path sorts only 64 values. Include ties at the kth
+    # threshold as vLLM does. Fall back to the full sort only for unusually large tied sets.
+    probe = logits.detach().topk(min(2 * k, width), sorted=True) if k < width else None
+    compact = probe is not None and not (probe.values[:, k - 1] == probe.values[:, -1]).any().item()
+    if compact:
+        ids = probe.indices.flip(-1)
+        values = logits.gather(-1, ids).float()
+        values = values.masked_fill(values < probe.values[:, k - 1, None], -torch.inf)
+    else:
+        ids = logits.detach().argsort(dim=-1)
+        values = logits.gather(-1, ids).float()
+        if k < width:
+            cutoff = values[:, width - k].unsqueeze(-1)
+            values = values.masked_fill(values < cutoff, -torch.inf)
+    if top_p < 1:
+        # In tied nucleus boundaries different sorting kernels may keep different IDs.
+        outside = values.detach().softmax(-1).cumsum(-1) <= 1 - top_p
+        outside[:, -1] = False
+        if compact:
+            # At a tied nucleus boundary, topk may order equal IDs differently
+            # from vLLM's full ascending sort. Resolve only the affected rows.
+            ties = ((outside[:, :-1] != outside[:, 1:]) & (values[:, :-1] == values[:, 1:])).any(-1)
+            if ties.any().item():
+                ids = ids.clone()
+                ids[ties] = logits.detach()[ties].argsort(dim=-1)[:, -ids.size(1) :]
+                values = logits.gather(-1, ids).float().masked_fill(values.detach().isneginf(), -torch.inf)
+        values = values.masked_fill(outside, -torch.inf)
+    target = torch.where(ids == actions[:, None], values, -torch.inf).amax(-1)
+    return target - values.logsumexp(-1)
+
+
+def update_round(student, teacher, reference, optimizer, rows, *, strength, negative_scale, chunk_tokens=128):
+    """Accumulate every admitted student token before exactly one optimizer step."""
+    if chunk_tokens < 1 or not all(math.isfinite(x) and x >= 0 for x in (strength, negative_scale)):
+        raise ValueError("Invalid OPRD chunk size or branch strength")
+    total = sum(len(r.token_ids) for r in rows)
+    if not total or not any(r.advantage for r in rows):
+        return {"updated": False, "tokens": 0}
+    device = student.get_input_embeddings().weight.device
+    statistics = torch.zeros(3, device=device)
+    optimizer.zero_grad(set_to_none=True)
+    use_teacher = strength > 0 or negative_scale > 0
+    for row in rows:
+        if row.advantage == 0:
+            continue
+        # Predictor p-1 scores the first sampled action. The final action need not enter the backbone.
+        ids = torch.tensor([row.prompt_token_ids + row.token_ids[:-1]], dtype=torch.long)
+        positions = torch.arange(len(row.prompt_token_ids) - 1, ids.size(1))
+        inputs = {"input_ids": ids}
+        if use_teacher:
+            with torch.no_grad():
+                teacher_hidden = active_hidden(teacher, inputs, positions)
+                reference_hidden = active_hidden(reference, inputs, positions)
+        hidden = active_hidden(student, inputs, positions, depth=row.loop_num_passes)
+        hidden_grad = torch.empty_like(hidden)
+        actions = torch.tensor(row.token_ids, device=device)
+        old = torch.tensor(row.token_logprobs, device=device, dtype=torch.float32)
+        for start in range(0, len(actions), chunk_tokens):
+            chunk = slice(start, start + chunk_tokens)
+            leaf = hidden[chunk].detach().requires_grad_()
+            logits = project_logits(student, leaf).float()
+            sampled = actions[chunk]
+            if use_teacher:
+                support = student_support(logits, sampled)
+                t = selected_logits(teacher, teacher_hidden[chunk], support)
+                r = selected_logits(reference, reference_hidden[chunk], support)
+                logits = guided_logits(logits, t, r, support, strength=strength, negative_scale=negative_scale)
+            new = sampled_logps(logits, sampled, row.top_k, row.top_p)
+            ratio = (new - old[chunk]).exp()
+            gain = torch.minimum(ratio * row.advantage, ratio.clamp(0.80, 1.28) * row.advantage)
+            loss = -gain.sum() / total
+            loss.backward()
+            with torch.no_grad():
+                hidden_grad[chunk].copy_(leaf.grad)
+                statistics[0] += loss
+                statistics[1] += ((ratio < 0.80) | (ratio > 1.28)).sum()
+                statistics[2] += torch.isneginf(new).sum()
+        # Vocabulary-sized intermediates are gone; run the transformer backward just once per call.
+        hidden.backward(hidden_grad)
+    norm = torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0, error_if_nonfinite=True)
+    loss, clipped, unsupported = statistics.tolist()
+    if not math.isfinite(loss):
+        raise FloatingPointError("Nonfinite GRPO loss")
+    optimizer.step()
+    return {
+        "updated": True,
+        "tokens": total,
+        "loss": loss,
+        "clip_fraction": clipped / total,
+        "outside_sampling_support": int(unsupported),
+        "grad_norm": norm.item(),
+    }
+
+
+def run(args):
+    if args.command == "revision":
+        print(policy_revision(args.student))
+        return
+    manifest = json.loads(args.round.read_bytes())
+    graded = json.loads(args.graded.read_bytes())
+    if policy_revision(args.student) != manifest["policy"]:
+        raise ValueError("Student checkpoint differs from the policy that generated the round")
+    rows = replay_rows(manifest, graded, lines(args.receipts))
+    if not rows:
+        print('{"updated": false, "tokens": 0}')
+        return
+    if args.output.exists() or args.output.resolve().is_relative_to(args.student.resolve()):
+        raise ValueError("Choose a new sibling directory for the updated checkpoint")
+    if not math.isfinite(args.lr) or args.lr <= 0 or args.warmup < 1:
+        raise ValueError("Learning rate and negative-branch warm-up must be positive")
+    if args.strength:
+        if args.teacher is None or args.reference is None:
+            raise ValueError("OPRD requires both a frozen teacher and its reference")
+        verify_vocabularies(args.student, args.teacher, args.reference)
+    previous = args.student / "oprd_update.json"
+    state = json.loads(previous.read_bytes()) if previous.exists() else {}
+    if state.get("round", -1) >= manifest["step"]:
+        raise ValueError("This checkpoint already consumed this or a later round")
+    update = state.get("update", 0) + 1
+    negative_scale = args.strength * (1 if args.warmup == 1 else min((update - 1) / (args.warmup - 1), 1))
+    student = load_gemma(args.student, args.devices[0], frozen=False)
+    if getattr(student.config, "loop_variant", None) != "inkling":
+        raise ValueError("This mixed round expects the Inkling student")
+    student.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": False})
+    pair = (
+        [
+            load_gemma(path, device, frozen=True)
+            for path, device in zip((args.teacher, args.reference), args.devices[1:], strict=True)
+        ]
+        if args.strength
+        else [None, None]
+    )
+    named = dict(student.named_parameters())
+    optimizer = AdamWBF16([{"params": list(named.values()), "param_names": list(named)}], lr=args.lr, weight_decay=0.0)
+    if previous.exists():
+        optimizer.load_state_dict(
+            torch.load(args.student / "optimizer.pt", mmap=True, weights_only=True, map_location="cpu")
+        )
+        for group in optimizer.param_groups:
+            group["lr"] = args.lr
+    metrics = update_round(
+        student,
+        *pair,
+        optimizer,
+        rows,
+        strength=args.strength,
+        negative_scale=negative_scale,
+        chunk_tokens=args.chunk_tokens,
+    )
+    report = {
+        **metrics,
+        "round": manifest["step"],
+        "policy": manifest["policy"],
+        "update": update,
+        "teacher": str(args.teacher),
+        "reference": str(args.reference),
+        "lr": args.lr,
+        "lambda_plus": args.strength,
+        "lambda_minus": negative_scale,
+    }
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=args.output.parent) as directory:
+        target = Path(directory) / "checkpoint"
+        student.save_pretrained(target)
+        for name in (
+            "loop_readers.py",
+            "modeling_looped_gemma.py",
+            "chat_template.jinja",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "processor_config.json",
+        ):
+            shutil.copyfile(args.student / name, target / name)
+        torch.save(optimizer.state_dict(), target / "optimizer.pt")
+        (target / "oprd_update.json").write_bytes(canonical(report))
+        target.rename(args.output)
+    print(json.dumps(report))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("revision").add_argument("student", type=Path)
+    train = sub.add_parser("update")
+    for field in ("round", "graded", "receipts", "student", "output"):
+        train.add_argument(f"--{field}", type=Path, required=True)
+    train.add_argument("--teacher", type=Path)
+    train.add_argument("--reference", type=Path)
+    train.add_argument(
+        "--devices", nargs=3, default=["cuda:0", "cuda:1", "cuda:2"], metavar=("STUDENT", "TEACHER", "REFERENCE")
+    )
+    train.add_argument("--lr", type=float, required=True)
+    train.add_argument("--strength", type=float, default=0.5)
+    train.add_argument(
+        "--warmup", type=int, default=45, help="Optimizer updates for negative alignment to reach full strength"
+    )
+    train.add_argument("--chunk-tokens", type=int, default=128)
+    run(parser.parse_args())

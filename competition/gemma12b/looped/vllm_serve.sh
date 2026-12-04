@@ -49,10 +49,27 @@ else:
 print(json.dumps(options))
 PY
 )
+served_names=("$2")
+generation_options=(--generation-config "$base" --override-generation-config '{"max_new_tokens":32768}')
+if [[ ${HALO_OPRD_ROLLOUT:-0} == 1 ]]; then
+    generation_options=(--generation-config vllm --override-generation-config '{"max_new_tokens":32768}' --logprobs-mode processed_logprobs)
+    alias=$("$runtime/bin/python" - "$checkpoint" "$5" <<'PYTHON'
+import sys
+from pathlib import Path
+from competition.gemma12b.mixed_rl.oprd_replay import actor_alias, policy_revision
+
+print(actor_alias(policy_revision(Path(sys.argv[1])), int(sys.argv[2])))
+PYTHON
+)
+    served_names=("$alias")
+    if [[ "$2" != sha256:* ]]; then
+        served_names+=("$2")
+    fi
+fi
 exec "$runtime/bin/vllm" serve "$checkpoint" --tokenizer "$base" --chat-template "$base/chat_template.jinja" \
     --hf-config-path "$base" --hf-overrides "$overrides" \
-    --generation-config "$base" --override-generation-config '{"max_new_tokens":32768}' \
-    --host 127.0.0.1 --port "$3" --served-model-name "$2" \
+    "${generation_options[@]}" \
+    --host 127.0.0.1 --port "$3" --served-model-name "${served_names[@]}" \
     --default-chat-template-kwargs '{"enable_thinking":true}' --tool-call-parser gemma4 \
     --enable-auto-tool-choice --reasoning-parser gemma4 --dtype bfloat16 \
     --tensor-parallel-size 1 --data-parallel-size "${#devices[@]}" --api-server-count 1 \

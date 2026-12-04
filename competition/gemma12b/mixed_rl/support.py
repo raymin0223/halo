@@ -136,6 +136,47 @@ def orchestrator(row, student, customer, seed):
     )
 
 
+def run_support(row, student, customer, seed, *, logprobs_mode):
+    """Run the native support episode and capture only the student's actual vLLM responses.
+
+    Supply the launcher's logprobs mode. The 64/0.95 sampler needs processed probabilities.
+    """
+    from openai import DefaultHttpxClient, OpenAI
+
+    from competition.gemma12b.mixed_rl.oprd_replay import capture_student_turn
+
+    if logprobs_mode != "processed_logprobs":
+        raise ValueError("Support rollout capture requires vLLM --logprobs-mode processed_logprobs")
+    episode = orchestrator(row, student, customer, seed)
+    turns = []
+
+    def capture(response):
+        if response.is_success:
+            response.read()
+            payload = response.json()
+            if payload["model"] != student[0]:
+                raise ValueError("Student engine answered with an unexpected served policy")
+            turns.append(capture_student_turn(payload, logprobs_mode=logprobs_mode, top_k=64, top_p=0.95))
+
+    # Tau's LiteLLM adapter keeps the choice but discards engine-level prompt IDs. Intercept the raw
+    # response on this episode's student client, leaving the simulated customer and other episodes independent.
+    with OpenAI(
+        api_key="local",
+        base_url=student[1],
+        max_retries=0,
+        http_client=DefaultHttpxClient(event_hooks={"response": [capture]}),
+    ) as client:
+        args = episode.agent.llm_args
+        args.update(client=client, logprobs=True, top_logprobs=0, caching=False)
+        args["extra_body"].update(return_token_ids=True, return_tokens_as_token_ids=True)
+        simulation = episode.run()
+    return {
+        "simulation": simulation.model_dump(mode="json", exclude={"messages": {"__all__": {"raw_data"}}}),
+        "student_turns": turns,
+        "assistant_output_tokens": [len(turn["token_ids"]) for turn in turns],
+    }
+
+
 # On Linux each child inherits this clean snapshot and handles precisely one task.
 _clean_env = None
 _clean_hash = None
