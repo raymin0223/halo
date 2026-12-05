@@ -1,5 +1,7 @@
 """Match the native bootstrap traceback against the exact candidate in its pinned repository."""
 
+import hashlib
+import json
 import subprocess
 
 import pytest
@@ -63,3 +65,32 @@ def test_mismatched_patch_or_revision_stays_unscored(case):
         repo, pin, required, patch.replace("+setting = 'unfinished", "+setting = 1"), trace
     )
     assert not software_syntax.verified(repo, {"base_commit": "0" * 40}, required, patch, trace)
+
+
+def test_default_discovery_is_bound_to_both_conftest_control_runs(tmp_path):
+    repo = tmp_path / "branches.git"
+    pin = {"gate_spec_sha256": "spec", "positive_diff_sha256": "gold"}
+    node = "test_core.py::test_core"
+    command = "pytest --disable-warnings --color=no --tb=no --verbose"
+    for label, sha, resolved in (("negative", hashlib.sha256(b"").hexdigest(), False), ("positive", "gold", True)):
+        folder = tmp_path / ("logs-" + label)
+        folder.mkdir()
+        (folder / "test_output.txt").write_text("+ " + command + "\n")
+        (folder / "native-receipt.json").write_text(
+            json.dumps(
+                {
+                    "binding": pin,
+                    "patch_sha256": sha,
+                    "status": "completed",
+                    "native": {"resolved": resolved},
+                    "gate": {"spec_sha256": "spec", "observed": {node: {"setup": "passed", "call": "passed"}}},
+                }
+            )
+        )
+    args = repo, pin, {node}
+    assert software_syntax.default_discovery(*args, "", command, "conftest.py")
+    assert not software_syntax.default_discovery(*args, "", command, "pkg/conftest.py")
+    assert not software_syntax.default_discovery(*args, "+++ b/conftest.py", command, "conftest.py")
+    assert not software_syntax.default_discovery(*args, "", command + " -k other", "conftest.py")
+    (tmp_path / "logs-negative/test_output.txt").write_text("+ pytest -k unrelated\n")
+    assert not software_syntax.default_discovery(*args, "", command, "conftest.py")

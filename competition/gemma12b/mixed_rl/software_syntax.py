@@ -1,6 +1,7 @@
 """Check syntax errors that prevent a calibrated SWE-smith required test file from starting."""
 
 import hashlib
+import json
 import re
 import shlex
 import subprocess
@@ -26,6 +27,39 @@ def bootstrap_trace(path):
     return None
 
 
+def default_discovery(repo, pin, required, patch, command, conftest):
+    if command != "pytest --disable-warnings --color=no --tb=no --verbose" or conftest != "conftest.py":
+        return False
+    if re.search(r"^(?:diff --git a/conftest\.py |\+\+\+ b/conftest\.py$)", patch, re.MULTILINE):
+        return False
+    common = set(required)
+    for name, sha, resolved in (
+        ("negative", hashlib.sha256(b"").hexdigest(), False),
+        ("positive", pin.get("positive_diff_sha256"), True),
+    ):
+        folder = repo.parent / ("logs-" + name)
+        native, output = folder / "native-receipt.json", folder / "test_output.txt"
+        if not native.is_file() or not output.is_file():
+            return False
+        record = json.loads(native.read_bytes())
+        if (
+            record.get("binding") != pin
+            or record.get("patch_sha256") != sha
+            or record.get("status") != "completed"
+            or record["native"].get("resolved") is not resolved
+            or record["gate"].get("spec_sha256") != pin["gate_spec_sha256"]
+        ):
+            return False
+        with output.open("rb") as stream:
+            if sum(line.rstrip() == ("+ " + command).encode() for line in stream) != 1:
+                return False
+        seen = record["gate"].get("observed", {})
+        common.intersection_update(
+            k for k, phases in seen.items() if phases.get("setup") == "passed" and "call" in phases
+        )
+    return bool(common)
+
+
 def verified(repo, pin, required, patch, trace):
     if not trace or len(trace) > 16 * 1024 or not trace.startswith("pytest "):
         return False
@@ -40,9 +74,10 @@ def verified(repo, pin, required, patch, trace):
     except ValueError:
         return False
     directory = Path(conftest[1]).parent
-    if not any(
+    explicit = any(
         node.split("::", 1)[0] in args and Path(node.split("::", 1)[0]).is_relative_to(directory) for node in required
-    ):
+    )
+    if not explicit and not default_discovery(repo, pin, required, patch, trace.splitlines()[0], conftest[1]):
         return False
     name, number, line, kind, reason = source_error.groups()
     header = re.search(
