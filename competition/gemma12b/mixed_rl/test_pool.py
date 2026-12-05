@@ -87,6 +87,70 @@ def test_filter_smith_overlap_preserves_source_release_and_difficulty(tmp_path, 
     assert before == {file: file.read_bytes() for file in files}
 
 
+def test_filter_gold_timeouts_preserves_source_and_can_activate(tmp_path, monkeypatch):
+    monkeypatch.setattr(pool, "BASE", tmp_path)
+    timed_out = {
+        "id": "slow",
+        "domain": "software",
+        "source": "swe_smith",
+        "env": {"dataset_revision": "revision"},
+    }
+    survivors = [{**timed_out, "id": f"issue-{i}"} for i in range(4)]
+    survivors.append({"id": "other", "domain": "research", "source": "research"})
+    rows = [timed_out, *survivors]
+    levels = {row["id"]: "medium" for row in rows}
+    levels["slow"] = "hard"
+    earlier = {"a_prior_filter": ["another-case"]}
+    source = pool.publish(
+        rows, {"software": "input"}, {"compare": 414}, "panel", ["overlap"], levels=levels, derivation=earlier
+    )
+    source_key = source["release"]
+    artifacts = [pool.release_path(source_key, suffix) for suffix in (".jsonl", ".manifest.json", ".labels.json")]
+    before = {path: path.read_bytes() for path in artifacts}
+    ledger = tmp_path / "gold-timeouts.json"
+    proof = {
+        "source": "swe_smith",
+        "dataset_revision": "revision",
+        "report_sha256": "1" * 64,
+        "gold_sha256": "2" * 64,
+        "deadline": "source_test",
+        "timeout_seconds": 240,
+    }
+
+    for invalid_uid, invalid_proof, error in (
+        ("other", proof, "does not match"),
+        ("unknown", proof, "does not match"),
+        ("slow", {**proof, "dataset_revision": "another-revision"}, "does not match"),
+        ("slow", {**proof, "gold_sha256": "not-a-digest"}, "Invalid gold timeout proof"),
+    ):
+        ledger.write_bytes(pool.canonical({"excluded": {invalid_uid: invalid_proof}}))
+        with pytest.raises(ValueError, match=error):
+            pool.filter_gold_timeouts(source_key, ledger, activate=True)
+    assert pool.catalog()[0] == source_key
+
+    ledger.write_bytes(pool.canonical({"excluded": {"slow": proof}}))
+    filtered = pool.filter_gold_timeouts(source_key, ledger)
+    assert pool.catalog()[0] == source_key
+    filtered_key, retained = pool.catalog(filtered["release"])
+    assert {row["id"]: row for row in retained} == {row["id"]: row for row in survivors}
+    assert RouteLabels.load(retained, release=filtered_key).levels == {
+        row["id"]: levels[row["id"]] for row in survivors
+    }
+    assert filtered["derivation"] == {
+        **earlier,
+        "gold_timeout_exclusion_source_release": source_key,
+        "excluded_swe_gold_timeouts": {"slow": proof},
+    }
+    for field in ("source_digests", "panels", "panel_sha256", "excluded_global_overlap"):
+        assert filtered[field] == source[field]
+    assert pool.filter_gold_timeouts(source_key, ledger, activate=True) == filtered
+    assert pool.catalog()[0] == filtered_key
+    with pytest.raises(ValueError, match="source release must be active"):
+        pool.filter_gold_timeouts(source_key, ledger, activate=True)
+    assert pool.filter_gold_timeouts(filtered_key, ledger, activate=True) == filtered
+    assert before == {path: path.read_bytes() for path in artifacts}
+
+
 def test_patch_paths_include_old_and_new_paths_in_rename():
     patch = "diff --git a/old.py b/new.py\nsimilarity index 100%\nrename from old.py\nrename to new.py\n"
     assert pool.patch_paths(patch) == {"old.py", "new.py"}

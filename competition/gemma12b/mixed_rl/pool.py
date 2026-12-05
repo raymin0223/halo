@@ -112,7 +112,19 @@ def overlaps_panel(panel, row):
     )
 
 
-def publish(rows, inputs, sizes, panel_hash, excluded, *, levels=None, previous=None, activate=True, derivation=None):
+def publish(
+    rows,
+    inputs,
+    sizes,
+    panel_hash,
+    excluded,
+    *,
+    levels=None,
+    previous=None,
+    activate=True,
+    derivation=None,
+    immutable_manifest=False,
+):
     payload = b"".join(canonical(r) + b"\n" for r in sorted(rows, key=lambda r: r["id"]))
     key = digest(payload)
     manifest = {
@@ -131,7 +143,7 @@ def publish(rows, inputs, sizes, panel_hash, excluded, *, levels=None, previous=
         fcntl.flock(lock, fcntl.LOCK_EX)
         if previous is not None:
             if json.loads(active.read_bytes()) != previous:
-                raise ValueError("The active catalog changed while selecting research tasks")
+                raise ValueError("The active catalog changed while preparing the new release")
             if key == previous["release"]:
                 current_labels = previous.get("routing_labels_sha256")
                 if levels is not None and current_labels and current_labels != digest(canonical(levels)):
@@ -151,7 +163,11 @@ def publish(rows, inputs, sizes, panel_hash, excluded, *, levels=None, previous=
             new_labels = canonical(levels)
             manifest["routing_labels_sha256"] = digest(new_labels)
         manifest_path = release_path(key, ".manifest.json")
-        if not activate and manifest_path.exists() and json.loads(manifest_path.read_bytes()) != manifest:
+        if (
+            (not activate or immutable_manifest)
+            and manifest_path.exists()
+            and json.loads(manifest_path.read_bytes()) != manifest
+        ):
             raise ValueError("Cannot change the manifest of a published release")
         if new_labels is not None:
             atomic(label_path, new_labels)
@@ -389,6 +405,74 @@ def filter_smith_overlap(source_release):
     )
 
 
+def filter_gold_timeouts(source_release, ledger, *, activate=False):
+    """Derive a catalog from reviewed, revision-bound gold timeouts."""
+    from competition.gemma12b.mixed_rl.routing import RouteLabels
+
+    previous = json.loads((BASE / "catalog.json").read_bytes()) if activate else None
+    key, original = catalog(source_release)
+    if previous is not None and previous["release"] != key:
+        raise ValueError("The source release must be active to activate the gold timeout filter")
+    source = json.loads(release_path(key, ".manifest.json").read_bytes())
+    records = json.loads(ledger.read_bytes())
+    if source["release"] != key or not isinstance(records, dict) or not isinstance(records.get("excluded"), dict):
+        raise ValueError("Invalid source manifest or gold timeout ledger")
+
+    derivation = dict(source.get("derivation", {}))
+    already_excluded = derivation.get("excluded_swe_gold_timeouts", {})
+    by_id = {row["id"]: row for row in original}
+    exclusions = {}
+    for uid, record in records["excluded"].items():
+        if (
+            not isinstance(record, dict)
+            or record.get("source") not in ("swe_smith", "swe_gym")
+            or not isinstance(record.get("dataset_revision"), str)
+            or not record["dataset_revision"]
+            or record.get("deadline") not in ("source_test", "whole_case")
+            or type(record.get("timeout_seconds")) is not int
+            or record["timeout_seconds"] <= 0
+            or any(
+                not isinstance(record.get(field), str) or not re.fullmatch(r"[a-f0-9]{64}", record[field])
+                for field in ("report_sha256", "gold_sha256")
+            )
+        ):
+            raise ValueError(f"Invalid gold timeout proof: {uid}")
+        row = by_id.get(uid)
+        if row is None and already_excluded.get(uid) == record:
+            continue
+        if (
+            row is None
+            or row["domain"] != "software"
+            or row["source"] != record["source"]
+            or row.get("env", {}).get("dataset_revision") != record["dataset_revision"]
+        ):
+            raise ValueError(f"Gold timeout task or source revision does not match: {uid}")
+        exclusions[uid] = record
+
+    if not exclusions and not activate:
+        return source
+    retained = [row for row in original if row["id"] not in exclusions]
+    if sum(row["domain"] == "software" for row in retained) < 4:
+        raise ValueError("Four distinct software problems required after filtering")
+    old_levels = RouteLabels.load(original, release=key).levels
+    levels = {row["id"]: old_levels[row["id"]] for row in retained}
+    if exclusions:
+        derivation["gold_timeout_exclusion_source_release"] = key
+        derivation["excluded_swe_gold_timeouts"] = {**already_excluded, **exclusions}
+    return publish(
+        retained,
+        source["source_digests"],
+        source["panels"],
+        source["panel_sha256"],
+        source["excluded_global_overlap"],
+        levels=levels,
+        previous=previous,
+        activate=activate,
+        derivation=derivation if exclusions or "derivation" in source else None,
+        immutable_manifest=True,
+    )
+
+
 def actor_rows(manifest, rows):
     """Expose only the public student prompt and opaque environment routing fields."""
     by_id = {r["id"]: r for r in rows}
@@ -502,6 +586,10 @@ def main():
     replace.add_argument("--no-activate", action="store_true", help="Write the release without activating it")
     filter_smith = sub.add_parser("filter-smith-overlap")
     filter_smith.add_argument("release", help="Source catalog SHA-256 release to filter")
+    filter_gold = sub.add_parser("filter-gold-timeouts")
+    filter_gold.add_argument("release", help="Source catalog SHA-256 release to filter")
+    filter_gold.add_argument("ledger", type=Path, help="Reviewed and bound gold timeout records as JSON")
+    filter_gold.add_argument("--activate", action="store_true", help="Make the filtered release the active catalog")
     sample = sub.add_parser("draw")
     sample.add_argument("--policy", required=True)
     sample.add_argument("--step", type=int, required=True)
@@ -527,6 +615,8 @@ def main():
         )
     elif args.command == "filter-smith-overlap":
         print(json.dumps(filter_smith_overlap(args.release)))
+    elif args.command == "filter-gold-timeouts":
+        print(json.dumps(filter_gold_timeouts(args.release, args.ledger, activate=args.activate)))
     else:
         key, rows = catalog()
         value = draw(key, rows, args.policy, args.step, args.seed, verified_only=args.verified_only)

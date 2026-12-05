@@ -167,6 +167,37 @@ def test_exclude_only_bound_successful_pytest_with_missing_gold_nodes(tmp_path, 
     assert control_disposition(task) is None
 
 
+def test_gold_timeout_archive_survives_a_later_calibration(tmp_path, monkeypatch):
+    pin = {"dataset_revision": "release", "fixture_sha256": "fixture", "positive_diff_sha256": rewards.digest(b"gold")}
+    task = {"source": "swe_smith", "id": "issue", "env": {"dataset_revision": "release"}}
+    fixture = tmp_path / "fixture"
+    path = fixture / "logs-positive/native-receipt.json"
+    path.parent.mkdir(parents=True)
+    (fixture / "positive.diff").write_bytes(b"gold")
+    monkeypatch.delenv(PATCH_CPUS_ENV, raising=False)
+    monkeypatch.delenv(GUEST_CPUS_ENV, raising=False)
+    monkeypatch.setattr(rewards, "native_inputs", lambda _: ({}, pin))
+    monkeypatch.setattr(rewards, "asset_dir", lambda _: fixture)
+    monkeypatch.setattr(rewards, "deleted_actor_sources", lambda *_: [])
+    monkeypatch.setattr(prepare_round, "ROOT", tmp_path)
+    monkeypatch.setattr(prepare_round, "BASE", tmp_path / "pool")
+
+    receipt = {"status": "timeout", "binding": pin, "patch_sha256": pin["positive_diff_sha256"], "source_timeout": 240}
+    raw = json.dumps(receipt).encode()
+    path.write_bytes(raw)
+    assert "positive control exceeded" in control_disposition(task, fresh_since=0)
+    folder = tmp_path / "pool/software/gold-timeouts" / rewards.digest(raw)
+    record = json.loads((folder / "record.json").read_bytes())
+    assert record["id"] == "issue" and record["deadline"] == "source_test" and record["timeout_seconds"] == 240
+    assert record["report_sha256"] == rewards.digest(raw)
+
+    receipt["patch_sha256"] = rewards.digest(b"candidate")
+    path.write_text(json.dumps(receipt))
+    assert control_disposition(task, fresh_since=0) is None
+    assert (tmp_path / record["receipt"]).read_bytes() == raw
+    assert list(folder.parent.iterdir()) == [folder]
+
+
 def test_observer_reads_unittest_exception_after_pytest_builds_report():
     node = SimpleNamespace(nodeid="test_case")
     observer = RequiredFailures({node.nodeid}, "manifest")

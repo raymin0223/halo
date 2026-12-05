@@ -61,7 +61,13 @@ One CPU benchmark graded six identical sqlparse patches in a fresh guest per arm
 
 The 8-vCPU guest graded the same six patches in 168.68 seconds, including guest startup. Docker reported two running grading containers, each capped at four CPUs and 8 GiB of RAM. All six verdicts matched both prior runs. The separate large-guest calibration took 113.33 seconds. The timing comparison and receipts are in `private_record/phase1/jobs/mixed-swe-8vcpu-dual-pj2q73b1/`.
 
-In mixed RL, a bound native test timeout excludes the issue's full rollout group from the current update. The controller records the timeout for that patch and fixture in the round directory, so final grading can reuse the inconclusive outcome. A worker outage without a bound deadline follows the existing retry path. A timed-out issue can be drawn again in a later round.
+In mixed RL, a bound native test timeout excludes the issue's full rollout group from the current update. The controller records the timeout for that patch and fixture in the round directory, so final grading can reuse the inconclusive outcome. A worker outage without a bound deadline follows the existing retry path. A candidate patch timeout alone leaves the issue eligible for a later draw.
+
+### Reviewed gold-control timeouts
+
+The active mixed-RL catalog and the fresh E4B recipe use release `ea62bf6b6787fb0c1403db1ea11c6bfe81a9c72e167f278b41c4b89645efa2bf`. It excludes two RoaringBitmap and two Astroid SWE-smith issues whose pinned gold controls exceeded the 240-second test deadline. The Software pool contains 2,549 issues, comprising 1,909 SWE-smith and 640 SWE-Gym tasks. The prior catalog, historical rounds, and the remaining difficulty labels are preserved in their recorded releases. [Reviewed ledger](../mixed_rl/swe_gold_timeouts.json)
+
+Future verified gold-control timeouts are archived with their original receipt under `private_record/phase1/mixed-rl/software/gold-timeouts/`. Review the fixture, gold patch, and resource-bound receipt before adding it to the exclusion ledger. Run `python -m competition.gemma12b.mixed_rl.pool filter-gold-timeouts ACTIVE_RELEASE competition/gemma12b/mixed_rl/swe_gold_timeouts.json --activate` to apply reviewed exclusions to the active source release.
 
 ## December 4 · Source-native grading control
 

@@ -10,13 +10,53 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from competition.gemma12b.mixed_rl.pool import BASE, ROOT, catalog, digest, verify_group
+from competition.gemma12b.mixed_rl.pool import BASE, ROOT, atomic, canonical, catalog, digest, verify_group
 from competition.gemma12b.mixed_rl.software_limits import patch_cpus
 from competition.gemma12b.mixed_rl.software_reward import control_directory, grading_binding
 
 
 class FixtureUnscorable(RuntimeError):
     """Native control evidence makes this specific issue ineligible in the current round."""
+
+
+def archive_gold_timeout(task, pin, fixture_dir, receipt_path, raw):
+    """Preserve a verified positive-control timeout independently of future calibrations."""
+    receipt = json.loads(raw)
+    gold = fixture_dir / "positive.diff"
+    expected_path = control_directory(fixture_dir) / "logs-positive/native-receipt.json"
+    deadline, seconds = receipt.get("deadline", "source_test"), receipt.get("source_timeout")
+    if (
+        receipt_path != expected_path
+        or receipt.get("status") != "timeout"
+        or receipt.get("binding") != pin
+        or pin["dataset_revision"] != task["env"]["dataset_revision"]
+        or receipt.get("patch_sha256") != pin["positive_diff_sha256"]
+        or deadline not in {"source_test", "whole_case"}
+        or type(seconds) is not int
+        or seconds <= 0
+        or not gold.is_file()
+        or digest(gold.read_bytes()) != pin["positive_diff_sha256"]
+    ):
+        return None
+    report_sha = digest(raw)
+    folder = BASE / "software/gold-timeouts" / report_sha
+    archived = folder / "native-receipt.json"
+    record = {
+        "id": task["id"],
+        "source": task["source"],
+        "dataset_revision": pin["dataset_revision"],
+        "fixture_sha256": pin["fixture_sha256"],
+        "gold_sha256": pin["positive_diff_sha256"],
+        "report_sha256": report_sha,
+        "deadline": deadline,
+        "timeout_seconds": seconds,
+        "receipt": str(archived.relative_to(ROOT)),
+        "original_receipt": str(receipt_path.relative_to(ROOT)),
+        "grading_resources": pin.get("grading_resources", {"cpus": 2, "memory_gib": 4, "guest_cpus": 4}),
+    }
+    atomic(archived, raw)
+    atomic(folder / "record.json", canonical(record))
+    return record
 
 
 def reverted_gold_file(folder, pin, node):
@@ -61,7 +101,8 @@ def control_disposition(task, *, fresh_since=None):
         path = folder / ("logs-" + label) / "native-receipt.json"
         if not path.is_file():
             continue
-        record = json.loads(path.read_bytes())
+        raw = path.read_bytes()
+        record = json.loads(raw)
         if record.get("binding") != pin or record.get("patch_sha256") != expected:
             continue
         if label == "positive" and task["source"] == "swe_smith" and record.get("status") == "completed":
@@ -91,6 +132,8 @@ def control_disposition(task, *, fresh_since=None):
                 ):
                     return f"{iid} native grader restored {file} after applying the gold patch"
         if fresh_since is not None and path.stat().st_mtime_ns >= fresh_since and record.get("status") == "timeout":
+            if label == "positive":
+                archive_gold_timeout(task, pin, fixture_dir, path, raw)
             deadline = record.get("deadline", "source_test")
             return f"{iid} {label} control exceeded its {deadline} deadline ({record['source_timeout']} s)"
     return None
