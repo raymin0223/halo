@@ -6,12 +6,12 @@ import socket
 import subprocess
 import sys
 from collections import Counter
-from concurrent.futures import Future
+from concurrent.futures import CancelledError, Future
 from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Thread, Timer
+from threading import Condition, Event, Thread, Timer
 from types import SimpleNamespace
 
 import httpx
@@ -356,32 +356,89 @@ def test_delayed_fixture_never_occupies_a_software_worker(tmp_path, local_round,
     assert control.result() == second
 
 
-def test_customer_slot_changes_depth_only_after_ready_and_releases_all_models():
-    actions = []
+@pytest.fixture
+def serving_round(local_round):
+    _, tasks, *_ = local_round
+    labels = RouteLabels.from_levels(tasks.values(), dict.fromkeys(tasks, "medium"))
+    return draw("release", list(tasks.values()), "policy", 0, each=2, generations=8, difficulty=labels)
+
+
+@pytest.fixture
+def gpu_servers(monkeypatch):
+    changed = Condition()
+    active = {}
+    launches = []
+    block_start = Event()
+    blocked = Event()
+    cancelled = Event()
 
     @contextmanager
-    def model(depth, cancel):
-        actions.append(("start", depth))
+    def model(checkpoint, alias, port, gpu, logfile, *, cancel=None, **kwargs):
+        with changed:
+            assert gpu not in active
+            assert port not in [other_port for _, other_port in active.values()]
+            active[gpu] = (alias, port)
+            launches.append((alias, checkpoint))
+            changed.notify_all()
         try:
-            yield f"extra-{depth}"
+            if block_start.is_set():
+                blocked.set()
+                assert cancel is not None and cancel.wait(timeout=5)
+                cancelled.set()
+                raise CancelledError
+            yield f"http://127.0.0.1:{port}/v1"
         finally:
-            actions.append(("stop", depth))
+            with changed:
+                del active[gpu]
+                changed.notify_all()
 
+    def wait_for(*aliases):
+        with changed:
+            expected = Counter(aliases)
+            matches = changed.wait_for(lambda: Counter(a for a, _ in active.values()) == expected, timeout=3)
+            assert matches, (active, expected)
+
+    monkeypatch.setattr(online, "server", model)
+    return SimpleNamespace(
+        wait_for=wait_for, launches=launches, block_start=block_start, blocked=blocked, cancelled=cancelled
+    )
+
+
+def test_all_available_gpus_follow_the_remaining_depth(tmp_path, serving_round, gpu_servers):
     with ExitStack() as stack:
-        owner = stack.enter_context(ExitStack())
-        owner.enter_context(model(0, None))
-        routes = ReplicaRoutes({1: "p1", 2: "p2", 3: "p3"})
-        spare = online.SpareReplica(stack, owner, routes, model)
-        assert actions == [("start", 0)]
-        spare(Counter({1: 1, 3: 2}))
-        spare.thread.submit(lambda: None).result(timeout=3)
-        assert actions == [("start", 0), ("stop", 0), ("start", 3)]
-        assert list(routes.by_depth[3]) == ["p3", "extra-3"]
-        spare(Counter({1: 3}))
-        spare.thread.submit(lambda: None).result(timeout=3)
-        assert list(routes.by_depth[3]) == ["p3"] and list(routes.by_depth[1]) == ["p1", "extra-1"]
-        spare(Counter())
-    assert actions[-3:] == [("stop", 3), ("start", 1), ("stop", 1)]
+        students, customer, rebalance = online.round_servers(stack, "new-student", "policy", tmp_path, serving_round)
+        assert {depth: pair[0] for depth, pair in students.items()} == {d: f"policy-p{d}" for d in (1, 2, 3)}
+        assert customer[0] == "gemma-base" and customer[1]
+        gpu_servers.wait_for("policy-p1", "policy-p2", "policy-p3", "gemma-base")
+        # The pending two-pass episode needs its home server once its fixture becomes ready.
+        rebalance(Counter({3: 5}), Counter({2: 1, 3: 5}), 1)
+        gpu_servers.wait_for("policy-p2", "policy-p3", "policy-p3", "gemma-base")
+        rebalance(Counter({3: 5}), Counter({3: 5}), 0)
+        gpu_servers.wait_for(*(["policy-p3"] * 4))
+    gpu_servers.wait_for()
+    assert Counter(alias for alias, _ in gpu_servers.launches) == Counter(
+        {"policy-p1": 1, "policy-p2": 1, "policy-p3": 4, "gemma-base": 1}
+    )
+
+
+def test_ending_a_round_cancels_replica_startup(tmp_path, serving_round, gpu_servers):
+    with ExitStack() as stack:
+        _, _, rebalance = online.round_servers(stack, "new-student", "policy", tmp_path, serving_round)
+        gpu_servers.block_start.set()
+        rebalance(Counter({3: 5}), Counter({3: 5}), 0)
+        assert gpu_servers.blocked.wait(timeout=3)
+    assert gpu_servers.cancelled.is_set()
+    gpu_servers.wait_for()
+
+
+def test_only_an_idle_redundant_backend_can_change_depth():
+    routes = ReplicaRoutes({1: "home"})
+    routes.add(1, "spare")
+    with routes.request(1) as active:
+        assert active == "home"
+        assert not routes.release_idle_replica(1, active)
+        assert routes.release_idle_replica(1, "spare")
+    assert not routes.release_idle_replica(1, "home")
 
 
 def test_router_preserves_native_request_and_two_turns_can_use_different_replicas():
@@ -426,27 +483,19 @@ def test_router_preserves_native_request_and_two_turns_can_use_different_replica
         assert client.get(endpoints[1] + "/forbidden").status_code == 404
 
 
-def test_round_with_cached_customer_skips_frozen_server_and_routes_to_same_policy(tmp_path, local_round, monkeypatch):
-    manifest, *_ = local_round
-    for group in manifest["groups"]:
-        if group["domain"] == "support":
-            d = tmp_path / "episodes" / group["group"]
-            d.mkdir(parents=True)
-            for row in group["rollouts"]:
-                (d / f"{row['index']}.json").write_text("{}")
-    models = []
-
-    @contextmanager
-    def fake_server(checkpoint, alias, port, gpu, logfile, **kwargs):
-        models.append((alias, gpu, checkpoint))
-        yield f"http://127.0.0.1:{port}/v1"
-
-    monkeypatch.setattr(online, "server", fake_server)
+def test_resume_starts_four_replicas_only_for_outstanding_depth(tmp_path, serving_round, gpu_servers):
+    # Simulate a partial round with five missing receipts for one three-pass SWE issue.
+    target = next(g for g in serving_round["groups"] if g["domain"] == "software" and g["loop_num_passes"] == 3)
+    for group in serving_round["groups"]:
+        directory = tmp_path / "episodes" / group["group"]
+        directory.mkdir(parents=True)
+        for draw_slot in group["rollouts"]:
+            if group != target or draw_slot["index"] >= 5:
+                (directory / f"{draw_slot['index']}.json").write_text("{}")
     with ExitStack() as stack:
-        endpoints, customer, spare = online.round_servers(stack, "new-student", "policy", tmp_path, manifest)
+        students, customer, _ = online.round_servers(stack, "new-student", "policy", tmp_path, serving_round)
         assert customer == ("gemma-base", None)
-        assert {pair[0] for pair in endpoints.values()} == {"policy-p1", "policy-p2", "policy-p3"}
-        spare(Counter({2: 3}))
-        spare.thread.submit(lambda: None).result(timeout=3)
-    assert ("policy-p2", "3", "new-student") in models
-    assert all(cp == "new-student" for _, _, cp in models)
+        assert students[3][0] == "policy-p3" and students[3][1]
+        gpu_servers.wait_for(*(["policy-p3"] * 4))
+    gpu_servers.wait_for()
+    assert gpu_servers.launches == [("policy-p3", "new-student")] * 4

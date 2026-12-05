@@ -110,6 +110,9 @@ def collect(folder, manifest, tasks, student, customer, controls, *, workers, sp
         deferred = defaultdict(list)
         total = sum(len(g["rollouts"]) for g in groups)
         support_left = sum(len(g["rollouts"]) for g in groups if g["domain"] == "support")
+        remaining = Counter()
+        for group in groups:
+            remaining[group["loop_num_passes"]] += len(group["rollouts"])
         ready = Counter()
 
         def submit(group, draw, needs_model):
@@ -139,14 +142,15 @@ def collect(folder, manifest, tasks, student, customer, controls, *, workers, sp
             control.add_done_callback(lambda done: events.put(("ready", done)))
         errors = []
         while len(outputs) < total:
-            if spare is not None and not support_left:
-                spare(ready)
+            if spare is not None:
+                spare(ready, remaining, support_left)
             kind, event = events.get()
             if kind == "ready":
                 for group, draw in deferred.pop(event):
                     submit_prepared(group, draw, event)
                 continue
             group, draw, needs_model, future = event
+            remaining[group["loop_num_passes"]] -= 1
             if group["domain"] == "support":
                 support_left -= 1
             if needs_model:
@@ -192,7 +196,7 @@ def collect(folder, manifest, tasks, student, customer, controls, *, workers, sp
                     flush=True,
                 )
         if spare is not None:
-            spare(Counter())
+            spare(Counter(), Counter(), 0)
         for warm in warming:
             try:
                 warm.result()
@@ -259,93 +263,151 @@ def student_server(checkpoint, policy, folder, depth, gpu, port, *, cancel=None)
     )
 
 
-class SpareReplica:
-    """Recycle the customer's GPU only after its last episode and an equal-depth workload is ready."""
+def extra_depth(ready, assigned):
+    """Choose a depth with more runnable episodes than assigned GPUs."""
+    return max(
+        (d for d, count in ready.items() if count > assigned[d]),
+        key=lambda d: ready[d] * (d + 1) / (assigned[d] + 1),
+        default=None,
+    )
 
-    def __init__(self, stack, owner, routes, factory):
-        # This one-thread executor owns every transition of the customer/replica lifecycle.
+
+class RolloutSlot:
+    """Serialize server shutdown and startup on a single physical GPU."""
+
+    def __init__(self, stack, gpu, depth, url, owner, routes, factory):
+        self.gpu = gpu
+        self.depth = depth
+        self.url = url
+        self.transition = None
         self.owner = owner
         self.routes = routes
         self.factory = factory
-        self.depth = 0  # The customer owns GPU 3 until support completes.
         self.cancel = Event()
-        stack.callback(owner.close)
         self.thread = stack.enter_context(ThreadPoolExecutor(1))
         stack.callback(self.stop_startup)
 
     def stop_startup(self):
         self.cancel.set()
 
-    def __call__(self, ready):
-        if self.depth and ready[self.depth] > 0:
-            return
-        # Two simultaneous episodes can use two replicas. Deeper calls execute more physical layers.
-        depth = max((d for d in ready if ready[d] >= 2), key=lambda d: ready[d] * (d + 1), default=None)
-        if depth == self.depth:
-            return
+    def move(self, depth):
         self.depth = depth
+        self.url = None
         self.cancel.set()
         self.cancel = Event()
-        self.thread.submit(self.replace, depth, self.cancel)
+        self.transition = self.thread.submit(self.replace, depth, self.cancel)
+
+    def available(self):
+        if self.transition is not None and self.transition.done():
+            self.url = self.transition.result()
+            self.transition = None
+        # A failed optional startup must not count toward the target depth's capacity.
+        return self.depth in (None, 0) or self.transition is not None or self.url is not None
 
     def replace(self, depth, cancel):
         self.owner.close()
         if depth is None or cancel.is_set():
             return
         try:
-            url = self.owner.enter_context(self.factory(depth, cancel))
+            url = self.owner.enter_context(self.factory(depth, self.gpu, cancel))
         except CancelledError:
             return
         except Exception as exc:
-            print(f"GPU 3 replica startup failed for depth {depth}; primary continues: {exc!r}", flush=True)
+            print(f"GPU {self.gpu} extra depth-{depth} startup failed: {exc!r}", flush=True)
             return
         if cancel.is_set():
             self.owner.close()
             return
         self.routes.add(depth, url)
         self.owner.callback(self.routes.remove, depth, url)
-        print(f"GPU 3 now serving additional depth-{depth} student at {url}", flush=True)
+        print(f"GPU {self.gpu} now serving depth-{depth} student at {url}", flush=True)
+        return url
 
 
 def round_servers(stack, checkpoint, policy, folder, manifest):
-    # The owner stays live until the background lifecycle thread joins at round exit.
-    owner = stack.enter_context(ExitStack())
-    configs = {
-        depth: student_server(checkpoint, policy, folder, depth, depth - 1, FIRST_PORT + depth) for depth in (1, 2, 3)
-    }
-    need_customer = any(
-        not (folder / "episodes" / g["group"] / f"{r['index']}.json").exists()
-        and not support_limits.saved_limit(folder, manifest, g, r)
-        for g in manifest["groups"]
-        if g["domain"] == "support"
-        for r in g["rollouts"]
-    )
+    pending = Counter()
+    need_customer = False
+    for g in manifest["groups"]:
+        for draw in g["rollouts"]:
+            saved = folder / "episodes" / g["group"] / f"{draw['index']}.json"
+            if saved.exists() or support_limits.saved_limit(folder, manifest, g, draw):
+                continue
+            pending[g["loop_num_passes"]] += 1
+            need_customer |= g["domain"] == "support"
+
+    # Keep a home for each unfinished depth, including issues waiting for CPU fixture controls.
+    depths = [d if pending[d] else None for d in (1, 2, 3)] + [0 if need_customer else None]
+    assigned = Counter(depths)
+    for gpu, depth in enumerate(depths):
+        if depth is None:
+            depths[gpu] = extra_depth(pending, assigned)
+            assigned[depths[gpu]] += 1
+
+    owners = [stack.enter_context(ExitStack()) for _ in depths]
     customer = "gemma-base"
-    if need_customer:
-        configs[0] = server(oprd100.REFERENCE, customer, FIRST_PORT, "3", folder / "customer.log", images=False)
+
+    def launch(depth, gpu, cancel=None):
+        if depth == 0:
+            return server(oprd100.REFERENCE, customer, FIRST_PORT, str(gpu), folder / "customer.log", images=False)
+        return student_server(checkpoint, policy, folder, depth, gpu, FIRST_PORT + 1 + gpu, cancel=cancel)
+
     raw = {}
+    failed = {}
     with ThreadPoolExecutor(4) as start:
-        futures = {start.submit(cm.__enter__): (key, cm) for key, cm in configs.items()}
-        failures = []
-        for f in as_completed(futures):
-            key, cm = futures[f]
+        futures = {
+            start.submit(owners[gpu].enter_context, launch(depth, gpu)): gpu
+            for gpu, depth in enumerate(depths)
+            if depth is not None
+        }
+        for future in as_completed(futures):
+            gpu = futures[future]
             try:
-                raw[key] = f.result()
+                raw[gpu] = future.result()
             except Exception as exc:
-                failures.append(exc)
+                failed[gpu] = exc
             else:
-                (owner if key == 0 else stack).push(cm)
-                print(f"server ready depth={key} {raw[key]}", flush=True)
-        if failures:
-            raise failures[0]
-    customer_url = raw.pop(0, None)
-    routes, urls = stack.enter_context(route_students(raw))
-    students = {d: (actor_alias(policy, d), url) for d, url in urls.items()}
+                print(f"GPU {gpu} server ready depth={depths[gpu]} {raw[gpu]}", flush=True)
+    for gpu, exc in failed.items():
+        if not any(depths[live] == depths[gpu] for live in raw):
+            raise exc
+        print(f"GPU {gpu} optional rollout replica unavailable: {exc!r}", flush=True)
 
-    def duplicate(depth, cancel):
-        return student_server(checkpoint, policy, folder, depth, 3, FIRST_PORT + 5, cancel=cancel)
+    customer_url = raw.pop(3) if need_customer else None
+    primaries = {depths[gpu]: url for gpu, url in raw.items()}
+    routes, urls = stack.enter_context(route_students(primaries))
+    for gpu, url in raw.items():
+        depth = depths[gpu]
+        if url != primaries[depth]:
+            routes.add(depth, url)
+        owners[gpu].callback(routes.remove, depth, url)
+    students = {d: (actor_alias(policy, d), urls.get(d)) for d in (1, 2, 3)}
+    slots = [
+        RolloutSlot(stack, gpu, depth, raw.get(gpu), owners[gpu], routes, launch)
+        for gpu, depth in enumerate(depths)
+        if gpu not in failed
+    ]
 
-    return students, (customer, customer_url), SpareReplica(stack, owner, routes, duplicate)
+    def rebalance(ready, remaining, support_left):
+        available = [slot for slot in slots if slot.available()]
+        assigned = Counter(slot.depth for slot in available)
+        for slot in available:
+            depth = slot.depth
+            if depth == 0 and support_left:
+                continue
+            target = extra_depth(ready, assigned)
+            if depth == target:
+                continue
+            if remaining[depth] and (
+                target is None
+                or assigned[depth] <= max(1, ready[depth])
+                or not routes.release_idle_replica(depth, slot.url)
+            ):
+                continue
+            assigned[depth] -= 1
+            assigned[target] += 1
+            slot.move(target)
+
+    return students, (customer, customer_url), rebalance
 
 
 def train(run_dir, until):

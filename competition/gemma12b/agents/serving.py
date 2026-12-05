@@ -83,12 +83,23 @@ class ReplicaRoutes:
 
     def remove(self, depth, url):
         with self.lock:
-            del self.by_depth[depth][url]
+            self.by_depth[depth].pop(url, None)
+
+    def release_idle_replica(self, depth, url):
+        """Atomically stop new calls to a spare without disturbing an in-flight request."""
+        with self.lock:
+            peers = self.by_depth[depth]
+            if len(peers) > 1 and peers.get(url) == 0:
+                del peers[url]
+                return True
+            return False
 
     @contextmanager
     def request(self, depth):
         with self.lock:
             peers = self.by_depth[depth]
+            if not peers:
+                raise ConnectionError(f"No active rollout server for depth {depth}")
             url = min(peers, key=peers.get)
             # Reinsert at the end to alternate peers with equal in-flight counts.
             peers[url] = peers.pop(url) + 1
