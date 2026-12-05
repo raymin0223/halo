@@ -22,6 +22,7 @@ STUDENT_REFERENCE_RECIPE = "inkling-oprd100-split-qkv-31bit-minus-student-v1"
 REVERSE_KL_RECIPE = "inkling-oprd100-split-qkv-31bit-reverse-kl-v1"
 REFERENCE_SOURCES = ("checkpoint", "student")
 GUIDANCE_DIRECTIONS = ("logit-delta", "reverse-kl")
+PREFIX_REUSE_MODES = ("all", "nested", "frozen", "off")
 UPDATES = 100
 ANNEAL = 45
 LR_WARMUP = 5
@@ -80,7 +81,14 @@ def draw_next(checkpoints, run_dir):
 
 
 def updater_command(
-    folder, student, output, update, *, reference_source="checkpoint", guidance_direction="logit-delta"
+    folder,
+    student,
+    output,
+    update,
+    *,
+    reference_source="checkpoint",
+    guidance_direction="logit-delta",
+    prefix_reuse="all",
 ):
     rates = schedule(update)
     reference_args = (
@@ -98,6 +106,8 @@ def updater_command(
         *reference_args,
         "--guidance-direction",
         guidance_direction,
+        "--prefix-reuse",
+        prefix_reuse,
         "--round",
         str(folder / "round.json"),
         "--receipts",
@@ -188,6 +198,7 @@ def ensure_grading_healthy(graded):
 def run(args):
     reference_source = getattr(args, "reference_source", "checkpoint")
     guidance_direction = getattr(args, "guidance_direction", "logit-delta")
+    prefix_reuse = getattr(args, "prefix_reuse", "all")
     run_dir, recipe = run_settings(args.run_dir, reference_source, guidance_direction)
     if args.command == "plan":
         print(
@@ -197,6 +208,7 @@ def run(args):
                     "teacher": str(TEACHER),
                     "reference_source": reference_source,
                     "guidance_direction": guidance_direction,
+                    "prefix_reuse": prefix_reuse,
                     "teacher_reference": str(REFERENCE) if reference_source == "checkpoint" else None,
                     "run_dir": str(run_dir),
                     "updates": UPDATES,
@@ -242,6 +254,7 @@ def run(args):
                         checkpoints.update + 1,
                         reference_source=reference_source,
                         guidance_direction=guidance_direction,
+                        prefix_reuse=prefix_reuse,
                     ),
                     cwd=ROOT,
                     check=True,
@@ -256,6 +269,7 @@ if __name__ == "__main__":
     parser.add_argument("--run-dir", type=Path)
     parser.add_argument("--reference-source", choices=REFERENCE_SOURCES, default="checkpoint")
     parser.add_argument("--guidance-direction", choices=GUIDANCE_DIRECTIONS, default="logit-delta")
+    parser.add_argument("--prefix-reuse", choices=PREFIX_REUSE_MODES, default="all")
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("plan", "draw", "evaluate20"):
         commands.add_parser(name)

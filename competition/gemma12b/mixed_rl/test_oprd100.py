@@ -35,6 +35,7 @@ def test_updater_uses_cross_model_reference_and_full_gradients(n):
     assert Path(value("--teacher")) == TEACHER
     assert Path(value("--reference")) == REFERENCE
     assert value("--guidance-direction") == "logit-delta"
+    assert value("--prefix-reuse") == "all"
     assert value("--support-top-k") == "100"
     assert "--require-full-sampling" in cli
     assert "--full-loop-backprop" in cli
@@ -54,13 +55,20 @@ def test_detached_student_reference_selects_its_own_run_and_update(
     tmp_path, monkeypatch, capsys, guidance_direction, suffix, recipe, other_recipe
 ):
     monkeypatch.setattr(oprd100, "RUN", tmp_path / "default")
-    args = Namespace(command="plan", run_dir=None, reference_source="student", guidance_direction=guidance_direction)
+    args = Namespace(
+        command="plan",
+        run_dir=None,
+        reference_source="student",
+        guidance_direction=guidance_direction,
+        prefix_reuse="frozen",
+    )
     oprd100.run(args)
     plan = json.loads(capsys.readouterr().out)
     run_dir = Path(plan["run_dir"])
     assert run_dir == tmp_path / f"default{suffix}"
     assert plan["reference_source"] == "student" and plan["teacher_reference"] is None
     assert plan["guidance_direction"] == guidance_direction
+    assert plan["prefix_reuse"] == "frozen"
     folder = run_dir / "rounds/round-0"
     folder.mkdir(parents=True)
     record = manifest(0)
@@ -70,6 +78,7 @@ def test_detached_student_reference_selects_its_own_run_and_update(
     def update(cli, **kwargs):
         assert cli[cli.index("--reference-source") + 1] == "student"
         assert cli[cli.index("--guidance-direction") + 1] == guidance_direction
+        assert cli[cli.index("--prefix-reuse") + 1] == "frozen"
         assert "--reference" not in cli
         assert Path(cli[cli.index("--teacher") + 1]) == TEACHER
         publish(Path(cli[cli.index("--output") + 1]), 1, record)

@@ -6,8 +6,11 @@ import argparse
 import json
 import math
 import shutil
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock
@@ -17,6 +20,8 @@ import torch
 
 from competition.gemma12b.mixed_rl.oprd import guided_logits, student_support
 from competition.gemma12b.mixed_rl.oprd_offload import offload_replay_checkpoints
+from competition.gemma12b.mixed_rl.oprd_prefix import can_reuse_prefixes, replay_prefixes
+from competition.gemma12b.mixed_rl.oprd_prefix_cache import FrozenPrefixReplay, frozen_prefix_lengths
 from competition.gemma12b.mixed_rl.oprd_replay import policy_revision, replay_rows
 from competition.gemma12b.mixed_rl.oprd_scoring import (
     active_hidden,
@@ -70,24 +75,36 @@ def sampled_logps(logits, actions, top_k, top_p):
 GPU_CHECKPOINT_TOKENS = 32_768
 
 
-def partition_replay(rows, workers, *, distribute_offloaded=False):
-    """Assign whole calls deterministically. Prefer replicas without Adam state for long contexts."""
+def _call_shape(row):
+    actions = len(row.token_ids)
+    return len(row.prompt_token_ids) + actions - 1, row.loop_num_passes, actions
+
+
+def _replay_cost(length, depth, actions):
+    # Global attention grows quadratically with context, and sampled actions also use the output head.
+    weight = length * (1 + depth) * (1 + length / GPU_CHECKPOINT_TOKENS) + 2 * actions
+    if length > GPU_CHECKPOINT_TOKENS:
+        weight += 0.5 * length * (depth - 1)
+    return weight
+
+
+def partition_replay(rows, workers, *, distribute_offloaded=False, profile=None):
+    """Assign work deterministically and prefer replicas without Adam state for long contexts."""
     if workers == 1:
         return [rows]
     assignment = [0] * len(rows)
     loads = [0.0] * workers
     scheduled = []
+    orders = []
     for i, row in enumerate(rows):
-        actions = len(row.token_ids)
-        length = len(row.prompt_token_ids) + actions - 1
-        depth = row.loop_num_passes
-        offload = length > GPU_CHECKPOINT_TOKENS
-        # Global attention grows quadratically with context. Replaying an assistant action also
-        # projects the vocabulary; longer multi-pass calls transfer their checkpoint boundaries.
-        weight = length * (1 + depth) * (1 + length / GPU_CHECKPOINT_TOKENS) + 2 * actions
-        if offload:
-            weight += 0.5 * length * (depth - 1)
-        scheduled.append((offload, weight, i))
+        if profile is None:
+            length, depth, actions = _call_shape(row)
+            weight = _replay_cost(length, depth, actions)
+        else:
+            length, depth, weight = profile(row)
+        scheduled.append((length > GPU_CHECKPOINT_TOKENS, weight, i))
+        orders.append((length + 1) * (1 + depth))
+
     offload_workers = range(1, workers) if distribute_offloaded else (workers - 1,)
     # Allocate long calls first so they count against the assigned replica's remaining capacity.
     for offload, weight, i in sorted(scheduled, key=lambda item: item[:2], reverse=True):
@@ -95,101 +112,205 @@ def partition_replay(rows, workers, *, distribute_offloaded=False):
         worker = min(candidates, key=loads.__getitem__)
         assignment[i] = worker
         loads[worker] += weight
-    # Retain the previous within-replica order (including input order for equal weights).
+
     partitions = [[] for _ in range(workers)]
-
-    def replay_order(i):
-        row = rows[i]
-        return (len(row.prompt_token_ids) + len(row.token_ids)) * (1 + row.loop_num_passes)
-
-    for i in sorted(range(len(rows)), key=replay_order, reverse=True):
+    for i in sorted(range(len(rows)), key=orders.__getitem__, reverse=True):
         partitions[assignment[i]].append(rows[i])
     return partitions
 
 
-def accumulate_rows(
-    student,
-    teacher,
-    reference,
-    rows,
-    *,
-    total,
-    strength,
-    negative_scale,
-    chunk_tokens,
-    support_top_k,
-    guidance_direction,
-    locks,
+def _turn_positions(row):
+    start = len(row.prompt_token_ids) - 1
+    return torch.arange(start, start + len(row.token_ids))
+
+
+def _turn_input(row):
+    return {"input_ids": torch.tensor([row.prompt_token_ids + row.token_ids[:-1]], dtype=torch.long)}
+
+
+@dataclass(frozen=True)
+class ReplaySettings:
+    total: int
+    strength: float
+    negative_scale: float
+    chunk_tokens: int
+    support_top_k: int
+    guidance_direction: str
+    merge_student: bool
+    merge_frozen: bool
+    cache_frozen: bool
+
+
+def _backward_student(
+    student, teacher, reference, turns, inputs, positions, teacher_hidden, reference_hidden, statistics, settings
 ):
     device = student.get_input_embeddings().weight.device
-    statistics = torch.zeros(3, device=device)
-    use_teacher = strength > 0 or negative_scale > 0
-    last_report = monotonic()
-    action_tokens = 0
-    for index, row in enumerate(rows, start=1):
-        if index == 1:
-            print(
-                f"Replay {device}: {len(rows)} calls, {sum(len(r.token_ids) for r in rows)} sampled tokens", flush=True
-            )
-        # Predictor p-1 scores the first sampled action. The final action need not enter the backbone.
-        ids = torch.tensor([row.prompt_token_ids + row.token_ids[:-1]], dtype=torch.long)
-        positions = torch.arange(len(row.prompt_token_ids) - 1, ids.size(1))
-        inputs = {"input_ids": ids}
-        if use_teacher:
-            with torch.no_grad():
-                with locks[0]:
-                    teacher_hidden = active_hidden(teacher, inputs, positions)
-                if reference is not None:
-                    with locks[1]:
-                        reference_hidden = active_hidden(reference, inputs, positions)
-        # Deep replay at 32K already uses 137 GiB including Adam state on a B200. Keep
-        # checkpoint boundaries on the host for longer calls, preserving all sampled tokens.
-        offload = device.type == "cuda" and ids.size(1) > GPU_CHECKPOINT_TOKENS
-        with offload_replay_checkpoints() if offload else nullcontext():
-            hidden = active_hidden(student, inputs, positions, depth=row.loop_num_passes)
-        hidden_grad = torch.empty_like(hidden)
+    merged = len(turns) > 1
+    if merged:
+        positions, action_indices = positions.unique(return_inverse=True)
+        action_indices = action_indices.to(device)
+    length = inputs["input_ids"].size(1)
+    # Long calls already use host activations. A merged forward has the length of a real recorded call.
+    offload = device.type == "cuda" and length > GPU_CHECKPOINT_TOKENS
+    with offload_replay_checkpoints() if offload else nullcontext():
+        hidden = active_hidden(student, inputs, positions, depth=turns[0].loop_num_passes)
+    # Aggregate repeated predictor gradients in FP32 when several actions use the same hidden state.
+    hidden_grad = torch.zeros_like(hidden, dtype=torch.float32) if merged else torch.empty_like(hidden)
+    offset = 0
+    for row in turns:
         actions = torch.tensor(row.token_ids, device=device)
         old = torch.tensor(row.token_logprobs, device=device, dtype=torch.float32)
-        for start in range(0, len(actions), chunk_tokens):
-            chunk = slice(start, start + chunk_tokens)
-            leaf = hidden[chunk].detach().requires_grad_()
+        for start in range(0, len(actions), settings.chunk_tokens):
+            end = min(start + settings.chunk_tokens, len(actions))
+            chunk = slice(start, end)
+            batch_slice = slice(offset + start, offset + end)
+            indices = action_indices[batch_slice] if merged else None
+            leaf = (
+                (hidden[batch_slice] if indices is None else hidden.index_select(0, indices)).detach().requires_grad_()
+            )
             logits = project_logits(student, leaf).float()
             sampled = actions[chunk]
-            if use_teacher:
-                support = student_support(logits, sampled, topk=support_top_k)
-                t = selected_logits(teacher, teacher_hidden[chunk], support)
+            if teacher_hidden is not None:
+                support = student_support(logits, sampled, topk=settings.support_top_k)
+                t = selected_logits(teacher, teacher_hidden[batch_slice], support)
                 r = (
                     logits.detach().gather(-1, support)
-                    if reference is None
-                    else selected_logits(reference, reference_hidden[chunk], support)
+                    if reference_hidden is None
+                    else selected_logits(reference, reference_hidden[batch_slice], support)
                 )
                 logits = guided_logits(
                     logits,
                     t,
                     r,
                     support,
-                    strength=strength,
-                    negative_scale=negative_scale,
-                    guidance_direction=guidance_direction,
+                    strength=settings.strength,
+                    negative_scale=settings.negative_scale,
+                    guidance_direction=settings.guidance_direction,
                 )
             new = sampled_logps(logits, sampled, row.top_k, row.top_p)
             ratio = (new - old[chunk]).exp()
             gain = torch.minimum(ratio * row.advantage, ratio.clamp(0.80, 1.28) * row.advantage)
-            loss = -gain.sum() / total
+            loss = -gain.sum() / settings.total
             loss.backward()
             with torch.no_grad():
-                hidden_grad[chunk].copy_(leaf.grad)
+                if indices is None:
+                    hidden_grad[batch_slice].copy_(leaf.grad)
+                else:
+                    hidden_grad.index_add_(0, indices, leaf.grad.float())
                 statistics[0] += loss
                 statistics[1] += ((ratio < 0.80) | (ratio > 1.28)).sum()
                 statistics[2] += torch.isneginf(new).sum()
-        # Vocabulary-sized intermediates are gone; run the transformer backward just once per call.
-        hidden.backward(hidden_grad)
-        action_tokens += len(row.token_ids)
+        offset += len(actions)
+    # Each recorded action keeps its own behavior log-probability and verifier advantage.
+    hidden.backward(hidden_grad.to(hidden.dtype))
+
+
+def _score_frozen(model, inputs, all_positions, turns, positions, merge_frozen):
+    if merge_frozen or len(turns) == 1:
+        return active_hidden(model, inputs, all_positions)
+    # A model may have context-dependent RoPE or another incompatibility with merged scoring.
+    return torch.cat([active_hidden(model, _turn_input(row), pos) for row, pos in zip(turns, positions, strict=True)])
+
+
+def _frozen_jobs(prefixes, *, reuse):
+    if not reuse:
+        return [(prefix, 0) for prefix in prefixes]
+    lengths = frozen_prefix_lengths([prefix.input_ids for prefix in prefixes])
+    # Consecutive calls share the one immutable anchor on their worker.
+    groups = {}
+    for i, (prefix, length) in enumerate(zip(prefixes, lengths, strict=True)):
+        key = prefix.input_ids[:length].tobytes() if length else i
+        groups.setdefault(key, []).append((prefix, length))
+    return list(chain.from_iterable(groups.values()))
+
+
+def accumulate_rows(student, teacher, reference, prefixes, *, settings, locks):
+    device = student.get_input_embeddings().weight.device
+    statistics = torch.zeros(3, device=device)
+    use_teacher = settings.strength > 0 or settings.negative_scale > 0
+    last_report = monotonic()
+    call_count = sum(len(p.turns) for p in prefixes)
+    action_tokens = completed = 0
+    work = _frozen_jobs(prefixes, reuse=settings.cache_frozen and device.type == "cuda")
+    use_shared_kv = any(length for _, length in work)
+    teacher_replay = FrozenPrefixReplay(teacher) if use_shared_kv else None
+    reference_replay = FrozenPrefixReplay(reference) if use_shared_kv and reference is not None else None
+    if prefixes:
+        print(f"Replay {device}: {call_count} calls, {sum(p.actions for p in prefixes)} sampled tokens", flush=True)
+    for index, (prefix, anchor_length) in enumerate(work, start=1):
+        turns = prefix.turns
+        positions = [_turn_positions(row) for row in turns]
+        all_positions = torch.cat(positions) if len(positions) > 1 else positions[0]
+        inputs = {"input_ids": torch.tensor([prefix.input_ids], dtype=torch.long)}
+
+        teacher_hidden = reference_hidden = None
+        if use_teacher:
+            with torch.no_grad(), locks[0]:
+                teacher_hidden = (
+                    teacher_replay(prefix.input_ids, all_positions, anchor_length)
+                    if teacher_replay is not None
+                    else _score_frozen(teacher, inputs, all_positions, turns, positions, settings.merge_frozen)
+                )
+            if reference is not None:
+                with torch.no_grad(), locks[1]:
+                    reference_hidden = (
+                        reference_replay(prefix.input_ids, all_positions, anchor_length)
+                        if reference_replay is not None
+                        else _score_frozen(reference, inputs, all_positions, turns, positions, settings.merge_frozen)
+                    )
+
+        if settings.merge_student or len(turns) == 1:
+            _backward_student(
+                student,
+                teacher,
+                reference,
+                turns,
+                inputs,
+                all_positions,
+                teacher_hidden,
+                reference_hidden,
+                statistics,
+                settings,
+            )
+        else:
+            offset = 0
+            for row, pos in zip(turns, positions, strict=True):
+                end = offset + len(row.token_ids)
+                _backward_student(
+                    student,
+                    teacher,
+                    reference,
+                    (row,),
+                    _turn_input(row),
+                    pos,
+                    teacher_hidden[offset:end] if teacher_hidden is not None else None,
+                    reference_hidden[offset:end] if reference_hidden is not None else None,
+                    statistics,
+                    settings,
+                )
+                offset = end
+        action_tokens += prefix.actions
+        completed += len(turns)
         now = monotonic()
-        if now - last_report >= 60 or index == len(rows):
-            print(f"Replay {device}: {index}/{len(rows)} calls, {action_tokens} sampled tokens processed", flush=True)
+        if now - last_report >= 60 or index == len(prefixes):
+            print(
+                f"Replay {device}: {completed}/{call_count} calls, {action_tokens} sampled tokens processed",
+                flush=True,
+            )
             last_report = now
-    return statistics.detach()
+    frozen_inputs = (
+        sum(len(prefix.input_ids) for prefix in prefixes)
+        if settings.merge_frozen
+        else sum(_call_shape(row)[0] for prefix in prefixes for row in prefix.turns)
+    )
+    frozen_forwards = len(prefixes) if settings.merge_frozen else call_count
+    replay_counts = Counter()
+    for name, model, replay in (("teacher", teacher, teacher_replay), ("reference", reference, reference_replay)):
+        if use_teacher and model is not None:
+            replay_counts[f"{name}_forwards"] = replay.forward_calls if replay is not None else frozen_forwards
+            replay_counts[f"{name}_input_tokens"] = replay.input_tokens if replay is not None else frozen_inputs
+            replay_counts[f"{name}_prefix_cache_hits"] = replay.cache_hits if replay is not None else 0
+    return statistics.detach(), replay_counts
 
 
 def update_round(
@@ -205,6 +326,7 @@ def update_round(
     support_top_k=10,
     replicas=(),
     guidance_direction="logit-delta",
+    prefix_reuse="off",
 ):
     """Apply one update. With guidance enabled, a missing reference reuses the student logits."""
     if (
@@ -222,10 +344,43 @@ def update_round(
     guided = strength > 0 or negative_scale > 0
     if guided and teacher is None:
         raise ValueError("Gradient guidance requires a frozen teacher.")
+    if prefix_reuse not in ("off", "frozen", "nested", "all"):
+        raise ValueError(f"Unknown replay prefix reuse mode: {prefix_reuse}")
     optimizer.zero_grad(set_to_none=True)
-    models = (student, *replicas)[: len(active)]
-    partitions = partition_replay(active, len(models), distribute_offloaded=guided and reference is None)
-    locks = (Lock(), Lock())
+    merge_student = prefix_reuse in ("all", "nested") and can_reuse_prefixes(student)
+    merge_frozen = (
+        guided and prefix_reuse != "off" and all(can_reuse_prefixes(m) for m in (teacher, reference) if m is not None)
+    )
+    prefixes = replay_prefixes(active, reuse=merge_student or merge_frozen)
+    models = (student, *replicas)[: len(prefixes)]
+
+    def replay_profile(prefix):
+        length, depth = len(prefix.input_ids), prefix.loop_num_passes
+        weight = (
+            _replay_cost(length, depth, prefix.actions)
+            if merge_student
+            else sum(_replay_cost(*_call_shape(row)) for row in prefix.turns)
+        )
+        return length, depth, weight
+
+    partitions = partition_replay(
+        prefixes, len(models), distribute_offloaded=guided and reference is None, profile=replay_profile
+    )
+    input_tokens = sum(_call_shape(row)[0] for row in active)
+    unique_tokens = sum(len(prefix.input_ids) for prefix in prefixes)
+    settings = ReplaySettings(
+        total,
+        strength,
+        negative_scale,
+        chunk_tokens,
+        support_top_k,
+        guidance_direction,
+        merge_student,
+        merge_frozen,
+        merge_frozen and prefix_reuse in ("all", "frozen"),
+    )
+    teacher_lock = Lock()
+    locks = (teacher_lock, teacher_lock if teacher is reference else Lock())
 
     def worker_step(index):
         model = models[index]
@@ -238,22 +393,18 @@ def update_round(
                 teacher,
                 reference,
                 partitions[index],
-                total=total,
-                strength=strength,
-                negative_scale=negative_scale,
-                chunk_tokens=chunk_tokens,
-                support_top_k=support_top_k,
-                guidance_direction=guidance_direction,
+                settings=settings,
                 locks=locks,
             )
 
     if len(models) == 1:
-        statistics = worker_step(0)
+        statistics, replay_counts = worker_step(0)
     else:
         with ThreadPoolExecutor(len(models)) as pool:
-            statistics, *rest = pool.map(worker_step, range(len(models)))
-        for other, metrics in zip(models[1:], rest, strict=True):
+            (statistics, replay_counts), *rest = pool.map(worker_step, range(len(models)))
+        for other, (metrics, counts) in zip(models[1:], rest, strict=True):
             statistics += metrics.to(statistics.device)
+            replay_counts.update(counts)
             for (name, target), (source_name, source) in zip(
                 student.named_parameters(), other.named_parameters(), strict=True
             ):
@@ -274,6 +425,12 @@ def update_round(
     return {
         "updated": True,
         "tokens": total,
+        "prefix_reuse": prefix_reuse,
+        "replay_sampled_calls": len(active),
+        "replay_input_tokens": input_tokens,
+        "student_forwards": len(prefixes) if merge_student else len(active),
+        "student_input_tokens": unique_tokens if merge_student else input_tokens,
+        **replay_counts,
         "loss": loss,
         "clip_fraction": clipped / total,
         "outside_sampling_support": int(unsupported),
@@ -369,6 +526,7 @@ def run(args):
         support_top_k=args.support_top_k,
         replicas=replicas,
         guidance_direction=args.guidance_direction,
+        prefix_reuse=args.prefix_reuse,
     )
     report = {
         **metrics,
@@ -447,4 +605,10 @@ if __name__ == "__main__":
         "--warmup", type=int, default=45, help="Optimizer updates for negative alignment to reach full strength"
     )
     train.add_argument("--chunk-tokens", type=int, default=128)
+    train.add_argument(
+        "--prefix-reuse",
+        choices=("all", "nested", "frozen", "off"),
+        default="all",
+        help="Reuse nested forwards and frozen K/V (all), only nested forwards, only frozen scoring, or disable reuse.",
+    )
     run(parser.parse_args())

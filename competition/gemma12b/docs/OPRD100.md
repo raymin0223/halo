@@ -88,6 +88,16 @@ The reverse-KL recipe defaults to `private_record/phase1/mixed-rl/inkling-oprd10
 python -m competition.gemma12b.mixed_rl.oprd100 --reference-source student --guidance-direction reverse-kl plan
 ```
 
+## Replay prefix reuse
+
+Online updates default to `--prefix-reuse all`. The planner compares recorded token IDs across trajectories and domains. When one predictor sequence is an exact prefix of another at the same student loop depth, the student runs the longest sequence and backpropagates once. The planner bounds a merged unit to 32,768 scored actions. Each action keeps its original predictor, behavior log-probability, advantage and sampling policy. Contributions at repeated predictor positions accumulate in FP32 before the backbone backward.
+
+Frozen scorers also reuse immutable K/V at the start of diverging histories. Each worker caches one exact anchor of 1,025 to 8,192 tokens per frozen model and evaluates each suffix at its original position. Sliding layers retain their native window. This runs in addition to nested scoring. The regression tests compare branched output against independent causal forwards.
+
+Use `--prefix-reuse nested` to share longest inputs across student and frozen forwards without reusing branch K/V, `frozen` to reuse prefixes only on frozen scorers, or `off` to replay each call separately. Pass the option to the online launcher or before the `oprd100` subcommand. The update report gives processed model input tokens and call counts by model. Saved checkpoints can continue with any of these replay settings.
+
+Replanning the 1,335 admitted calls from update 1 reduces student forwards to 622 and student input tokens from 16.33M to 8.78M. With three student workers, the combined frozen plan feeds 5.96M input tokens per frozen model. These are workload counts on the recorded rollouts. Three separate B200 probes compared original and merged replay with the actual BF16 12B at 1, 2 and 3 passes. The student replay was 2.93–3.09× faster on those short batches. All 164 sampled log probabilities matched and the minimum measured gradient cosine was 0.99927. In real SWE, Support and App branch probes, BF16 cached scoring changed one of 288 alignment signs under reverse-KL guidance. A separate integrated B200 run of seven recorded calls across SWE, Support and App used the actual 12B student, 31B teacher and reverse-KL guidance. The same zero-LR replay and optimizer step took 6.78 seconds without reuse and 5.30 seconds with reuse. Loss, clip fraction and reported gradient norm matched on that sample. Full-round elapsed time depends on the mix of nested turns, branches and rollout lengths.
+
 ## Run a round manually
 
 Run these commands from the repository root.

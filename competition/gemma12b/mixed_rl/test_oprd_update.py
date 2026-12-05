@@ -1,6 +1,7 @@
 """Exercise routed updates, the token denominator and truncated sampling against a dense oracle."""
 
 import copy
+from array import array
 from types import SimpleNamespace
 
 import pytest
@@ -9,6 +10,7 @@ from transformers import Gemma4UnifiedConfig, Gemma4UnifiedTextConfig
 
 from competition.gemma12b.looped.modeling_looped_gemma import LoopedGemmaForConditionalGeneration
 from competition.gemma12b.mixed_rl import oprd_update
+from competition.gemma12b.mixed_rl.oprd_replay import ReplayTurn
 from competition.gemma12b.mixed_rl.oprd_update import partition_replay, sampled_logps, update_round
 
 
@@ -183,6 +185,99 @@ def test_detached_student_reference_matches_equivalent_frozen_policy(monkeypatch
             torch.testing.assert_close(reused.grad, frozen.grad, rtol=2e-4, atol=3e-6)
             changed_grad |= not torch.allclose(reused.grad, unguided.grad)
     assert changed_grad
+
+
+@pytest.mark.parametrize("reference_source", [None, "checkpoint", "student"])
+def test_nested_replay_preserves_each_overlapping_action_and_its_weight(reference_source, monkeypatch):
+    torch.manual_seed(52)
+    initial = make_student(vocab_size=16)
+    guided = reference_source is not None
+    uses_checkpoint = reference_source == "checkpoint"
+    teacher = make_student(vocab_size=16).eval().requires_grad_(False) if guided else None
+    reference = make_student(vocab_size=16).eval().requires_grad_(False) if uses_checkpoint else None
+
+    def logits(tokens):
+        ids = torch.tensor([tokens], dtype=torch.long)
+        return initial(input_ids=ids, use_cache=False, loop_num_passes=3).logits[0]
+
+    with torch.no_grad():
+        trajectory = [2, 3, 4]
+        for _ in range(6):
+            trajectory.append(int(logits(trajectory)[-1].argmax()))
+        scores = logits(trajectory[:-1])
+        rows = []
+        for domain, start, end, advantage, top_k, top_p in (
+            ("app", 3, 7, -0.6, -1, 1.0),
+            ("research", 4, 9, 0.8, 4, 0.95),
+        ):
+            actions = trajectory[start:end]
+            observed = sampled_logps(scores[start - 1 : end - 1], torch.tensor(actions), top_k, top_p)
+            assert observed.isfinite().all()
+            # Include clipping in the positive and negative advantage branches.
+            old = observed + torch.linspace(-0.6, 0.6, len(actions))
+            rows.append(
+                ReplayTurn(
+                    domain,
+                    domain,
+                    0,
+                    3,
+                    advantage,
+                    array("I", trajectory[:start]),
+                    array("I", actions),
+                    array("f", old.tolist()),
+                    top_k,
+                    top_p,
+                    1.0,
+                )
+            )
+
+    calls = []
+    active_hidden = oprd_update.active_hidden
+
+    def record(model, *args, **kwargs):
+        calls.append(model)
+        return active_hidden(model, *args, **kwargs)
+
+    monkeypatch.setattr(oprd_update, "active_hidden", record)
+    results = []
+    for mode in ("off", "frozen", "all"):
+        model = copy.deepcopy(initial)
+        model.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": False})
+        calls.clear()
+        summary = update_round(
+            model,
+            teacher,
+            reference,
+            torch.optim.SGD(model.parameters(), lr=0.01),
+            rows,
+            strength=0.5 if guided else 0.0,
+            negative_scale=0.0,
+            chunk_tokens=2,
+            support_top_k=6,
+            guidance_direction="reverse-kl" if reference_source == "student" else "logit-delta",
+            prefix_reuse=mode,
+        )
+        student_count = 1 if mode == "all" else 2
+        frozen_count = (2 if mode == "off" else 1) if guided else 0
+        assert calls.count(model) == summary["student_forwards"] == student_count
+        assert calls.count(teacher) == frozen_count
+        assert calls.count(reference) == (frozen_count if uses_checkpoint else 0)
+        assert summary.get("teacher_forwards", 0) == frozen_count
+        assert summary.get("reference_forwards", 0) == (frozen_count if uses_checkpoint else 0)
+        assert summary["tokens"] == 9
+        assert summary["student_input_tokens"] == (8 if mode == "all" else 14)
+        assert summary["outside_sampling_support"] == 0
+        assert 0 < summary["clip_fraction"] < 1
+        results.append((summary, model))
+
+    baseline, baseline_model = results[0]
+    for summary, candidate in results[1:]:
+        assert summary["loss"] == pytest.approx(baseline["loss"], abs=2e-6)
+        assert summary["clip_fraction"] == baseline["clip_fraction"]
+        for param, expected in zip(candidate.parameters(), baseline_model.parameters(), strict=True):
+            torch.testing.assert_close(param, expected, rtol=2e-4, atol=3e-6)
+            if expected.grad is not None:
+                torch.testing.assert_close(param.grad, expected.grad, rtol=2e-4, atol=3e-6)
 
 
 def test_partition_reserves_offloaded_work_and_covers_every_sample(monkeypatch):

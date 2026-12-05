@@ -410,7 +410,7 @@ def round_servers(stack, checkpoint, policy, folder, manifest):
     return students, (customer, customer_url), rebalance
 
 
-def train(run_dir, until, *, reference_source="checkpoint", guidance_direction="logit-delta"):
+def train(run_dir, until, *, reference_source="checkpoint", guidance_direction="logit-delta", prefix_reuse="all"):
     run_dir, recipe = oprd100.run_settings(run_dir, reference_source, guidance_direction)
     runtime, env = training_env()
     release, rows = catalog()
@@ -468,6 +468,8 @@ def train(run_dir, until, *, reference_source="checkpoint", guidance_direction="
                 reference_source,
                 "--guidance-direction",
                 guidance_direction,
+                "--prefix-reuse",
+                prefix_reuse,
                 "update",
                 str(index),
             ],
@@ -482,6 +484,7 @@ if __name__ == "__main__":
     parser.add_argument("--run-dir", type=Path)
     parser.add_argument("--reference-source", choices=oprd100.REFERENCE_SOURCES, default="checkpoint")
     parser.add_argument("--guidance-direction", choices=oprd100.GUIDANCE_DIRECTIONS, default="logit-delta")
+    parser.add_argument("--prefix-reuse", choices=oprd100.PREFIX_REUSE_MODES, default="all")
     parser.add_argument("--until-update", type=int, default=100, choices=range(1, 101))
     args = parser.parse_args()
     target, _ = oprd100.run_settings(args.run_dir, args.reference_source, args.guidance_direction)
@@ -493,4 +496,5 @@ if __name__ == "__main__":
             args.until_update,
             reference_source=args.reference_source,
             guidance_direction=args.guidance_direction,
+            prefix_reuse=args.prefix_reuse,
         )
