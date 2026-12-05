@@ -67,6 +67,19 @@ Update 1 replayed 1,335 calls and 821,606 sampled actions in 2 h 17 min. GPU 0 f
 
 A full-weight three-pass BF16 probe on B200 with a 32,768-token total sequence and 32 supervised actions completed a guided AdamW step in 35.50 seconds. Peaks were 137.32 GiB (student), 66.09 GiB (31B teacher) and 26.44 GiB (12B reference). This measures single-call replay with warmed optimizer state. A whole 128-episode round and a 32,768-action response have different head-projection and backbone costs. Measurements are in `private_record/phase1/jobs/oprd-b200-preflight/`.
 
+## Detached student reference
+
+Use `--reference-source student` on the online launcher or before any `oprd100` subcommand. The default path for this mode is `private_record/phase1/mixed-rl/inkling-oprd100-split-qkv-student-ref`. Its checkpoint ledger records a distinct recipe. Each guided update also records its reference source in `oprd_update.json`.
+
+The updater reuses the active student forward at the trajectory's sampled depth. For the sampled action and the student top 100, it gathers the final student logits with gradients detached. It projects the GRPO gradient along the centered and normalized teacher-minus-student logit difference. The reverse-KL OPD gradient adds student-probability weighting to this difference. See [OPRD §2.1 and Appendix I](https://arxiv.org/html/2609.08798v2#A9).
+
+Guided replay uses the 31B on one GPU and up to three student replicas. The two secondary student replicas divide host-offloaded calls beyond 32,768 input tokens. The primary holds the optimizer. From update 45 the zero guidance coefficient skips the teacher as well.
+
+```bash
+python -m competition.gemma12b.mixed_rl.oprd100 --reference-source student plan
+private_record/phase1/agent-envs/tau2-venv/bin/python -u -m competition.gemma12b.mixed_rl.online --reference-source student
+```
+
 ## Run a round manually
 
 Run these commands from the repository root.

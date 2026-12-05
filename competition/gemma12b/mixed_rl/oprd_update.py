@@ -70,8 +70,8 @@ def sampled_logps(logits, actions, top_k, top_p):
 GPU_CHECKPOINT_TOKENS = 32_768
 
 
-def partition_replay(rows, workers):
-    """Assign whole calls deterministically, reserving the secondary replica for host-offloaded calls."""
+def partition_replay(rows, workers, *, distribute_offloaded=False):
+    """Assign whole calls deterministically. Prefer replicas without Adam state for long contexts."""
     if workers == 1:
         return [rows]
     assignment = [0] * len(rows)
@@ -88,9 +88,11 @@ def partition_replay(rows, workers):
         if offload:
             weight += 0.5 * length * (depth - 1)
         scheduled.append((offload, weight, i))
-    # Allocate all forced work first so it counts against the secondary's remaining capacity.
+    offload_workers = range(1, workers) if distribute_offloaded else (workers - 1,)
+    # Allocate long calls first so they count against the assigned replica's remaining capacity.
     for offload, weight, i in sorted(scheduled, key=lambda item: item[:2], reverse=True):
-        worker = workers - 1 if offload else min(range(workers), key=loads.__getitem__)
+        candidates = offload_workers if offload else range(workers)
+        worker = min(candidates, key=loads.__getitem__)
         assignment[i] = worker
         loads[worker] += weight
     # Retain the previous within-replica order (including input order for equal weights).
@@ -126,8 +128,9 @@ def accumulate_rows(
             with torch.no_grad():
                 with locks[0]:
                     teacher_hidden = active_hidden(teacher, inputs, positions)
-                with locks[1]:
-                    reference_hidden = active_hidden(reference, inputs, positions)
+                if reference is not None:
+                    with locks[1]:
+                        reference_hidden = active_hidden(reference, inputs, positions)
         # Deep replay at 32K already uses 137 GiB including Adam state on a B200. Keep
         # checkpoint boundaries on the host for longer calls, preserving all sampled tokens.
         offload = device.type == "cuda" and ids.size(1) > GPU_CHECKPOINT_TOKENS
@@ -144,7 +147,11 @@ def accumulate_rows(
             if use_teacher:
                 support = student_support(logits, sampled, topk=support_top_k)
                 t = selected_logits(teacher, teacher_hidden[chunk], support)
-                r = selected_logits(reference, reference_hidden[chunk], support)
+                r = (
+                    logits.detach().gather(-1, support)
+                    if reference is None
+                    else selected_logits(reference, reference_hidden[chunk], support)
+                )
                 logits = guided_logits(logits, t, r, support, strength=strength, negative_scale=negative_scale)
             new = sampled_logps(logits, sampled, row.top_k, row.top_p)
             ratio = (new - old[chunk]).exp()
@@ -179,7 +186,7 @@ def update_round(
     support_top_k=10,
     replicas=(),
 ):
-    """Sum gradients over all admitted actions and apply one update on the primary student."""
+    """Apply one update. With guidance enabled, a missing reference reuses the student logits."""
     if (
         chunk_tokens < 1
         or support_top_k < 1
@@ -190,9 +197,12 @@ def update_round(
     active = [row for row in rows if row.advantage]
     if not total or not active:
         return {"updated": False, "tokens": 0}
+    guided = strength > 0 or negative_scale > 0
+    if guided and teacher is None:
+        raise ValueError("Gradient guidance requires a frozen teacher.")
     optimizer.zero_grad(set_to_none=True)
     models = (student, *replicas)[: len(active)]
-    partitions = partition_replay(active, len(models))
+    partitions = partition_replay(active, len(models), distribute_offloaded=guided and reference is None)
     locks = (Lock(), Lock())
 
     def worker_step(index):
@@ -267,9 +277,12 @@ def run(args):
     if not all(math.isfinite(x) and x >= 0 for x in (args.strength, args.negative_scale or 0)):
         raise ValueError("OPRD branch strengths must be finite and nonnegative")
     guided = bool(args.strength or args.negative_scale)
+    student_reference = args.reference_source == "student"
+    if student_reference and args.reference is not None:
+        raise ValueError("Pass --reference only with --reference-source checkpoint.")
     if guided:
-        if args.teacher is None or args.reference is None:
-            raise ValueError("OPRD requires both a frozen teacher and its reference")
+        if args.teacher is None or (not student_reference and args.reference is None):
+            raise ValueError("Guidance requires --teacher and, in checkpoint mode, --reference.")
         verify_vocabularies(args.student, args.teacher, args.reference)
     previous = args.student / "oprd_update.json"
     state = json.loads(previous.read_bytes()) if previous.exists() else {}
@@ -286,14 +299,8 @@ def run(args):
         student.requires_grad_(True)
         student.set_loop_backprop_passes(0)
     student.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": False})
-    pair = (
-        [
-            load_gemma(path, device, frozen=True)
-            for path, device in zip((args.teacher, args.reference), args.devices[1:], strict=True)
-        ]
-        if guided
-        else [None, None]
-    )
+    teacher = load_gemma(args.teacher, args.devices[1], frozen=True) if guided else None
+    reference = load_gemma(args.reference, args.devices[2], frozen=True) if guided and not student_reference else None
     named = dict(student.named_parameters())
     optimizer = AdamWBF16([{"params": list(named.values()), "param_names": list(named)}], lr=args.lr, weight_decay=0.0)
     if previous.exists():
@@ -304,7 +311,9 @@ def run(args):
             group["lr"] = args.lr
     replicas = []
     if args.parallel_students and torch.cuda.is_available() and torch.cuda.device_count() > 1:
-        occupied = {torch.device(d) for d in (args.devices if guided else args.devices[:1])}
+        occupied = {
+            model.get_input_embeddings().weight.device for model in (student, teacher, reference) if model is not None
+        }
         available = [
             f"cuda:{i}" for i in range(torch.cuda.device_count()) if torch.device(f"cuda:{i}") not in occupied
         ]
@@ -317,7 +326,7 @@ def run(args):
             replicas.append(replica)
     used_devices = {
         model.get_input_embeddings().weight.device
-        for model in (student, *pair, *replicas)
+        for model in (student, teacher, reference, *replicas)
         if model is not None and model.get_input_embeddings().weight.is_cuda
     }
     for device in used_devices:
@@ -325,7 +334,8 @@ def run(args):
     started = monotonic()
     metrics = update_round(
         student,
-        *pair,
+        teacher,
+        reference,
         optimizer,
         rows,
         strength=args.strength,
@@ -346,7 +356,8 @@ def run(args):
         "policy": manifest["policy"],
         "update": update,
         "teacher": str(args.teacher),
-        "reference": str(args.reference),
+        "reference": str(args.reference) if args.reference is not None else None,
+        "reference_source": args.reference_source,
         "lr": args.lr,
         "lambda_plus": args.strength,
         "lambda_minus": negative_scale,
@@ -381,6 +392,12 @@ if __name__ == "__main__":
         train.add_argument(f"--{field}", type=Path, required=True)
     train.add_argument("--teacher", type=Path)
     train.add_argument("--reference", type=Path)
+    train.add_argument(
+        "--reference-source",
+        choices=("checkpoint", "student"),
+        default="checkpoint",
+        help="Subtract frozen reference logits or reuse the current student's detached logits.",
+    )
     train.add_argument(
         "--devices", nargs=3, default=["cuda:0", "cuda:1", "cuda:2"], metavar=("STUDENT", "TEACHER", "REFERENCE")
     )

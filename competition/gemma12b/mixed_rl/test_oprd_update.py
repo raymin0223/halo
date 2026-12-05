@@ -8,6 +8,7 @@ import torch
 from transformers import Gemma4UnifiedConfig, Gemma4UnifiedTextConfig
 
 from competition.gemma12b.looped.modeling_looped_gemma import LoopedGemmaForConditionalGeneration
+from competition.gemma12b.mixed_rl import oprd_update
 from competition.gemma12b.mixed_rl.oprd_update import partition_replay, sampled_logps, update_round
 
 
@@ -38,10 +39,7 @@ def test_tied_nucleus_matches_full_sort_gradients():
     torch.testing.assert_close(torch.autograd.grad(sparse.sum(), x)[0], torch.autograd.grad(dense.sum(), x)[0])
 
 
-@pytest.mark.parametrize("replicated", [False, True])
-def test_routed_single_update_matches_dense_gradients(replicated, monkeypatch):
-    monkeypatch.setattr("competition.gemma12b.mixed_rl.oprd_update.GPU_CHECKPOINT_TOKENS", 6)
-    torch.manual_seed(43)
+def make_student(vocab_size=32):
     text = Gemma4UnifiedTextConfig(
         hidden_size=16,
         intermediate_size=32,
@@ -51,11 +49,11 @@ def test_routed_single_update_matches_dense_gradients(replicated, monkeypatch):
         num_attention_heads=2,
         num_key_value_heads=1,
         num_global_key_value_heads=1,
-        vocab_size=32,
+        vocab_size=vocab_size,
         hidden_size_per_layer_input=0,
         layer_types=(["sliding_attention"] * 5 + ["full_attention"]) * 8,
     )
-    student = LoopedGemmaForConditionalGeneration(
+    return LoopedGemmaForConditionalGeneration(
         Gemma4UnifiedConfig(
             text_config=text,
             vision_config=None,
@@ -65,6 +63,13 @@ def test_routed_single_update_matches_dense_gradients(replicated, monkeypatch):
             loop_gate_rank=4,
         )
     )
+
+
+@pytest.mark.parametrize("replicated", [False, True])
+def test_routed_single_update_matches_dense_gradients(replicated, monkeypatch):
+    monkeypatch.setattr("competition.gemma12b.mixed_rl.oprd_update.GPU_CHECKPOINT_TOKENS", 6)
+    torch.manual_seed(43)
+    student = make_student()
     dense = copy.deepcopy(student)
     expert = copy.deepcopy(student).eval().requires_grad_(False)
     rows = []
@@ -112,6 +117,74 @@ def test_routed_single_update_matches_dense_gradients(replicated, monkeypatch):
     assert not update_round(student, None, None, optim, [], strength=0, negative_scale=0)["updated"]
 
 
+def test_detached_student_reference_matches_equivalent_frozen_policy(monkeypatch):
+    torch.manual_seed(46)
+    initial = make_student(vocab_size=128)
+    reference = copy.deepcopy(initial).eval().requires_grad_(False)
+    teacher = copy.deepcopy(reference)
+    head = teacher.get_output_embeddings()
+    favored_action = 9
+    bias = torch.zeros(head.out_features)
+    bias[favored_action] = 10
+    head.bias = torch.nn.Parameter(bias, requires_grad=False)
+    prefix = [2, 3, 4]
+    actions = [favored_action] * 3
+    with torch.no_grad():
+        ids = torch.tensor([prefix + actions[:-1]])
+        logits = initial(input_ids=ids, use_cache=False, loop_num_passes=3).logits
+        logps = logits[0, len(prefix) - 1 :].log_softmax(-1)[:, favored_action]
+    rows = [
+        SimpleNamespace(
+            prompt_token_ids=prefix,
+            token_ids=actions,
+            token_logprobs=logps.tolist(),
+            advantage=1,
+            loop_num_passes=3,
+            top_p=1.0,
+            top_k=-1,
+        )
+    ]
+
+    calls = []
+    active_hidden = oprd_update.active_hidden
+
+    def observe(model, *args, **kwargs):
+        calls.append(model)
+        return active_hidden(model, *args, **kwargs)
+
+    monkeypatch.setattr(oprd_update, "active_hidden", observe)
+    guided = copy.deepcopy(initial)
+    fixed = copy.deepcopy(initial)
+    grpo = copy.deepcopy(initial)
+    for model, frozen_reference, strength, expected_calls in (
+        (guided, None, 0.5, [teacher, guided]),
+        (fixed, reference, 0.5, [teacher, reference, fixed]),
+        (grpo, None, 0.0, [grpo]),
+    ):
+        calls.clear()
+        result = update_round(
+            model,
+            teacher,
+            frozen_reference,
+            torch.optim.SGD(model.parameters(), lr=0.01),
+            rows,
+            strength=strength,
+            negative_scale=0,
+            support_top_k=100,
+            chunk_tokens=2,
+        )
+        assert result["updated"] and result["tokens"] == len(actions)
+        assert calls == expected_calls
+
+    changed_grad = False
+    for reused, frozen, unguided in zip(guided.parameters(), fixed.parameters(), grpo.parameters(), strict=True):
+        torch.testing.assert_close(reused, frozen)
+        if reused.grad is not None:
+            torch.testing.assert_close(reused.grad, frozen.grad, rtol=2e-4, atol=3e-6)
+            changed_grad |= not torch.allclose(reused.grad, unguided.grad)
+    assert changed_grad
+
+
 def test_partition_reserves_offloaded_work_and_covers_every_sample(monkeypatch):
     monkeypatch.setattr("competition.gemma12b.mixed_rl.oprd_update.GPU_CHECKPOINT_TOKENS", 20)
     rows = [
@@ -129,3 +202,16 @@ def test_partition_reserves_offloaded_work_and_covers_every_sample(monkeypatch):
     for shard in shards:
         old_order = [(len(r.token_ids) + len(r.prompt_token_ids)) * (1 + r.loop_num_passes) for r in shard]
         assert old_order == sorted(old_order, reverse=True)
+
+
+def test_partition_shares_offloaded_calls_across_secondary_replicas(monkeypatch):
+    monkeypatch.setattr(oprd_update, "GPU_CHECKPOINT_TOKENS", 20)
+    rows = [
+        SimpleNamespace(prompt_token_ids=range(length), token_ids=[3], loop_num_passes=depth)
+        for length, depth in [(40, 3), (35, 1), (24, 2), (12, 2), (11, 1)]
+    ]
+    primary, secondary, third = partition_replay(rows, 3, distribute_offloaded=True)
+    assert all(len(row.prompt_token_ids) <= 20 for row in primary)
+    assert any(len(row.prompt_token_ids) > 20 for row in secondary)
+    assert any(len(row.prompt_token_ids) > 20 for row in third)
+    assert sorted(map(id, primary + secondary + third)) == sorted(map(id, rows))

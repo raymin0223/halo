@@ -22,10 +22,10 @@ def _token_ids(path):
     return vocab
 
 
-def verify_vocabularies(student_path, teacher_path, reference_path):
+def verify_vocabularies(student_path, teacher_path, reference_path=None):
     """Ensure every logit and context ID has the same meaning before loading the three checkpoints."""
     student = _token_ids(student_path)
-    for path in (teacher_path, reference_path):
+    for path in (teacher_path,) if reference_path is None else (teacher_path, reference_path):
         if _token_ids(path) != student:
             raise ValueError(f"OPRD needs the same token-to-ID mapping as the student: {path}")
     return len(student)

@@ -18,6 +18,8 @@ TEACHER = MODELS / "gemma-4-31B-it"
 REFERENCE = MODELS / "gemma-4-12B-it"
 RUN = BASE / "inkling-oprd100-split-qkv"
 RECIPE = "inkling-oprd100-split-qkv-31bit-minus-12bit-v1"
+STUDENT_REFERENCE_RECIPE = "inkling-oprd100-split-qkv-31bit-minus-student-v1"
+REFERENCE_SOURCES = ("checkpoint", "student")
 UPDATES = 100
 ANNEAL = 45
 LR_WARMUP = 5
@@ -25,6 +27,14 @@ PEAK_LR = 5e-6
 SUPPORT_TOP_K = 100
 EVAL_UPDATE = 20
 EVAL_FOLDER = "eval-20-mean4"
+
+
+def run_settings(run_dir, reference_source):
+    if reference_source == "student":
+        return (run_dir or RUN.with_name(f"{RUN.name}-student-ref")).resolve(), STUDENT_REFERENCE_RECIPE
+    if reference_source != "checkpoint":
+        raise ValueError(f"Unknown reference source: {reference_source}")
+    return (run_dir or RUN).resolve(), RECIPE
 
 
 def schedule(update):
@@ -61,8 +71,11 @@ def draw_next(checkpoints, run_dir):
     )
 
 
-def updater_command(folder, student, output, update):
+def updater_command(folder, student, output, update, *, reference_source="checkpoint"):
     rates = schedule(update)
+    reference_args = (
+        ["--reference-source", "student"] if reference_source == "student" else ["--reference", str(REFERENCE)]
+    )
     return [
         sys.executable,
         "-m",
@@ -72,8 +85,7 @@ def updater_command(folder, student, output, update):
         str(student),
         "--teacher",
         str(TEACHER),
-        "--reference",
-        str(REFERENCE),
+        *reference_args,
         "--round",
         str(folder / "round.json"),
         "--receipts",
@@ -162,13 +174,17 @@ def ensure_grading_healthy(graded):
 
 
 def run(args):
+    reference_source = getattr(args, "reference_source", "checkpoint")
+    run_dir, recipe = run_settings(args.run_dir, reference_source)
     if args.command == "plan":
         print(
             json.dumps(
                 {
                     "student": str(STUDENT),
                     "teacher": str(TEACHER),
-                    "teacher_reference": str(REFERENCE),
+                    "reference_source": reference_source,
+                    "teacher_reference": str(REFERENCE) if reference_source == "checkpoint" else None,
+                    "run_dir": str(run_dir),
                     "updates": UPDATES,
                     "rollout_sampling": {"thinking": True, "temperature": 1.0, "top_p": 1.0, "top_k": -1},
                     "eval_sampling": {"thinking": True, "temperature": 1.0, "top_p": 0.95, "top_k": 64},
@@ -180,8 +196,7 @@ def run(args):
             )
         )
         return
-    run_dir = args.run_dir.resolve()
-    with checkpoint_run(run_dir, STUDENT, RECIPE) as checkpoints:
+    with checkpoint_run(run_dir, STUDENT, recipe) as checkpoints:
         if args.command == "draw":
             draw_next(checkpoints, run_dir)
         elif args.command == "evaluate20":
@@ -206,7 +221,11 @@ def run(args):
             output = checkpoints.begin_round(manifest)
             if output is not None:
                 subprocess.run(
-                    updater_command(folder, checkpoints.student, output, checkpoints.update + 1), cwd=ROOT, check=True
+                    updater_command(
+                        folder, checkpoints.student, output, checkpoints.update + 1, reference_source=reference_source
+                    ),
+                    cwd=ROOT,
+                    check=True,
                 )
                 checkpoints.finish_round()
             if checkpoints.update == EVAL_UPDATE and not (run_dir / EVAL_FOLDER / "summary.json").is_file():
@@ -215,7 +234,8 @@ def run(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--run-dir", type=Path, default=RUN)
+    parser.add_argument("--run-dir", type=Path)
+    parser.add_argument("--reference-source", choices=REFERENCE_SOURCES, default="checkpoint")
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("plan", "draw", "evaluate20"):
         commands.add_parser(name)

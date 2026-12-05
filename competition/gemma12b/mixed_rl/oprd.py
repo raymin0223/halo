@@ -46,6 +46,7 @@ def guided_logits(
     """Identity forward with the paper's signed projection on a GRPO loss's logit gradient.
 
     Supply matching *final* teacher/reference logits at the IDs from student_support.
+    Reference logits can come from a frozen checkpoint or the detached current student.
     Leading dimensions may be a flat batch of selected assistant predictor positions.
     Both scales are absolute branch coefficients for the current optimizer step.
     """
@@ -60,7 +61,7 @@ def guided_logits(
         or teacher_top_logits.shape != top_ids.shape
         or reference_top_logits.shape != top_ids.shape
     ):
-        raise ValueError("Student support and both sets of frozen logits must align at every predictor")
+        raise ValueError("Student support and both sets of guidance logits must align at every predictor")
     with torch.no_grad():
         # Only the sampled action can duplicate an entry in the student's own top-k.
         unique = top_ids != top_ids[..., :1]
