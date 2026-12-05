@@ -4,7 +4,7 @@ import json
 from dataclasses import dataclass
 from types import MappingProxyType
 
-from competition.gemma12b.mixed_rl.pool import BASE, canonical, digest
+from competition.gemma12b.mixed_rl.pool import BASE, canonical, digest, release_path
 
 LEVELS = {"easy": 1, "medium": 2, "hard": 3}
 LEGACY_VERSION = "difficulty-quota-6-2-2-v1"
@@ -17,10 +17,10 @@ def measurement_level(measurement):
     denominators = [measurement[k] for k in ("attempts", "graded_retained_patches") if k in measurement]
     successes = measurement.get("successes")
     if len(denominators) != 1 or type(successes) is not int:
-        raise ValueError("Published difficulty requires integer successes and one graded attempt count")
+        raise ValueError("Measured difficulty requires integer successes and one graded attempt count")
     attempts = denominators[0]
     if type(attempts) is not int or attempts <= 0 or not 0 <= successes <= attempts:
-        raise ValueError("Invalid published success/attempt counts")
+        raise ValueError("Invalid difficulty success/attempt counts")
     if 3 * successes <= attempts:
         return "hard"
     if 3 * successes >= 2 * attempts:
@@ -43,7 +43,15 @@ class RouteLabels:
         return cls(MappingProxyType(levels), digest(canonical(levels)))
 
     @classmethod
-    def load(cls, rows, directory=None):
+    def load(cls, rows, directory=None, *, release=None):
+        if release is not None and directory is None:
+            snapshot = release_path(release, ".labels.json")
+            if snapshot.is_file():
+                labels = cls.from_levels(rows, json.loads(snapshot.read_bytes()))
+                manifest = json.loads(release_path(release, ".manifest.json").read_bytes())
+                if manifest["release"] != release or manifest.get("routing_labels_sha256") != labels.sha256:
+                    raise ValueError("Catalog routing labels do not match their release manifest")
+                return labels
         from competition.gemma12b.mixed_rl.difficulty import MODEL_REV, RUBRIC, known, statement  # noqa: PLC0415
 
         directory = directory or BASE / "labels"

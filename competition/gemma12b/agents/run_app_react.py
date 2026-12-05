@@ -16,6 +16,7 @@ from urllib.parse import urlparse
 import requests
 from app import APPWORLD, BUNDLE, OUTPUT, STORE, checksum, prepare, save
 from app_react import MAX_STEPS, PROMPT_SHA256, REVISION, prepare_prompt, run_episode
+from serving import checkpoint_context
 
 HERE = Path(__file__).resolve().parent
 
@@ -130,7 +131,9 @@ def run(args, *, seed=42):
         card = next(x for x in reply.json()["data"] if x["id"] == args.model)
         version = session.get(args.base_url.removesuffix("/v1") + "/version", timeout=15)
         version.raise_for_status()
-    if Path(card["root"]).resolve() != args.checkpoint.resolve() or card["max_model_len"] != 262144:
+    if Path(card["root"]).resolve() != args.checkpoint.resolve() or card["max_model_len"] != checkpoint_context(
+        args.checkpoint
+    ):
         raise ValueError("Unexpected model checkpoint or context length")
     dev, blind = prepare()
     ids = [r["id"] for r in dev]

@@ -12,7 +12,7 @@ from collections import Counter, defaultdict
 from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
 from pathlib import Path
-from queue import SimpleQueue
+from queue import Empty, SimpleQueue
 from tempfile import NamedTemporaryFile, mkdtemp
 from threading import Event
 from time import monotonic
@@ -26,6 +26,7 @@ from competition.gemma12b.mixed_rl.prepare_round import FixtureUnscorable, prepa
 
 HERE = Path(__file__).resolve().parents[1]
 FIRST_PORT = 19380
+REPLICA_RETRY_SECONDS = 30
 
 
 def collect_one(folder, manifest, group, draw, task, student, customer, control=None, guest=None):
@@ -144,7 +145,10 @@ def collect(folder, manifest, tasks, student, customer, controls, *, workers, sp
         while len(outputs) < total:
             if spare is not None:
                 spare(ready, remaining, support_left)
-            kind, event = events.get()
+            try:
+                kind, event = events.get(timeout=REPLICA_RETRY_SECONDS if spare is not None else None)
+            except Empty:
+                continue
             if kind == "ready":
                 for group, draw in deferred.pop(event):
                     submit_prepared(group, draw, event)
@@ -275,11 +279,12 @@ def extra_depth(ready, assigned):
 class RolloutSlot:
     """Serialize server shutdown and startup on a single physical GPU."""
 
-    def __init__(self, stack, gpu, depth, url, owner, routes, factory):
+    def __init__(self, stack, gpu, depth, url, owner, routes, factory, *, failed=False):
         self.gpu = gpu
         self.depth = depth
         self.url = url
         self.transition = None
+        self.retry_at = monotonic() + REPLICA_RETRY_SECONDS if failed else 0
         self.owner = owner
         self.routes = routes
         self.factory = factory
@@ -301,8 +306,10 @@ class RolloutSlot:
         if self.transition is not None and self.transition.done():
             self.url = self.transition.result()
             self.transition = None
-        # A failed optional startup must not count toward the target depth's capacity.
-        return self.depth in (None, 0) or self.transition is not None or self.url is not None
+            if self.url is None and self.depth is not None:
+                self.depth = None
+                self.retry_at = monotonic() + REPLICA_RETRY_SECONDS
+        return monotonic() >= self.retry_at
 
     def replace(self, depth, cancel):
         self.owner.close()
@@ -382,9 +389,17 @@ def round_servers(stack, checkpoint, policy, folder, manifest):
         owners[gpu].callback(routes.remove, depth, url)
     students = {d: (actor_alias(policy, d), urls.get(d)) for d in (1, 2, 3)}
     slots = [
-        RolloutSlot(stack, gpu, depth, raw.get(gpu), owners[gpu], routes, launch)
+        RolloutSlot(
+            stack,
+            gpu,
+            None if gpu in failed else depth,
+            raw.get(gpu),
+            owners[gpu],
+            routes,
+            launch,
+            failed=gpu in failed,
+        )
         for gpu, depth in enumerate(depths)
-        if gpu not in failed
     ]
 
     def rebalance(ready, remaining, support_left):
@@ -414,26 +429,31 @@ def train(
     run_dir,
     until,
     *,
-    reference_source="checkpoint",
-    guidance_direction="logit-delta",
+    student_model="12b",
+    reference_source=None,
+    guidance_direction=None,
     prefix_reuse="all",
     replay_offload="adaptive",
 ):
-    run_dir, recipe = oprd100.run_settings(run_dir, reference_source, guidance_direction)
+    reference_source, guidance_direction = oprd100.resolve_guidance(
+        student_model, reference_source, guidance_direction
+    )
+    run_dir, recipe = oprd100.run_settings(run_dir, reference_source, guidance_direction, student_model=student_model)
+    initial = oprd100.student_checkpoint(student_model)
     runtime, env = training_env()
-    release, rows = catalog()
-    tasks = {t["id"]: t for t in rows}
+    release, tasks = None, {}
     while True:
-        with checkpoint_run(run_dir, oprd100.STUDENT, recipe) as state:
+        with checkpoint_run(run_dir, initial, recipe) as state:
             if state.update >= until:
                 return
             index, checkpoint = state.next_round, state.student
-            oprd100.draw_next(state, run_dir)
+            oprd100.draw_next(state, run_dir, student_model=student_model)
         folder = run_dir / "rounds" / f"round-{index}"
         manifest = json.loads((folder / "round.json").read_bytes())
-        if manifest["release"] != release:
-            raise ValueError("Round refers to a different task catalog")
         if not (folder / "receipts.jsonl").exists():
+            if manifest["release"] != release:
+                release, rows = catalog(manifest["release"])
+                tasks = {t["id"]: t for t in rows}
             with ThreadPoolExecutor(4) as prep, ExitStack() as stack:
                 controls = {
                     g["id"]: prep.submit(prepare, tasks[g["id"]])
@@ -472,6 +492,8 @@ def train(
                 "competition.gemma12b.mixed_rl.oprd100",
                 "--run-dir",
                 run_dir,
+                "--student-model",
+                student_model,
                 "--reference-source",
                 reference_source,
                 "--guidance-direction",
@@ -492,19 +514,27 @@ def train(
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-dir", type=Path)
-    parser.add_argument("--reference-source", choices=oprd100.REFERENCE_SOURCES, default="checkpoint")
-    parser.add_argument("--guidance-direction", choices=oprd100.GUIDANCE_DIRECTIONS, default="logit-delta")
+    parser.add_argument("--student-model", choices=oprd100.STUDENT_MODELS, default="12b")
+    parser.add_argument("--reference-source", choices=oprd100.REFERENCE_SOURCES)
+    parser.add_argument("--guidance-direction", choices=oprd100.GUIDANCE_DIRECTIONS)
     parser.add_argument("--prefix-reuse", choices=oprd100.PREFIX_REUSE_MODES, default="all")
     parser.add_argument("--replay-offload", choices=oprd100.REPLAY_OFFLOAD_MODES, default="adaptive")
-    parser.add_argument("--until-update", type=int, default=100, choices=range(1, 101))
+    parser.add_argument("--until-update", type=int)
     args = parser.parse_args()
-    target, _ = oprd100.run_settings(args.run_dir, args.reference_source, args.guidance_direction)
+    limit = oprd100.update_limit(args.student_model)
+    until = limit if args.until_update is None else args.until_update
+    if not 1 <= until <= limit:
+        parser.error(f"--until-update must be between 1 and {limit} for {args.student_model}")
+    target, _ = oprd100.run_settings(
+        args.run_dir, args.reference_source, args.guidance_direction, student_model=args.student_model
+    )
     target.mkdir(exist_ok=True, parents=True)
     with (target / ".online.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         train(
             target,
-            args.until_update,
+            until,
+            student_model=args.student_model,
             reference_source=args.reference_source,
             guidance_direction=args.guidance_direction,
             prefix_reuse=args.prefix_reuse,

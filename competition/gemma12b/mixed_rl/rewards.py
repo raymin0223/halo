@@ -48,7 +48,7 @@ def score(task, evidence):
     elif domain == "research":
         from competition.gemma12b.mixed_rl.research import score as research_score
 
-        raw = research_score(task, evidence["final_answer"])
+        raw = research_score(task, evidence["final_answer"], evidence.get("section_reads", ()))
     else:
         raise ValueError(f"Unknown reward domain: {domain}")
     if not isinstance(raw, (int, float)) or not math.isfinite(raw) or not 0 <= raw <= 1:
@@ -206,15 +206,13 @@ if __name__ == "__main__":
     parser.add_argument("--workers", type=int, choices=range(1, 17), default=8)
     parser.add_argument("--actor-rows", type=Path, help="Write deeper rollout requests after screening")
     args = parser.parse_args()
-    key, rows = catalog()
     manifest = json.loads(args.round.read_bytes())
     paths = [p.resolve() for p in (args.round, args.receipts, args.output, args.actor_rows) if p]
     if len(set(paths)) != len(paths):
         raise ValueError("Grading inputs and outputs need distinct paths")
     if args.actor_rows and manifest.get("phase") != "screen":
         raise ValueError("Only screening produces further rollout requests")
-    if manifest["release"] != key:
-        raise ValueError("Round belongs to a different data release")
+    _, rows = catalog(manifest["release"])
     result = grade_phase(manifest, rows, lines(args.receipts), args.workers)
     if args.actor_rows:
         atomic(args.actor_rows, b"".join(canonical(r) + b"\n" for r in actor_rows(result, rows)))

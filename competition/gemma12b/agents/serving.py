@@ -1,5 +1,6 @@
 """Lifecycle of a localhost vLLM server on explicitly assigned devices."""
 
+import json
 import os
 import signal
 import socket
@@ -17,10 +18,19 @@ import requests
 CONTEXT = 262144
 
 
+def checkpoint_context(checkpoint):
+    config = json.loads((Path(checkpoint) / "config.json").read_bytes())
+    context = config.get("text_config", config)["max_position_embeddings"]
+    if type(context) is not int or context <= 0:
+        raise ValueError("Checkpoint max_position_embeddings must be a positive integer")
+    return context
+
+
 @contextmanager
 def server(
     checkpoint, model, port, devices, logfile, *, images, sequences_per_replica=32, launch_command=None, cancel=None
 ):
+    context = checkpoint_context(checkpoint)
     with socket.socket() as sock:
         if sock.connect_ex(("127.0.0.1", port)) == 0:
             raise RuntimeError(f"Port {port} is already in use. Stop the conflicting server before resuming.")
@@ -38,7 +48,7 @@ def server(
                 "HALO_EVAL_REPLICAS": str(len(devices.split(","))),
                 "HALO_EVAL_BATCH": str(sequences_per_replica),
                 "HALO_EVAL_IMAGES": str(int(images)),
-                "HALO_EVAL_CONTEXT": str(CONTEXT),
+                "HALO_EVAL_CONTEXT": str(context),
             },
         )
         try:
@@ -50,12 +60,15 @@ def server(
                     raise RuntimeError(f"Local model server exited with {proc.returncode}. See {logfile}")
                 try:
                     reply = session.get(url + "/models", timeout=3)
-                    if reply.ok and any(
-                        m["id"] == model and m.get("max_model_len") == CONTEXT for m in reply.json()["data"]
-                    ):
-                        break
                 except (requests.ConnectionError, requests.Timeout):
-                    pass
+                    reply = None
+                if reply is not None and reply.ok:
+                    served = {m["id"]: m.get("max_model_len") for m in reply.json()["data"]}
+                    if served.get(model) != context:
+                        raise RuntimeError(
+                            f"Expected {model} with a {context}-token context, got {served}. See {logfile}"
+                        )
+                    break
                 time.sleep(2)
             else:
                 raise TimeoutError(f"Model server readiness timed out. See {logfile}")

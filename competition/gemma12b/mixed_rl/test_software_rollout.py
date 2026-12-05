@@ -7,7 +7,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 
-def test_sdk_preserves_sampled_tool_actions(tmp_path):
+@pytest.mark.parametrize("served_context", [131072, 262144])
+def test_sdk_preserves_sampled_tool_actions(tmp_path, served_context):
     pytest.importorskip("openhands.sdk")
     from competition.gemma12b.agents.swe_openhands_sdk import run_issue  # noqa: PLC0415
     from competition.gemma12b.mixed_rl.software_rollout import replay_llm  # noqa: PLC0415
@@ -24,7 +25,7 @@ def test_sdk_preserves_sampled_tool_actions(tmp_path):
             self.wfile.write(body)
 
         def do_GET(self):  # noqa: N802
-            self.reply({"data": [{"id": "student-p3", "max_model_len": 262144}]})
+            self.reply({"data": [{"id": "student-p3", "max_model_len": served_context}]})
 
         def do_POST(self):  # noqa: N802
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -69,10 +70,13 @@ def test_sdk_preserves_sampled_tool_actions(tmp_path):
                 12,
                 tmp_path,
                 training_llm=replay_llm(turns),
+                context_tokens=None,
             )
         finally:
             server.shutdown()
     assert result["stop_reason"] == "finish_tool" and result["turns"] == 2
+    protocol = json.loads((tmp_path / "sdk-events.jsonl").read_text().splitlines()[0])
+    assert protocol["context"] == served_context
     assert [turn["prompt_token_ids"] for turn in turns] == [[42, 1], [42, 2]]
     assert all(t["token_ids"] == [7] and t["token_logprobs"] == [-0.5] for t in turns)
     assert all(r["top_k"] == -1 and r["top_p"] == 1 and r["temperature"] == 1 and r["seed"] == 12 for r in calls)

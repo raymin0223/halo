@@ -67,8 +67,27 @@ def worker(args):
         run_app_react.run(args, seed=args.seed)
 
 
+def model_layout(checkpoint):
+    config = read(checkpoint / "config.json")
+    architectures = config.get("architectures")
+    if (
+        architectures
+        not in (
+            ["LoopedGemmaForConditionalGeneration"],
+            ["LoopedGemma4E4BForConditionalGeneration"],
+        )
+        or config.get("loop_variant", "inkling") != "inkling"
+    ):
+        raise ValueError(f"Expected a converted Inkling checkpoint at {checkpoint}")
+    text = config["text_config"]
+    layers = text["num_hidden_layers"]
+    shared = text.get("num_kv_shared_layers", 0)
+    reader = config.get("loop_reader_layout", "shared")
+    return architectures[0], reader, text["max_position_embeddings"], layers, shared
+
+
 def run_depth(checkpoint, weights, depth, folder):
-    from agent_eval import AGENTS, CONTEXT, USER_PORT, python_for, server
+    from agent_eval import AGENTS, USER_PORT, python_for, server
     from agents import support
     from evaluate import save
 
@@ -86,14 +105,15 @@ def run_depth(checkpoint, weights, depth, folder):
     cmd = ["bash", str(launcher), str(checkpoint), alias, str(port), gpu, str(depth)]
     log = folder / "server.log"
     offset = log.stat().st_size if log.exists() else 0
+    _, _, context, layers, shared = model_layout(checkpoint)
+    recurrent = 12 if layers == 42 else 24
+    slots = layers - shared + recurrent * (depth - 1)
     with server(checkpoint, alias, port, gpu, log, images=False, sequences_per_replica=16, launch_command=cmd) as url:
-        if support.model_identity(url, alias) != {"id": alias, "root": str(checkpoint), "max_model_len": CONTEXT}:
+        if support.model_identity(url, alias) != {"id": alias, "root": str(checkpoint), "max_model_len": context}:
             raise ValueError(f"Unexpected served model at {url}")
         with log.open("rb") as stream:
             stream.seek(offset)
-            architecture = (
-                f"Looped Gemma: {depth} passes, 48 physical layers, {48 + 24 * (depth - 1)} independent KV slots."
-            )
+            architecture = f"Looped Gemma: {depth} passes, {layers} physical layers, {slots} independent KV slots."
             if architecture.encode() not in stream.read():
                 raise ValueError(f"Serving engine did not confirm depth {depth}")
 
@@ -208,20 +228,15 @@ def main():
     paths = {"step0": args.baseline.resolve(), "step20": args.checkpoint}
     layouts = set()
     for path in paths.values():
-        config = read(path / "config.json")
-        if (
-            config.get("architectures") != ["LoopedGemmaForConditionalGeneration"]
-            or config.get("loop_variant", "inkling") != "inkling"
-        ):
-            raise ValueError(f"Expected a converted Inkling checkpoint at {path}")
-        layouts.add(config.get("loop_reader_layout", "shared"))
+        layouts.add(model_layout(path))
         index = read(path / "model.safetensors.index.json") if (path / "model.safetensors.index.json").exists() else {}
         for name in set(index.get("weight_map", {}).values()) or {"model.safetensors"}:
             if not (path / name).is_file():
                 raise FileNotFoundError(path / name)
     if len(layouts) != 1:
-        raise ValueError("The paired checkpoints require the same Inkling reader layout")
+        raise ValueError("The paired checkpoints require the same Inkling architecture and reader layout")
     rows = panel()
+    model_is_e4b = next(iter(layouts))[0] == "LoopedGemma4E4BForConditionalGeneration"
     archived = {}
     for key, items in rows.items():
         python_for(key)
@@ -231,6 +246,7 @@ def main():
     plan = {
         "checkpoints": {k: str(v) for k, v in paths.items()},
         "depths": args.depths,
+        "context_tokens": next(iter(layouts))[2],
         "trial_seeds": list(TRIAL_SEEDS),
         "scored_episodes": len(paths) * len(args.depths) * len(TRIAL_SEEDS) * sum(map(len, rows.values())),
         "configs_sha256": {k: sha(v / "config.json") for k, v in paths.items()},
@@ -242,6 +258,7 @@ def main():
                 HERE / "looped/vllm_plugin/vllm_looped_gemma.py",
                 HERE / "looped/vllm_plugin/split_reader_kernels.py",
                 HERE / "looped/loop_readers.py",
+                HERE / "agents/serving.py",
                 HERE / "agents/support.py",
                 HERE / "agents/research.py",
                 HERE / "agents/run_app_react.py",
@@ -250,7 +267,7 @@ def main():
             )
         },
         "task_ids": {k: [r["id"] for r in v] for k, v in rows.items()},
-        "archived_stock_it": archived,
+        ("archived_stock_12b_it" if model_is_e4b else "archived_stock_it"): archived,
     }
     if args.preflight:
         print(json.dumps(plan, indent=2))

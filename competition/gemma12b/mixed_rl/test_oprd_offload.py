@@ -155,6 +155,34 @@ def test_long_residency_excludes_fragmented_cache_and_live_gradients(replay_gpu,
     assert not can_keep_long_replay_on_gpu(student, 40_000, 2, chunk_tokens=128)
 
 
+def test_e4b_residency_requires_measured_geometry_and_headroom(replay_gpu):
+    student, _, _, set_free_memory = replay_gpu
+    student.config.model_type = "gemma4"
+    text = student.config.get_text_config()
+    vars(text).update(
+        num_hidden_layers=42,
+        hidden_size=2560,
+        intermediate_size=10240,
+        num_kv_shared_layers=18,
+        hidden_size_per_layer_input=256,
+        num_attention_heads=8,
+        num_key_value_heads=2,
+        head_dim=256,
+        global_head_dim=512,
+        sliding_window=512,
+        use_double_wide_mlp=False,
+    )
+    set_free_memory(132)
+    for depth in (1, 2, 3):
+        assert can_keep_long_replay_on_gpu(student, 49_152, depth, chunk_tokens=128)
+        assert not can_keep_long_replay_on_gpu(student, 49_153, depth, chunk_tokens=128)
+    set_free_memory(131)
+    assert not can_keep_long_replay_on_gpu(student, 49_152, 3, chunk_tokens=128)
+    set_free_memory(132)
+    text.num_kv_shared_layers = 0
+    assert not can_keep_long_replay_on_gpu(student, 49_152, 3, chunk_tokens=128)
+
+
 def test_long_residency_rejects_unmeasured_configurations(replay_gpu, monkeypatch):
     student, _, weight, set_free_memory = replay_gpu
     set_free_memory(140)

@@ -13,11 +13,14 @@ from competition.gemma12b.mixed_rl.oprd_attention import BACKEND
 # weights gives 52.8, 88.6 and 88.5 GiB of additional allocator demand.
 _LONG_REPLAY_BUDGETS = {1: (45_056, 64), 2: (40_960, 100), 3: (36_864, 100)}
 
+# E4B depth three reserved 147.7 GiB at 49,152 tokens, including already
+# accumulated gradients. Its warm live tensors used 28.9 GiB before the call.
+_E4B_REPLAY_BUDGET = (49_152, 132)
+
 
 def can_keep_long_replay_on_gpu(student, length, depth, *, chunk_tokens):
     """Admit a long call on a secondary replica using measured B200 headroom."""
-    budget = _LONG_REPLAY_BUDGETS.get(depth)
-    if budget is None or length > budget[0] or chunk_tokens > 128:
+    if depth not in _LONG_REPLAY_BUDGETS or chunk_tokens > 128:
         return False
 
     weight = student.get_input_embeddings().weight
@@ -25,7 +28,6 @@ def can_keep_long_replay_on_gpu(student, length, depth, *, chunk_tokens):
     if (
         weight.device.type != "cuda"
         or weight.dtype != torch.bfloat16
-        or config.model_type != "gemma4_unified"
         or getattr(config, "loop_variant", None) != "inkling"
         or getattr(config, "loop_reader_layout", None) != "split_qkv"
         or getattr(config, "loop_gate_rank", None) != 64
@@ -34,10 +36,25 @@ def can_keep_long_replay_on_gpu(student, length, depth, *, chunk_tokens):
         return False
 
     text = config.get_text_config()
+    geometry = (config.model_type, text.num_hidden_layers, text.hidden_size, text.intermediate_size)
+    if geometry == ("gemma4_unified", 48, 3840, 15360):
+        budget = _LONG_REPLAY_BUDGETS[depth]
+    elif geometry == ("gemma4", 42, 2560, 10240) and (
+        text.num_kv_shared_layers,
+        text.hidden_size_per_layer_input,
+        text.num_attention_heads,
+        text.num_key_value_heads,
+        text.head_dim,
+        text.global_head_dim,
+        text.sliding_window,
+        text.use_double_wide_mlp,
+    ) == (18, 256, 8, 2, 256, 512, 512, False):
+        budget = _E4B_REPLAY_BUDGET
+    else:
+        return False
+
     if (
-        text.num_hidden_layers != 48
-        or text.hidden_size != 3840
-        or text.intermediate_size != 15360
+        length > budget[0]
         or text.vocab_size != 262_144
         or text.enable_moe_block
         or text._attn_implementation != BACKEND

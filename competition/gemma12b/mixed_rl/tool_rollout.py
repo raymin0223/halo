@@ -12,11 +12,17 @@ from competition.gemma12b.mixed_rl.app_program import app_program
 from competition.gemma12b.mixed_rl.app_reward import start_app
 from competition.gemma12b.mixed_rl.length_reward import MAX_OUTPUT_TOKENS
 from competition.gemma12b.mixed_rl.oprd_replay import capture_student_turn
-from competition.gemma12b.mixed_rl.research import PaperSearch
+from competition.gemma12b.mixed_rl.research import (
+    CITATION_CALL_TOKENS,
+    CITATION_EPISODE_TOKENS,
+    CITATION_MODE,
+    CitationSearch,
+    PaperSearch,
+)
 from competition.gemma12b.mixed_rl.research_assets import OUT
 
 
-def tool(name, description, key):
+def tool(name, description, *keys):
     return {
         "type": "function",
         "function": {
@@ -24,8 +30,8 @@ def tool(name, description, key):
             "description": description,
             "parameters": {
                 "type": "object",
-                "properties": {key: {"type": "string"}},
-                "required": [key],
+                "properties": {key: {"type": "string"} for key in keys},
+                "required": list(keys),
                 "additionalProperties": False,
             },
         },
@@ -37,6 +43,13 @@ RESEARCH_TOOLS = [
     tool("search", "Search paper titles and abstracts. Returns paper IDs and titles.", "query"),
     tool("read", "Read the title and abstract of one paper by its ID.", "paper_id"),
 ]
+CITATION_TOOLS = [
+    RESEARCH_TOOLS[0],
+    tool("get_references", "List the papers cited by this paper. Returns paper IDs and titles.", "paper_id"),
+    tool("list_sections", "List the exact section names available to read for this paper.", "paper_id"),
+    tool("read_section", "Read the named section of this paper.", "paper_id", "section"),
+    tool("submit_answer", "Submit a single short answer. This ends the episode.", "answer"),
+]
 APP_API = {
     "awm": "apis.list() lists HTTP routes. apis.describe(path, method) describes an operation. "
     "apis.request(method, path, params=None, body=None) returns status and body.",
@@ -45,7 +58,7 @@ APP_API = {
 }
 
 
-def student_chat(client, student, messages, tools, seed):
+def student_chat(client, student, messages, tools, seed, *, max_tokens=MAX_OUTPUT_TOKENS):
     """Return the assistant's public message, finish reason and the untouched engine token evidence."""
     alias, url = student
     if urlsplit(url).scheme != "http" or urlsplit(url).hostname not in {"127.0.0.1", "localhost", "::1"}:
@@ -60,7 +73,7 @@ def student_chat(client, student, messages, tools, seed):
             "top_p": 1.0,
             "top_k": -1,
             "seed": seed,
-            "max_tokens": MAX_OUTPUT_TOKENS,
+            "max_tokens": max_tokens,
             "chat_template_kwargs": {"enable_thinking": True},
             "logprobs": True,
             "top_logprobs": 0,
@@ -94,6 +107,7 @@ def student_chat(client, student, messages, tools, seed):
 def run_tool_domain(row, student, seed, episode_dir: Path):
     """Generate one complete on-policy trajectory; the native grader consumes the returned evidence."""
     path = Path(episode_dir).resolve()
+    citation = None
     with ExitStack() as stack:
         if row["domain"] == "app":
             start_app(row, path)
@@ -104,8 +118,22 @@ def run_tool_domain(row, student, seed, episode_dir: Path):
                 "Inspect results, then return the requested answer as your final message."
             )
             tools = [APP_TOOL]
-            actions = {"python": ("code", lambda code: app_program(row, path, code))}
+            actions = {"python": (("code",), lambda code: app_program(row, path, code))}
             limit = 50
+        elif row["domain"] == "research" and row.get("metadata", {}).get("reward_mode") == CITATION_MODE:
+            citation = CitationSearch(row["private"]["citation_fixture"])
+            system = (
+                "Answer the question using the local paper collection. Follow citations and read the evidence. "
+                "When ready, call submit_answer with only the requested value or name."
+            )
+            tools = CITATION_TOOLS
+            actions = {
+                "search": (("query",), citation.search),
+                "get_references": (("paper_id",), citation.references),
+                "list_sections": (("paper_id",), citation.sections),
+                "read_section": (("paper_id", "section"), citation.read_section),
+            }
+            limit = 20
         elif row["domain"] == "research":
             papers = PaperSearch(OUT / "papers.sqlite3")
             stack.callback(papers.close)
@@ -113,28 +141,41 @@ def run_tool_domain(row, student, seed, episode_dir: Path):
                 "Use the local paper index to answer the user. Return only the requested answer as your final message."
             )
             tools = RESEARCH_TOOLS
-            actions = {"search": ("query", papers.search), "read": ("paper_id", papers.read)}
+            actions = {"search": (("query",), papers.search), "read": (("paper_id",), papers.read)}
             limit = 20
         else:
             raise ValueError("Expected an App or Research problem")
         client = stack.enter_context(httpx.Client(timeout=3600, trust_env=False))
         messages = [{"role": "system", "content": system}, {"role": "user", "content": row["prompt"]}]
-        turns, answer = [], ""
+        turns, answer, generated = [], "", 0
+        stop = "turn_limit"
         for step in range(limit):
             turn_seed = int.from_bytes(hashlib.sha256(f"{seed}/{step}".encode()).digest()[:4], "big")
-            reply = student_chat(client, student, messages, tools, turn_seed)
+            budget = MAX_OUTPUT_TOKENS
+            if citation is not None:
+                budget = min(CITATION_CALL_TOKENS, CITATION_EPISODE_TOKENS - generated)
+                if budget <= 0:
+                    stop = "episode_token_limit"
+                    break
+            reply = student_chat(client, student, messages, tools, turn_seed, max_tokens=budget)
             if reply is None:
                 if not turns:
                     raise ValueError("Initial prompt exceeds the serving context")
+                stop = "context_limit"
                 break
             message, finish, native = reply
             turns.append(native)
+            generated += len(native["token_ids"])
             if finish == "length":
+                stop = "call_token_limit"
                 break
             calls = message.get("tool_calls") or []
             if not calls:
-                answer = message.get("content", "").strip()
-                break
+                if citation is None:
+                    answer = message.get("content", "").strip()
+                    break
+                messages.extend([message, {"role": "user", "content": "Submit the short answer with submit_answer."}])
+                continue
             messages.append(message)
             for call in calls:
                 fn = call["function"]
@@ -142,15 +183,26 @@ def run_tool_domain(row, student, seed, episode_dir: Path):
                 action = actions.get(name)
                 try:
                     args = json.loads(fn["arguments"]) if isinstance(fn["arguments"], str) else fn["arguments"]
-                except ValueError:
+                except (TypeError, ValueError):
                     args = None
                 if not isinstance(args, dict):
                     # Gemma's template requires mapping arguments even for rejected calls.
                     fn["arguments"] = "{}"
                     args = {}
-                if action and set(args) == {action[0]} and isinstance(args[action[0]], str):
+                if (
+                    citation is not None
+                    and name == "submit_answer"
+                    and len(calls) == 1
+                    and set(args) == {"answer"}
+                    and isinstance(args["answer"], str)
+                    and args["answer"].strip()
+                ):
+                    answer = args["answer"].strip()
+                    stop = "submitted"
+                    break
+                if action and set(args) == set(action[0]) and all(isinstance(args[key], str) for key in action[0]):
                     try:
-                        result = action[1](args[action[0]])
+                        result = action[1](*(args[key] for key in action[0]))
                     except ValueError as exc:
                         # The broker rejects oversized cells and calls outside its public action interface.
                         result = {"error": str(exc)}
@@ -158,9 +210,12 @@ def run_tool_domain(row, student, seed, episode_dir: Path):
                     result = {"error": "Unknown tool or invalid arguments. Use the supplied function schema."}
                 observation = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
                 messages.append({"role": "tool", "tool_call_id": call["id"], "name": name, "content": observation})
+            if stop == "submitted":
+                break
     return {
         "episode_dir": str(path),
         "final_answer": answer,
         "assistant_output_tokens": [len(turn["token_ids"]) for turn in turns],
         "student_turns": turns,
+        **({"section_reads": citation.section_reads, "stop_reason": stop} if citation is not None else {}),
     }

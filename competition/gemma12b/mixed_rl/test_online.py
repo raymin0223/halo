@@ -177,7 +177,7 @@ def test_cached_outage_is_archived_and_same_receipts_are_regraded(tmp_path, monk
             raise StopIteration("update invoked")
 
     monkeypatch.setattr(online, "catalog", lambda: ("release", []))
-    monkeypatch.setattr(online.oprd100, "draw_next", lambda *_: None)
+    monkeypatch.setattr(online.oprd100, "draw_next", lambda *_, **__: None)
     monkeypatch.setattr(online.subprocess, "run", healthy_grader_or_update)
     with pytest.raises(StopIteration, match="update invoked"):
         online.train(tmp_path, 1)
@@ -429,6 +429,31 @@ def test_ending_a_round_cancels_replica_startup(tmp_path, serving_round, gpu_ser
         assert gpu_servers.blocked.wait(timeout=3)
     assert gpu_servers.cancelled.is_set()
     gpu_servers.wait_for()
+
+
+def test_failed_optional_gpu_can_follow_a_later_depth(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(online, "monotonic", lambda: now[0])
+    routes = ReplicaRoutes({1: "p1-primary", 3: "p3-primary"})
+
+    @contextmanager
+    def launch(depth, gpu, cancel):
+        if depth == 1:
+            raise RuntimeError("transient startup failure")
+        yield f"p{depth}-gpu{gpu}"
+
+    with ExitStack() as stack:
+        slot = online.RolloutSlot(stack, 3, None, None, stack.enter_context(ExitStack()), routes, launch)
+        slot.move(1)
+        assert slot.transition.result(timeout=5) is None
+        assert not slot.available()
+        assert slot.depth is None
+        now[0] += online.REPLICA_RETRY_SECONDS
+        assert slot.available()
+        slot.move(3)
+        assert slot.transition.result(timeout=5) == "p3-gpu3"
+        assert slot.available()
+        assert routes.release_idle_replica(3, slot.url)
 
 
 def test_only_an_idle_redundant_backend_can_change_depth():

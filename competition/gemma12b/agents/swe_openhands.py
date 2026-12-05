@@ -13,7 +13,7 @@ from pathlib import Path
 from statistics import median
 
 from swe import HARNESS_VERSION, OUT, digest, lines, normalized, records, write_json
-from swe_openhands_sdk import run_issue
+from swe_openhands_sdk import CONTEXT, run_issue
 from swe_workspace import docker_client, workspace
 
 DEVELOPMENT_PANEL = "1e118e168ca4afb1a701541e46480a35590c074d9ba56a48bde686b0a277d410"
@@ -60,7 +60,7 @@ def generate(args):
         "attempts_per_issue": 1,
         "episode_timeout_seconds": 14400,
         "generation": {"thinking": True, "temperature": 1.0, "top_p": 0.95, "top_k": 64, "max_tokens": 32768},
-        "context_tokens": 262144,
+        "context_tokens": args.context_tokens,
         "seed_policy": "First eight hex digits of SHA-256 over 42:<instance_id>",
         "implementations": {
             name: hashlib.sha256((AGENTS / name).read_bytes()).hexdigest()
@@ -98,7 +98,7 @@ def generate(args):
         with workspace(row, client) as box:
             # Atomically claim the only model trajectory after the fixture is ready.
             trace.mkdir()
-            outcome = run_issue(row, box, args.base_url, args.model, seed, trace)
+            outcome = run_issue(row, box, args.base_url, args.model, seed, trace, context_tokens=args.context_tokens)
             if outcome["status"] != "completed":
                 raise RuntimeError(f"{key}: {outcome['stop_reason']}; inspect {trace}")
             patch = box.patch()
@@ -157,6 +157,7 @@ def main():
     run.add_argument("--model", required=True)
     run.add_argument("--base-url", required=True)
     run.add_argument("--workers", type=int, default=2, choices=range(1, 17))
+    run.add_argument("--context-tokens", type=int, choices=(131072, CONTEXT), default=CONTEXT)
     for cmd in (run, sub.add_parser("grade")):
         cmd.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()

@@ -210,6 +210,12 @@ class LoopedGemma4E4BForConditionalGeneration(Gemma4ForConditionalGeneration):
         if vllm_config.model_config.override_generation_config.get("suppress_tokens") == []:
             self._suppress_token_ids = []
         _install_core(self, vllm_config, "split_qkv", core_end=24)
+        logger.info(
+            "Looped Gemma: %d passes, 42 physical layers, %d independent KV slots. Variant: %s. Reader layout: split_qkv.",
+            self.num_passes,
+            24 + 12 * (self.num_passes - 1),
+            self.variant,
+        )
 
     def forward(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None, **kwargs):
         if intermediate_tensors is not None:

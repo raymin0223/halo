@@ -189,9 +189,14 @@ class LoopedE4BTextModel(Gemma4TextModel):
                     messages[group] = delta if messages[group] is None else messages[group] + delta
             previous = messages
 
-        state, ple, rope, attention_mask = self._maybe_slice_kv_shared_inputs(
-            state, ple, rope, attention_mask, logits_to_keep, cache=cache, **kwargs
-        )
+        # Keep the full sequence for replay. Packed offsets are one-dimensional
+        # and cannot be sliced like the dense masks used by the generation path.
+        if isinstance(logits_to_keep, int) and logits_to_keep > 0:
+            if any(mask is not None and mask.ndim < 4 for mask in attention_mask.values()):
+                raise ValueError("Shared-KV logit slicing requires dense attention masks.")
+            state, ple, rope, attention_mask = self._maybe_slice_kv_shared_inputs(
+                state, ple, rope, attention_mask, logits_to_keep, cache=cache, **kwargs
+            )
         for i in range(24, 42):
             state = self.layers[i](state, ple[:, :, i], **layer_args(i, cache, shared))
         return Gemma4TextModelOutputWithPast(

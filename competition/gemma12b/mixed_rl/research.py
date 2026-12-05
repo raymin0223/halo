@@ -9,6 +9,7 @@ SimScholar QA implementation uses a model judge instead.
 import re
 import sqlite3
 import unicodedata
+from collections import Counter
 from decimal import Decimal
 from pathlib import Path
 
@@ -69,6 +70,10 @@ STOP = {
     "propose",
 }
 
+CITATION_MODE = "citation_short_answer"
+CITATION_CALL_TOKENS = 6144
+CITATION_EPISODE_TOKENS = 12288
+
 
 def words(text):
     return re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", text).casefold())
@@ -84,11 +89,75 @@ def answer_key(value):
     return text.removesuffix(".") or None
 
 
-def score(task, final_answer):
+def score(task, final_answer, section_reads=()):
     """Binary terminal reward. Empty, wrong, or multiple answers earn zero."""
-    expected = task["private"]["gold_answer"]
+    private = task["private"]
+    expected = private["gold_answer"]
     prediction = answer_key(final_answer)
-    return float(prediction is not None and prediction == answer_key(expected))
+    if task.get("metadata", {}).get("reward_mode") != CITATION_MODE:
+        return float(prediction is not None and prediction == answer_key(expected))
+    accepted = {answer_key(answer) for answer in [expected, *private.get("answer_aliases", [])]}
+    if prediction is None or prediction not in accepted:
+        return 0.0
+    reads = {tuple(pair) for pair in section_reads}
+    required = private["citation_fixture"]["evidence_sections"]
+    return float(
+        bool(required)
+        and all(any((paper, section) in reads for section in sections) for paper, sections in required.items())
+    )
+
+
+class CitationSearch:
+    """Search a frozen question's corpus and record the excerpts delivered to the policy."""
+
+    def __init__(self, fixture):
+        self.papers = fixture["papers"]
+        self.section_reads = []
+        self.terms = {}
+        self.frequency = Counter()
+        for paper_id, paper in self.papers.items():
+            title = Counter(words(paper["title"]))
+            abstract = Counter(words(paper["abstract"]))
+            self.terms[paper_id] = (title, abstract)
+            self.frequency.update(set(title) | set(abstract))
+
+    def search(self, query):
+        terms = set(words(query[:4096])) - STOP
+        ranked = []
+        for paper_id, (title, abstract) in self.terms.items():
+            weight = sum(
+                (3 * min(title[term], 2) + min(abstract[term], 2)) / self.frequency[term]
+                for term in sorted(terms)
+                if self.frequency[term]
+            )
+            if weight:
+                ranked.append((-weight, paper_id))
+        return [self.info(paper_id) for _, paper_id in sorted(ranked)[:5]]
+
+    def info(self, paper_id):
+        paper = self.papers.get(paper_id)
+        if paper is None:
+            return {"error": "Unknown paper ID."}
+        return {"paper_id": paper_id, "title": paper["title"]}
+
+    def references(self, paper_id):
+        paper = self.papers.get(paper_id)
+        if paper is None:
+            return {"error": "Unknown paper ID."}
+        return [self.info(ref) for ref in paper["references"] if ref in self.papers]
+
+    def sections(self, paper_id):
+        paper = self.papers.get(paper_id)
+        if paper is None:
+            return {"error": "Unknown paper ID."}
+        return list(paper["sections"])
+
+    def read_section(self, paper_id, section):
+        paper = self.papers.get(paper_id)
+        if paper is None or section not in paper["sections"]:
+            return {"error": "Unknown paper ID or section name. Use list_sections for available sections."}
+        self.section_reads.append((paper_id, section))
+        return {"paper_id": paper_id, "section": section, "text": paper["sections"][section]}
 
 
 class PaperSearch:

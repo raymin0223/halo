@@ -220,7 +220,14 @@ def collect(request, socket):
         prepare = smith_snapshot(bundle, actor_row) if bundle else None
         with pinned_workspace(actor_row, client, image.id, prepare=prepare) as box:
             result = run_issue(
-                actor_row, box, endpoint, alias, data["seed"], request.parent, training_llm=replay_llm(turns)
+                actor_row,
+                box,
+                endpoint,
+                alias,
+                data["seed"],
+                request.parent,
+                training_llm=replay_llm(turns),
+                context_tokens=None,
             )
             if result["status"] != "completed" or not turns:
                 raise RuntimeError(f"SWE student trajectory incomplete: {result['stop_reason']}; see {request.parent}")

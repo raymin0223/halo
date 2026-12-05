@@ -228,7 +228,7 @@ def stop_reason(run, state, expired, exc):
     return "infrastructure_error", "unexpected_sdk_state"
 
 
-def run_issue(row, workspace, base_url, model, seed, trace_dir, *, training_llm=None):
+def run_issue(row, workspace, base_url, model, seed, trace_dir, *, training_llm=None, context_tokens=CONTEXT):
     """Run exactly once. The caller grades completed episodes and retains infra failures as pending."""
     url = urlparse(base_url)
     if url.scheme != "http" or url.hostname not in {"127.0.0.1", "localhost", "::1"} or url.path.rstrip("/") != "/v1":
@@ -245,20 +245,6 @@ def run_issue(row, workspace, base_url, model, seed, trace_dir, *, training_llm=
         binding = uuid4().hex
         top_p, top_k = (1.0, -1) if training_llm is not None else (0.95, 64)
         settings = {"temperature": 1.0, "top_p": top_p, "top_k": top_k, "thinking": True, "seed": seed}
-        run.log(
-            {
-                "kind": "protocol",
-                "instance": key,
-                "sdk": SDK_VERSION,
-                "context": CONTEXT,
-                "max_new": OUTPUT,
-                "model": model,
-                "base_url": base_url,
-                "max_iterations": MAX_ITERATIONS,
-                "wall_seconds": WALL_SECONDS,
-                **settings,
-            }
-        )
         with _LOCK:
             _BINDINGS[binding] = run
         agent, state, expired, error = None, None, False, None
@@ -267,10 +253,29 @@ def run_issue(row, workspace, base_url, model, seed, trace_dir, *, training_llm=
                 session.trust_env = False
                 response = session.get(base_url.rstrip("/") + "/models", timeout=15, allow_redirects=False)
                 response.raise_for_status()
-                if not any(m["id"] == model and m.get("max_model_len") == CONTEXT for m in response.json()["data"]):
+                served_context = next(
+                    (m.get("max_model_len") for m in response.json()["data"] if m["id"] == model), None
+                )
+                if type(served_context) is not int or served_context <= OUTPUT:
+                    raise ValueError("Loopback endpoint does not serve the requested model with a usable context.")
+                if context_tokens is not None and served_context != context_tokens:
                     raise ValueError(
-                        "Loopback endpoint does not serve the requested model with a 262144-token context."
+                        f"Expected {context_tokens} context tokens from the student, got {served_context}."
                     )
+            run.log(
+                {
+                    "kind": "protocol",
+                    "instance": key,
+                    "sdk": SDK_VERSION,
+                    "context": served_context,
+                    "max_new": OUTPUT,
+                    "model": model,
+                    "base_url": base_url,
+                    "max_iterations": MAX_ITERATIONS,
+                    "wall_seconds": WALL_SECONDS,
+                    **settings,
+                }
+            )
             llm = (training_llm or LLM)(
                 model="openai/" + model,
                 base_url=base_url,
@@ -279,7 +284,7 @@ def run_issue(row, workspace, base_url, model, seed, trace_dir, *, training_llm=
                 temperature=1.0,
                 top_p=top_p,
                 seed=seed,
-                max_input_tokens=CONTEXT - OUTPUT,
+                max_input_tokens=served_context - OUTPUT,
                 max_output_tokens=OUTPUT,
                 litellm_extra_body={"top_k": top_k, "chat_template_kwargs": {"enable_thinking": True}},
                 native_tool_calling=True,

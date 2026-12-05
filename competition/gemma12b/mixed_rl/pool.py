@@ -3,6 +3,7 @@
 # ruff: noqa: PLC0415, T201
 
 import argparse
+import fcntl
 import hashlib
 import json
 import random
@@ -74,13 +75,7 @@ class Panel:
 
 
 def build():
-    from competition.gemma12b.check_native_panel_overlap import reference_tasks
-
-    refs = sorted(reference_tasks())
-    sizes = Counter(r[0] for r in refs)
-    if sizes != {"compare": 414, "blind_final": 328}:
-        raise ValueError(f"Frozen reference panel mismatch: {sizes}")
-    panel = Panel(refs)
+    panel, sizes, panel_hash = frozen_panel()
     rows, seen, excluded, counts, inputs = [], set(), [], Counter(), {}
     for domain in DOMAINS:
         path = BASE / domain / "tasks.jsonl"
@@ -90,29 +85,109 @@ def build():
             if uid in seen or row["domain"] != domain or not row["prompt"].strip():
                 raise ValueError(f"Invalid candidate: {uid}")
             seen.add(uid)
-            if uid in panel.ids or any(
-                panel.match(text) for text in {row["prompt"], row.get("overlap_text", "")} if text
-            ):
+            if overlaps_panel(panel, row):
                 excluded.append(uid)
                 continue
             rows.append(row)
             counts[domain] += 1
     if any(counts[d] < 4 for d in DOMAINS):
         raise ValueError(f"Four distinct problems required per domain: {counts}")
+    return publish(rows, inputs, sizes, panel_hash, excluded)
+
+
+def frozen_panel():
+    from competition.gemma12b.check_native_panel_overlap import reference_tasks
+
+    refs = sorted(reference_tasks())
+    sizes = Counter(r[0] for r in refs)
+    if sizes != {"compare": 414, "blind_final": 328}:
+        raise ValueError(f"Frozen reference panel mismatch: {sizes}")
+    return Panel(refs), sizes, digest(canonical(refs))
+
+
+def overlaps_panel(panel, row):
+    return row["id"] in panel.ids or any(
+        panel.match(text) for text in {row["prompt"], row.get("overlap_text", "")} if text
+    )
+
+
+def publish(rows, inputs, sizes, panel_hash, excluded, *, levels=None, previous=None):
     payload = b"".join(canonical(r) + b"\n" for r in sorted(rows, key=lambda r: r["id"]))
     key = digest(payload)
-    atomic(BASE / "releases" / (key + ".jsonl"), payload)
     manifest = {
         "release": key,
-        "domains": counts,
+        "domains": dict(Counter(r["domain"] for r in rows)),
         "sources": dict(Counter(r["source"] for r in rows)),
         "source_digests": inputs,
-        "panel_sha256": digest(canonical(refs)),
+        "panel_sha256": panel_hash,
         "panels": sizes,
         "excluded_global_overlap": excluded,
     }
-    atomic(BASE / "catalog.json", canonical(manifest))
+    active = BASE / "catalog.json"
+    with (BASE / ".catalog.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if previous is not None:
+            if json.loads(active.read_bytes()) != previous:
+                raise ValueError("The active catalog changed while selecting research tasks")
+            if key == previous["release"]:
+                return previous
+            former_manifest = release_path(previous["release"], ".manifest.json")
+            if not former_manifest.exists():
+                atomic(former_manifest, canonical(previous))
+        label_path = release_path(key, ".labels.json")
+        if label_path.exists():
+            existing = label_path.read_bytes()
+            if levels is not None and existing != canonical(levels):
+                raise ValueError("Cannot change the routing labels of a published release")
+            manifest["routing_labels_sha256"] = digest(existing)
+        elif levels is not None:
+            label_payload = canonical(levels)
+            atomic(label_path, label_payload)
+            manifest["routing_labels_sha256"] = digest(label_payload)
+        atomic(release_path(key), payload)
+        atomic(release_path(key, ".manifest.json"), canonical(manifest))
+        atomic(active, canonical(manifest))
     return manifest
+
+
+def replace_research(path):
+    """Publish the selected research slice alongside the active non-research tasks."""
+    from competition.gemma12b.mixed_rl.routing import RouteLabels, measurement_level
+
+    current = json.loads((BASE / "catalog.json").read_bytes())
+    key, old_rows = catalog(current["release"])
+    panel, sizes, panel_hash = frozen_panel()
+    if current["panel_sha256"] != panel_hash:
+        raise ValueError("The active catalog uses a different frozen reference panel")
+    inputs = dict(current["source_digests"])
+    selected = path.read_bytes()
+    inputs["research"] = digest(selected)
+    old_by_id = {row["id"]: row for row in old_rows}
+    old_levels = RouteLabels.load(old_rows, release=key).levels
+    rows = [row for row in old_rows if row["domain"] != "research"]
+    levels = {row["id"]: old_levels[row["id"]] for row in rows}
+    research = [json.loads(line) for line in selected.splitlines()]
+    if len(research) < 4:
+        raise ValueError("Four distinct research problems required")
+    for row in research:
+        uid = row["id"]
+        if uid in levels or row["domain"] != "research" or not row["prompt"].strip():
+            raise ValueError(f"Invalid research candidate: {uid}")
+        if overlaps_panel(panel, row):
+            raise ValueError(f"Research candidate overlaps the frozen panel: {uid}")
+        if old_by_id.get(uid) == row:
+            level = old_levels[uid]
+        else:
+            measurement = row.get("metadata", {}).get("difficulty_measurement")
+            if not isinstance(measurement, dict) or measurement.get("model") != "google/gemma-4-E4B-it":
+                raise ValueError(f"Research candidate requires an E4B difficulty measurement: {uid}")
+            level = measurement_level(measurement)
+        levels[uid] = level
+        rows.append(row)
+    RouteLabels.from_levels(rows, levels)
+    return publish(
+        rows, inputs, sizes, panel_hash, current["excluded_global_overlap"], levels=levels, previous=current
+    )
 
 
 def actor_rows(manifest, rows):
@@ -131,9 +206,16 @@ def actor_rows(manifest, rows):
         }
 
 
-def catalog():
-    key = json.loads((BASE / "catalog.json").read_bytes())["release"]
-    data = (BASE / "releases" / (key + ".jsonl")).read_bytes()
+def release_path(key, suffix=".jsonl"):
+    if not isinstance(key, str) or re.fullmatch(r"[a-f0-9]{64}", key) is None:
+        raise ValueError("Expected a catalog SHA-256 release")
+    return BASE / "releases" / (key + suffix)
+
+
+def catalog(key=None):
+    if key is None:
+        key = json.loads((BASE / "catalog.json").read_bytes())["release"]
+    data = release_path(key).read_bytes()
     if digest(data) != key:
         raise ValueError("Catalog hash mismatch")
     return key, [json.loads(line) for line in data.splitlines()]
@@ -177,7 +259,7 @@ def draw(key, rows, policy, step, seed=42, each=4, generations=8, verified_only=
     if verified_only:
         from competition.gemma12b.mixed_rl.software_reward import is_ready
     if difficulty is None:
-        difficulty = RouteLabels.load(rows)
+        difficulty = RouteLabels.load(rows, release=key)
     manifest = {
         "release": key,
         "policy": policy,
@@ -214,6 +296,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("build")
+    replace = sub.add_parser("replace-research")
+    replace.add_argument("tasks", type=Path, help="Selected research task records as JSONL")
     sample = sub.add_parser("draw")
     sample.add_argument("--policy", required=True)
     sample.add_argument("--step", type=int, required=True)
@@ -226,6 +310,8 @@ def main():
     args = parser.parse_args()
     if args.command == "build":
         print(json.dumps(build()))
+    elif args.command == "replace-research":
+        print(json.dumps(replace_research(args.tasks)))
     else:
         key, rows = catalog()
         value = draw(key, rows, args.policy, args.step, args.seed, verified_only=args.verified_only)

@@ -15,9 +15,20 @@ def _read(path):
     return json.loads(path.read_bytes())
 
 
+def modeling_file(config):
+    """Return the local model module declared by the checkpoint config."""
+    target = config.get("auto_map", {}).get("AutoModelForImageTextToText", "")
+    module, _, class_name = target.partition(".")
+    if module not in {"modeling_looped_gemma", "modeling_looped_e4b"} or not class_name.isidentifier():
+        raise ValueError("Expected a local Inkling Gemma model in AutoModelForImageTextToText")
+    return f"{module}.py"
+
+
 def _check_files(path):
+    config = path / "config.json"
+    if path.is_symlink() or config.is_symlink() or not config.is_file() or not config.stat().st_size:
+        raise ValueError(f"Incomplete OPRD model or optimizer in {path}")
     files = [
-        "config.json",
         "optimizer.pt",
         "oprd_update.json",
         "tokenizer.json",
@@ -25,7 +36,7 @@ def _check_files(path):
         "chat_template.jinja",
         "processor_config.json",
         "loop_readers.py",
-        "modeling_looped_gemma.py",
+        modeling_file(_read(config)),
     ]
     index = path / "model.safetensors.index.json"
     if index.exists():
@@ -37,9 +48,7 @@ def _check_files(path):
         files.extend(shards)
     else:
         files.append("model.safetensors")
-    if path.is_symlink() or any(
-        (path / f).is_symlink() or not (path / f).is_file() or not (path / f).stat().st_size for f in files
-    ):
+    if any((path / f).is_symlink() or not (path / f).is_file() or not (path / f).stat().st_size for f in files):
         raise ValueError(f"Incomplete OPRD model or optimizer in {path}")
 
 

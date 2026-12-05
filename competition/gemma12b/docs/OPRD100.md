@@ -34,7 +34,7 @@ Linear LR warmup reaches its peak on update 5. The aligned coefficient is `0.5 *
 |---|---:|---:|
 | Software (SWE-smith and SWE-Gym) | 2,757 | 4 |
 | Support (AReaL-τ²) | 1,977 | 4 |
-| Research (SimScholar short answer and paper ID) | 1,337 | 4 |
+| Research (active SimScholar slice) | Recorded in the active catalog | 4 |
 | App (AWM and TaskSync) | 3,199 | 4 |
 
 Draw uniformly within domain. Across the 16 drawn problems, assign the two hardest to three passes, the next two to two passes and the remaining twelve to one pass. Break equal difficulties with a seeded shuffle. Generate eight independent trajectories per problem at its assigned depth. Drop invalid or uniform groups without replacement. This gives 128 planned trajectories per round and 12,800 over 100 rounds. A fully skipped round requires another draw to reach 100 updates.
@@ -132,3 +132,30 @@ tau=private_record/phase1/agent-envs/tau2-venv/bin/python
 The online command collects and grades receipts from all four domains. For a manual run, use the same depth-bound endpoints and preserve the raw engine token evidence for every assistant action. Use the [rollout capture settings](MIXED-RL.md#one-on-policy-grpo-update-with-oprd) on each student worker. The next draw reports its current checkpoint and planned optimizer update. The update-20 hook runs the quick evaluation after the optimizer process exits. To retry the evaluation explicitly run `"$py" -m "$recipe" evaluate20`. Results live under `$run/eval-20-mean4/`.
 
 The first draw and schedule checks use the real local pool and checkpoint metadata. They generate no trajectories. A short test of the optimizer flags with synthetic 48-layer Inkling weights covers the top-100 support, fixed negative coefficient and full-loop backward. Production wall-clock time and development scores must be measured when the run executes.
+
+## Inkling E4B run
+
+The new run starts from `looped-gemma-4-E4B-it` and uses the frozen `gemma-4-31B-it` teacher. Replay gathers detached student logits at the trajectory's assigned depth for the restricted reverse-KL OPD descent direction. As in the 12B run, the support is the student's top 100 token IDs plus its sampled action. Backpropagation follows all executed passes. The student uses the original E4B context limit of 131,072 tokens and the existing length and turn limits of each environment.
+
+The run targets 75 optimizer updates. Linear warmup takes five updates and reaches `1e-6`, which stays constant through update 75. The aligned coefficient starts at 0.5 and reaches zero at update 45. The opposing coefficient stays at zero. The verifier uses the existing native rewards with length and turn penalties disabled. Eight samples per problem and four problems per domain give 128 planned rollouts per round. Assignment remains 12 one-pass, two two-pass, and two three-pass problems, with the highest difficulty assigned first to three passes.
+
+| Domain | Pinned pool | Problems per round |
+|---|---:|---:|
+| Software | 2,757 | 4 |
+| Support | 1,977 | 4 |
+| Research | 8 | 4 |
+| App | 3,199 | 4 |
+
+Release `dbcfa50ccee6d95684054703a65c3093304288a8147f3aa97810c0c48caa1771` supplies the six citation tasks and two search tasks described in the [Research calibration notes](MIXED-RL.md#research-dataset-calibration). The four Research problems in a round are distinct. Each new draw can reuse problems from earlier rounds. The other three pools match the original release.
+
+The scheduler can reassign an unused rollout GPU to an outstanding depth after its current calls finish. The stock 12B support customer uses a dedicated endpoint until no support episodes need it. Guided replay uses up to three student devices and one teacher. From update 45 all four can replay student calls. The run keeps optimizer checkpoints at updates 20, 40, 60 and 75, together with the latest resumable checkpoint. Update 20 triggers the fixed-depth quick evaluation on τ², AgentHop and AppWorld at mean@4.
+
+A 49,152-token depth-three replay probe on a secondary B200 took 20.29 seconds with resident checkpoints and 32.64 seconds with host offload. Both trials reported the same replay loss and clipping count. Resident replay reserved 147.65 GiB at peak. The adaptive policy keeps a call resident only within the measured length and available-memory limits. This probe measures student replay and excludes rollout, grading, optimizer, and checkpoint time.
+
+```bash
+private_record/phase1/agent-envs/tau2-venv/bin/python -u -m competition.gemma12b.mixed_rl.online \
+  --student-model e4b --reference-source student --guidance-direction reverse-kl \
+  --prefix-reuse all --replay-offload adaptive --until-update 75
+```
+
+Logs and resumable training state are stored under `private_record/phase1/mixed-rl/inkling-e4b-oprd75/`.

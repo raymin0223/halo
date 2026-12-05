@@ -73,7 +73,8 @@ class SamplingTests(unittest.TestCase):
         del missing[0]["evidence"]["assistant_output_tokens"]
         self.assertEqual(results(missing)["status"], "invalid_group")
         with patch(
-            "competition.gemma12b.mixed_rl.research.score", side_effect=lambda _, answer: 0.5 if answer == "A" else 0.0
+            "competition.gemma12b.mixed_rl.research.score",
+            side_effect=lambda _, answer, _section_reads: 0.5 if answer == "A" else 0.0,
         ):
             for r in receipts:
                 if r["evidence"]["final_answer"] == "A":

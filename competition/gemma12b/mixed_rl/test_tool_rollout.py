@@ -6,6 +6,7 @@ import httpx
 import pytest
 
 from competition.gemma12b.mixed_rl import tool_rollout as rollout
+from competition.gemma12b.mixed_rl.research import CITATION_MODE, score
 
 
 def native_response(message, *, model="student-p2", finish="stop"):
@@ -114,3 +115,46 @@ def test_server_failure_is_not_a_graded_model_stop():
         pytest.raises(httpx.HTTPStatusError),
     ):
         rollout.student_chat(client, ("student-p2", "http://127.0.0.1/v1"), [], [], 1)
+
+
+def test_citation_reward_requires_the_answer_and_observed_evidence(monkeypatch, tmp_path):
+    fixture = {
+        "papers": {
+            "target": {
+                "title": "Study of widgets",
+                "abstract": "A benchmark.",
+                "sections": {"Results": "The benchmark used 81 widgets."},
+                "references": [],
+            }
+        },
+        "evidence_sections": {"target": ["Results"]},
+    }
+    task = {
+        "domain": "research",
+        "prompt": "How many widgets were used?",
+        "metadata": {"reward_mode": CITATION_MODE},
+        "private": {"gold_answer": "81", "answer_aliases": ["81 widgets"], "citation_fixture": fixture},
+    }
+    requests = []
+
+    def server(request):
+        messages = json.loads(request.content)["messages"]
+        requests.append(messages)
+        if len(requests) == 1:
+            assert "81" not in request.content.decode()
+            name, args = "read_section", {"paper_id": "target", "section": "Results"}
+        else:
+            assert "The benchmark used 81 widgets." in messages[-1]["content"]
+            name, args = "submit_answer", {"answer": "81 widgets"}
+        call = {"id": name, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+        return httpx.Response(200, json=native_response({"tool_calls": [call]}, finish="tool_calls"))
+
+    client = httpx.Client(transport=httpx.MockTransport(server))
+    monkeypatch.setattr(rollout.httpx, "Client", lambda **_: client)
+    evidence = rollout.run_tool_domain(task, ("student-p2", "http://localhost/v1"), 42, tmp_path)
+    assert len(requests) == 2
+    assert evidence["stop_reason"] == "submitted"
+    assert evidence["section_reads"] == [("target", "Results")]
+    assert score(task, evidence["final_answer"], evidence["section_reads"]) == 1
+    assert score(task, evidence["final_answer"]) == 0
+    assert score(task, "18 widgets", evidence["section_reads"]) == 0

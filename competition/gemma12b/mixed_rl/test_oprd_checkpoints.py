@@ -12,23 +12,34 @@ def manifest(step):
     return {"step": step, "policy": f"policy-{step}", "groups": [{"seed": step}]}
 
 
-def publish(path, number, m):
+def publish(path, number, m, *, module="modeling_looped_gemma"):
     path.mkdir()
     for f in (
         "optimizer.pt",
-        "config.json",
         "model.safetensors",
         "tokenizer.json",
         "tokenizer_config.json",
         "chat_template.jinja",
         "processor_config.json",
         "loop_readers.py",
-        "modeling_looped_gemma.py",
+        f"{module}.py",
     ):
         (path / f).write_text("fixture")
+    (path / "config.json").write_text(json.dumps({"auto_map": {"AutoModelForImageTextToText": f"{module}.Model"}}))
     (path / "oprd_update.json").write_text(
         json.dumps({"updated": True, "round": m["step"], "update": number, "policy": m["policy"], "loss": 0.25})
     )
+
+
+def test_publishes_e4b_checkpoint(tmp_path):
+    base = tmp_path / "base"
+    base.mkdir()
+    m = manifest(0)
+    with checkpoint_run(tmp_path / "run", base, "recipe") as run:
+        output = run.begin_round(m)
+        publish(output, 1, m, module="modeling_looped_e4b")
+        run.finish_round()
+        assert run.student == output
 
 
 def test_100_steps_and_one_skipped_round(tmp_path):

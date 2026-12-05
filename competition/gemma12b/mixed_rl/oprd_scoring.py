@@ -33,12 +33,18 @@ def verify_vocabularies(student_path, teacher_path, reference_path=None):
 
 def load_gemma(path, device, *, frozen):
     """Load a local dense Gemma 4 composite, retaining its original output transform and loop implementation."""
+    config = json.loads((Path(path) / "config.json").read_bytes())
+    attention = (
+        {"text_config": "sdpa", "vision_config": "sdpa", "audio_config": "eager"}
+        if config.get("audio_config") is not None
+        else "sdpa"
+    )
     model = auto_load_model(
         str(path),
         trust_remote_code=True,
         local_files_only=True,
         dtype=torch.bfloat16,
-        attn_implementation="sdpa",
+        attn_implementation=attention,
         device_map={"": str(device)},
     )
     if model.config.model_type not in {"gemma4", "gemma4_unified"}:
@@ -54,6 +60,16 @@ def load_gemma(path, device, *, frozen):
     else:
         model.train()
     return model
+
+
+def prepare_student(student, *, full_loop_backprop):
+    if full_loop_backprop:
+        student.requires_grad_(True)
+        if hasattr(student, "set_loop_backprop_passes"):
+            student.set_loop_backprop_passes(0)
+        elif student.config.loop_backprop_passes != 0:
+            raise ValueError("Student does not support full loop backpropagation")
+    student.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": False})
 
 
 def active_hidden(model, inputs, positions, *, depth=None):

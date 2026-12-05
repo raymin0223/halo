@@ -1,9 +1,12 @@
 """Depth allocation, public outcome thresholds and actor/controller isolation."""
 
+import json
 import unittest
 from collections import Counter
+from types import SimpleNamespace
 from unittest.mock import patch
 
+from competition.gemma12b.mixed_rl import oprd100, pool
 from competition.gemma12b.mixed_rl.pool import DOMAINS, actor_rows, draw, group_digest, rollout_seeds, verify_group
 from competition.gemma12b.mixed_rl.rewards import grade_phase
 from competition.gemma12b.mixed_rl.routing import (
@@ -14,6 +17,56 @@ from competition.gemma12b.mixed_rl.routing import (
     measurement_level,
     quotas,
 )
+
+
+def test_replacing_research_keeps_in_progress_draw_on_recorded_release(tmp_path, monkeypatch):
+    monkeypatch.setattr(pool, "BASE", tmp_path)
+    monkeypatch.setattr(pool, "frozen_panel", lambda: (pool.Panel([]), {}, "test-panel"))
+    monkeypatch.setattr(oprd100, "policy_revision", lambda _: "test-policy")
+    original = [
+        {"id": f"{domain}-{i}", "domain": domain, "source": domain, "prompt": f"Original task {i}"}
+        for domain in DOMAINS
+        for i in range(4)
+    ]
+    prior = pool.publish(original, {}, {}, "test-panel", [], levels={r["id"]: "medium" for r in original})
+    state = SimpleNamespace(update=0, student="test-student", next_round=0)
+    run_dir = tmp_path / "run"
+    oprd100.draw_next(state, run_dir)
+    saved_draw = run_dir / "rounds/round-0/round.json"
+    original_draw = saved_draw.read_bytes()
+    replacements = [
+        {
+            "id": f"candidate-{i}",
+            "domain": "research",
+            "source": "fixture",
+            "prompt": f"Replacement task {i}",
+            "metadata": {
+                "difficulty_measurement": {"model": "google/gemma-4-E4B-it", "successes": i + 1, "attempts": 6}
+            },
+        }
+        for i in range(4)
+    ]
+    selected = tmp_path / "selected.jsonl"
+    selected.write_bytes(b"".join(pool.canonical(row) + b"\n" for row in replacements))
+    active = pool.replace_research(selected)
+    assert active["release"] != prior["release"]
+    assert pool.replace_research(selected) == active
+
+    oprd100.draw_next(state, run_dir)
+    assert saved_draw.read_bytes() == original_draw
+    state.next_round = 1
+    oprd100.draw_next(state, run_dir)
+    next_draw = json.loads((run_dir / "rounds/round-1/round.json").read_bytes())
+    assert next_draw["release"] == active["release"]
+    assert {g["id"]: g["difficulty"] for g in next_draw["groups"] if g["domain"] == "research"} == {
+        "candidate-0": "hard",
+        "candidate-1": "hard",
+        "candidate-2": "medium",
+        "candidate-3": "easy",
+    }
+    _, new_rows = pool.catalog()
+    _, old_rows = pool.catalog(prior["release"])
+    assert [r for r in new_rows if r["domain"] != "research"] == [r for r in old_rows if r["domain"] != "research"]
 
 
 class RoutingTests(unittest.TestCase):

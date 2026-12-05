@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from urllib.request import ProxyHandler, Request, build_opener
 
-from competition.gemma12b.mixed_rl.pool import BASE, DOMAINS, atomic, canonical, catalog, digest, lines
+from competition.gemma12b.mixed_rl.pool import BASE, DOMAINS, atomic, canonical, catalog, digest, lines, release_path
 
 MODEL_REV = "842da3794eaa0b77d5f08bae87a17459d91ff475"
 RUBRIC = """Estimate the difficulty of the supplied task for a competent tool-using assistant.
@@ -166,4 +166,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--limit", type=int, default=0, help="Maximum new estimates, zero for all missing.")
     args = parser.parse_args()
-    run(catalog()[1], args.limit)
+    release, rows = catalog()
+    if release_path(release, ".labels.json").exists():
+        from competition.gemma12b.mixed_rl.routing import RouteLabels
+
+        labels = RouteLabels.load(rows, release=release)
+        print(f"Validated {len(labels.levels)} release-bound routing labels")
+    else:
+        run(rows, args.limit)

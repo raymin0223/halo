@@ -19,6 +19,7 @@ from time import monotonic
 import torch
 
 from competition.gemma12b.mixed_rl.oprd import guided_logits, student_support
+from competition.gemma12b.mixed_rl.oprd_checkpoints import modeling_file
 from competition.gemma12b.mixed_rl.oprd_offload import can_keep_long_replay_on_gpu, offload_replay_checkpoints
 from competition.gemma12b.mixed_rl.oprd_prefix import can_reuse_prefixes, replay_prefixes
 from competition.gemma12b.mixed_rl.oprd_prefix_cache import FrozenPrefixReplay, frozen_prefix_lengths
@@ -26,6 +27,7 @@ from competition.gemma12b.mixed_rl.oprd_replay import policy_revision, replay_ro
 from competition.gemma12b.mixed_rl.oprd_scoring import (
     active_hidden,
     load_gemma,
+    prepare_student,
     project_logits,
     selected_logits,
     verify_vocabularies,
@@ -446,7 +448,7 @@ def update_round(
         return length, depth, weight
 
     partitions = partition_replay(
-        prefixes, len(models), distribute_offloaded=guided and reference is None, profile=replay_profile
+        prefixes, len(models), distribute_offloaded=reference is None, profile=replay_profile
     )
     input_tokens = sum(_call_shape(row)[0] for row in active)
     unique_tokens = sum(len(prefix.input_ids) for prefix in prefixes)
@@ -577,10 +579,7 @@ def run(args):
     student = load_gemma(args.student, args.devices[0], frozen=False)
     if getattr(student.config, "loop_variant", None) != "inkling":
         raise ValueError("This mixed round expects the Inkling student")
-    if args.full_loop_backprop:
-        student.requires_grad_(True)
-        student.set_loop_backprop_passes(0)
-    student.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": False})
+    prepare_student(student, full_loop_backprop=args.full_loop_backprop)
     teacher = load_gemma(args.teacher, args.devices[1], frozen=True) if guided else None
     reference = load_gemma(args.reference, args.devices[2], frozen=True) if guided and not student_reference else None
     named = dict(student.named_parameters())
@@ -601,10 +600,7 @@ def run(args):
         ]
         for device in available[: max(0, sum(bool(r.advantage) for r in rows) - 1)]:
             replica = load_gemma(args.student, device, frozen=False)
-            if args.full_loop_backprop:
-                replica.requires_grad_(True)
-                replica.set_loop_backprop_passes(0)
-            replica.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": False})
+            prepare_student(replica, full_loop_backprop=args.full_loop_backprop)
             replicas.append(replica)
     used_devices = {
         model.get_input_embeddings().weight.device
@@ -657,7 +653,7 @@ def run(args):
         student.save_pretrained(target)
         for name in (
             "loop_readers.py",
-            "modeling_looped_gemma.py",
+            modeling_file(student.config.to_dict()),
             "chat_template.jinja",
             "tokenizer.json",
             "tokenizer_config.json",

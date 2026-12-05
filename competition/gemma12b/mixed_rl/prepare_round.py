@@ -129,10 +129,8 @@ if __name__ == "__main__":
     parser.add_argument("round", type=Path)
     parser.add_argument("--workers", type=int, default=4, choices=range(1, 9))
     args = parser.parse_args()
-    release, rows = catalog()
     manifest = json.loads(args.round.read_bytes())
-    if release != manifest["release"]:
-        raise ValueError("Cannot warm a round from a different catalog")
+    _, rows = catalog(manifest["release"])
     for group in manifest["groups"]:
         verify_group(manifest, group)
     selected = {g["id"] for g in manifest["groups"] if g["domain"] == "software"}

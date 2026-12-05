@@ -25,6 +25,75 @@ def test_100_update_schedule():
             schedule(i)
 
 
+def test_e4b_plan_and_update_command(tmp_path, monkeypatch, capsys):
+    run_dir = tmp_path / "inkling-e4b-oprd75"
+    monkeypatch.setattr(oprd100, "E4B_RUN", run_dir)
+    assert oprd100.run_settings(None, student_model="e4b") == (run_dir, oprd100.E4B_RECIPE)
+    args = Namespace(command="plan", run_dir=None, student_model="e4b")
+    oprd100.run(args)
+    plan = json.loads(capsys.readouterr().out)
+    assert Path(plan["run_dir"]) == run_dir
+    assert Path(plan["student"]) == oprd100.E4B_STUDENT
+    assert Path(plan["teacher"]) == TEACHER
+    assert plan["recipe"] == oprd100.E4B_RECIPE
+    assert plan["release"] == oprd100.E4B_RELEASE
+    assert plan["teacher_reference"] is None
+    assert plan["reference_source"] == "student"
+    assert plan["guidance_direction"] == "reverse-kl"
+    assert (plan["updates"], plan["problems_per_round"], plan["rollouts_per_problem"]) == (75, 16, 8)
+    assert plan["rollout_sampling"] == {"thinking": True, "temperature": 1.0, "top_p": 1.0, "top_k": -1}
+    assert plan["eval_sampling"] == {"thinking": True, "temperature": 1.0, "top_p": 0.95, "top_k": 64}
+
+    rates = [schedule(i, student_model="e4b") for i in range(1, 76)]
+    assert [row["lr"] for row in rates[:5]] == pytest.approx([2e-7, 4e-7, 6e-7, 8e-7, 1e-6])
+    assert {row["lr"] for row in rates[5:]} == {1e-6}
+    assert rates[0]["lambda_plus"] == 0.5
+    assert rates[43]["lambda_plus"] == pytest.approx(0.5 / 44)
+    assert all(row["lambda_plus"] == 0 for row in rates[44:])
+    assert all(row["lambda_minus"] == 0 for row in rates)
+    with pytest.raises(ValueError, match="through 75"):
+        schedule(76, student_model="e4b")
+
+    cli = updater_command(Path("round"), oprd100.E4B_STUDENT, Path("next"), 20, student_model="e4b")
+    assert Path(cli[cli.index("--student") + 1]) == oprd100.E4B_STUDENT
+    assert Path(cli[cli.index("--teacher") + 1]) == TEACHER
+    assert cli[cli.index("--reference-source") + 1] == "student"
+    assert cli[cli.index("--guidance-direction") + 1] == "reverse-kl"
+    assert cli[cli.index("--support-top-k") + 1] == "100"
+    assert float(cli[cli.index("--lr") + 1]) == 1e-6
+    assert "--full-loop-backprop" in cli and "--reference" not in cli
+    with pytest.raises(ValueError, match="E4B recipe requires"):
+        oprd100.run_settings(None, "checkpoint", "logit-delta", student_model="e4b")
+
+
+def test_e4b_draw_pins_release_and_respects_stored_round(tmp_path, monkeypatch):
+    release_choices = []
+
+    def catalog(key):
+        release_choices.append(key)
+        return key, []
+
+    monkeypatch.setattr(oprd100, "catalog", catalog)
+    monkeypatch.setattr(oprd100, "policy_revision", lambda _: "policy")
+    monkeypatch.setattr(oprd100, "draw", lambda release, *_: {"release": release})
+    monkeypatch.setattr(oprd100, "actor_rows", lambda *_: [])
+
+    state = Namespace(update=0, next_round=0, student=oprd100.E4B_STUDENT)
+    oprd100.draw_next(state, tmp_path, student_model="e4b")
+    assert release_choices == [oprd100.E4B_RELEASE]
+    monkeypatch.setattr(oprd100, "E4B_RELEASE", "advanced")
+    oprd100.draw_next(state, tmp_path, student_model="e4b")
+    assert release_choices == [release_choices[0]] * 2
+
+    state.next_round = 1
+    oprd100.draw_next(state, tmp_path, student_model="e4b")
+    assert release_choices[-1] == "advanced"
+
+    state.update = 75
+    with pytest.raises(ValueError, match="75-update run is complete"):
+        oprd100.draw_next(state, tmp_path, student_model="e4b")
+
+
 @pytest.mark.parametrize("n", [1, 20, 45, 100])
 def test_updater_uses_cross_model_reference_and_full_gradients(n):
     cli = updater_command(Path("round"), STUDENT, Path("next"), n)
