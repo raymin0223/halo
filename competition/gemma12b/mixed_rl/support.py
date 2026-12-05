@@ -14,6 +14,7 @@ from pathlib import Path
 
 from competition.gemma12b.agents import support as frozen
 from competition.gemma12b.mixed_rl.support_assets import SNAPSHOT_DIGESTS
+from competition.gemma12b.mixed_rl.support_limits import check_customer_message
 
 OUT = frozen.PHASE / "mixed-rl/support"
 os.environ.setdefault("TAU2_DATA_DIR", str(frozen.UPSTREAM / "data"))
@@ -93,6 +94,11 @@ def orchestrator(row, student, customer, seed):
     from tau2.user.user_simulator import UserSimulator
 
     class ConfirmationUser(UserSimulator):
+        def generate_next_message(self, message, state):
+            response, state = super().generate_next_message(message, state)
+            check_customer_message(response, customer[0])
+            return response, state
+
         @property
         def global_simulation_guidelines(self):
             return super().global_simulation_guidelines + "\n\n" + frozen.CUSTOMER_GUIDELINES_ADDITION

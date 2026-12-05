@@ -18,7 +18,7 @@ from threading import Event
 from time import monotonic
 
 from competition.gemma12b.agents.serving import route_students, server
-from competition.gemma12b.mixed_rl import oprd100
+from competition.gemma12b.mixed_rl import oprd100, support_limits
 from competition.gemma12b.mixed_rl.oprd_checkpoints import checkpoint_run
 from competition.gemma12b.mixed_rl.oprd_replay import actor_alias
 from competition.gemma12b.mixed_rl.pool import ROOT, atomic, canonical, catalog, verify_group
@@ -42,6 +42,9 @@ def collect_one(folder, manifest, group, draw, task, student, customer, control=
         if {k: record[k] for k in identity} != identity:
             raise ValueError(f"Cached episode belongs to another rollout: {output}")
         return output
+    proof = support_limits.saved_limit(folder, manifest, group, draw)
+    if proof:
+        raise support_limits.CustomerLengthLimit(proof)
     if control is not None:
         control.result()
     attempt = Path(mkdtemp(prefix=f"trial-{draw['index']}-", dir=parent)) / "workspace"
@@ -125,6 +128,7 @@ def collect(folder, manifest, tasks, student, customer, controls, *, workers, sp
                 draw = group["rollouts"][draw_index]
                 control = controls.get(group["id"])
                 cached = (folder / "episodes" / group["group"] / f"{draw['index']}.json").is_file()
+                cached = cached or bool(support_limits.saved_limit(folder, manifest, group, draw))
                 if cached or control is None:
                     submit(group, draw, not cached)
                 elif control.done():
@@ -153,7 +157,7 @@ def collect(folder, manifest, tasks, student, customer, controls, *, workers, sp
                 valid[group["group"]] += 1
             except Exception as exc:
                 # Preserve seed and successful peer episodes for a retry after the failure is fixed.
-                if isinstance(exc, FixtureUnscorable):
+                if isinstance(exc, (FixtureUnscorable, support_limits.CustomerLengthLimit)):
                     unscorable.add(group["group"])
                 errors.append((group["id"], draw["index"], repr(exc)))
                 print(f"episode error {errors[-1]}", flush=True)
@@ -166,6 +170,11 @@ def collect(folder, manifest, tasks, student, customer, controls, *, workers, sp
                             **{k: group[k] for k in ("group", "id", "loop_num_passes")},
                             **draw,
                             "infrastructure_error": repr(exc)[:500],
+                            **(
+                                {"inconclusive_reason": support_limits.REASON, "customer_limit": exc.proof}
+                                if isinstance(exc, support_limits.CustomerLengthLimit)
+                                else {}
+                            ),
                         }
                     ),
                 )
@@ -306,6 +315,7 @@ def round_servers(stack, checkpoint, policy, folder, manifest):
     }
     need_customer = any(
         not (folder / "episodes" / g["group"] / f"{r['index']}.json").exists()
+        and not support_limits.saved_limit(folder, manifest, g, r)
         for g in manifest["groups"]
         if g["domain"] == "support"
         for r in g["rollouts"]

@@ -9,6 +9,7 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
+from competition.gemma12b.mixed_rl import support_limits
 from competition.gemma12b.mixed_rl.length_reward import output_length_penalty
 from competition.gemma12b.mixed_rl.oprd_replay import replay_digest
 from competition.gemma12b.mixed_rl.pool import (
@@ -87,7 +88,10 @@ def adjudicate(manifest, rows, receipts, workers=8):
                 raise ValueError("Served student depth does not match the routed group")
             observed.add(key)
             if line.get("infrastructure_error"):
-                results[key[0]][key[1]] = {"error": "upstream_infrastructure_error"}
+                error = "upstream_infrastructure_error"
+                if g["domain"] == "support" and line.get("inconclusive_reason") == support_limits.REASON:
+                    error = support_limits.REASON
+                results[key[0]][key[1]] = {"error": error}
                 continue
             if "student_turns" in line["evidence"]:
                 replay_hashes[key] = replay_digest(line["evidence"])
