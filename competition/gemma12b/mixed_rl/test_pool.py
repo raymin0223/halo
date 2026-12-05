@@ -4,10 +4,85 @@ import copy
 import unittest
 from unittest.mock import patch
 
+from competition.gemma12b.mixed_rl import pool
 from competition.gemma12b.mixed_rl.length_reward import output_length_penalty
 from competition.gemma12b.mixed_rl.pool import DOMAINS, Panel, draw
 from competition.gemma12b.mixed_rl.rewards import adjudicate, depth_summary, score
 from competition.gemma12b.mixed_rl.routing import RouteLabels
+
+
+def test_filter_smith_overlap_preserves_source_release_and_difficulty(tmp_path, monkeypatch):
+    import pyarrow as pa  # noqa: PLC0415
+    import pyarrow.parquet as pq  # noqa: PLC0415
+
+    base = tmp_path / "phase" / "mixed-rl"
+    monkeypatch.setattr(pool, "ROOT", tmp_path)
+    monkeypatch.setattr(pool, "BASE", base)
+    base.mkdir(parents=True)
+    source = "swe_rl/train.parquet"
+    path = tmp_path / "private_record/sources" / source
+    path.parent.mkdir(parents=True)
+    smith = []
+    rows = []
+    for index, uid in enumerate(("f2p", "p2p", "clean")):
+        f2p = ["src.py::test_failure" if uid == "f2p" else "tests.py::test_failure"]
+        p2p = ["src.py::test_regression" if uid == "p2p" else "tests.py::test_regression"]
+        smith.append(
+            {
+                "instance_id": uid,
+                "repo": "sm/example",
+                "problem_statement": uid,
+                "patch": "diff --git a/src.py b/src.py\n--- a/src.py\n+++ b/src.py\n@@ -1 +1 @@\n-one\n+two\n",
+                "FAIL_TO_PASS": f2p,
+                "PASS_TO_PASS": p2p,
+            }
+        )
+        rows.append(
+            {
+                "id": uid,
+                "domain": "software",
+                "source": "swe_smith",
+                "prompt": uid,
+                "env": {"repo": "sm/example", "source_file": source, "source_row": index},
+            }
+        )
+    pq.write_table(pa.Table.from_pylist(smith), path)
+    metadata = base.parent / "swe-rl-provisional/metadata.json"
+    pool.atomic(
+        metadata, pool.canonical({"inputs_sha256": {str(path.relative_to(tmp_path)): pool.digest(path.read_bytes())}})
+    )
+    rows.extend({"id": f"gym{i}", "domain": "software", "source": "swe_gym"} for i in range(3))
+    rows.append({"id": "research", "domain": "research", "source": "simscholar_citations"})
+    levels = {row["id"]: "hard" if row["id"] == "clean" else "easy" for row in rows}
+    original = pool.publish(rows, {}, {}, "panel", [], levels=levels)
+    key = original["release"]
+    files = [
+        base / "catalog.json",
+        *(pool.release_path(key, suffix) for suffix in (".jsonl", ".labels.json", ".manifest.json")),
+    ]
+    before = {file: file.read_bytes() for file in files}
+
+    filtered = pool.filter_smith_overlap(key)
+    assert filtered["release"] != key
+    assert filtered["derivation"] == {
+        "source_release": key,
+        "excluded_smith_test_path_overlap": {
+            "f2p": {"FAIL_TO_PASS": ["src.py"]},
+            "p2p": {"PASS_TO_PASS": ["src.py"]},
+        },
+    }
+    _, retained = pool.catalog(filtered["release"])
+    assert {row["id"]: row for row in retained} == {row["id"]: row for row in rows if row["id"] not in {"f2p", "p2p"}}
+    assert RouteLabels.load(retained, release=filtered["release"]).levels == {
+        row["id"]: levels[row["id"]] for row in retained
+    }
+    assert pool.filter_smith_overlap(key) == filtered
+    assert before == {file: file.read_bytes() for file in files}
+
+
+def test_patch_paths_include_old_and_new_paths_in_rename():
+    patch = "diff --git a/old.py b/new.py\nsimilarity index 100%\nrename from old.py\nrename to new.py\n"
+    assert pool.patch_paths(patch) == {"old.py", "new.py"}
 
 
 class SamplingTests(unittest.TestCase):

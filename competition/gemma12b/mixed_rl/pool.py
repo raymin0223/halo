@@ -8,6 +8,7 @@ import hashlib
 import json
 import random
 import re
+import subprocess
 from collections import Counter, defaultdict
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -111,7 +112,7 @@ def overlaps_panel(panel, row):
     )
 
 
-def publish(rows, inputs, sizes, panel_hash, excluded, *, levels=None, previous=None):
+def publish(rows, inputs, sizes, panel_hash, excluded, *, levels=None, previous=None, activate=True, derivation=None):
     payload = b"".join(canonical(r) + b"\n" for r in sorted(rows, key=lambda r: r["id"]))
     key = digest(payload)
     manifest = {
@@ -123,6 +124,8 @@ def publish(rows, inputs, sizes, panel_hash, excluded, *, levels=None, previous=
         "panels": sizes,
         "excluded_global_overlap": excluded,
     }
+    if derivation is not None:
+        manifest["derivation"] = derivation
     active = BASE / "catalog.json"
     with (BASE / ".catalog.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -135,18 +138,24 @@ def publish(rows, inputs, sizes, panel_hash, excluded, *, levels=None, previous=
             if not former_manifest.exists():
                 atomic(former_manifest, canonical(previous))
         label_path = release_path(key, ".labels.json")
+        new_labels = None
         if label_path.exists():
             existing = label_path.read_bytes()
             if levels is not None and existing != canonical(levels):
                 raise ValueError("Cannot change the routing labels of a published release")
             manifest["routing_labels_sha256"] = digest(existing)
         elif levels is not None:
-            label_payload = canonical(levels)
-            atomic(label_path, label_payload)
-            manifest["routing_labels_sha256"] = digest(label_payload)
+            new_labels = canonical(levels)
+            manifest["routing_labels_sha256"] = digest(new_labels)
+        manifest_path = release_path(key, ".manifest.json")
+        if not activate and manifest_path.exists() and json.loads(manifest_path.read_bytes()) != manifest:
+            raise ValueError("Cannot change the manifest of a published release")
+        if new_labels is not None:
+            atomic(label_path, new_labels)
         atomic(release_path(key), payload)
-        atomic(release_path(key, ".manifest.json"), canonical(manifest))
-        atomic(active, canonical(manifest))
+        atomic(manifest_path, canonical(manifest))
+        if activate:
+            atomic(active, canonical(manifest))
     return manifest
 
 
@@ -187,6 +196,86 @@ def replace_research(path):
     RouteLabels.from_levels(rows, levels)
     return publish(
         rows, inputs, sizes, panel_hash, current["excluded_global_overlap"], levels=levels, previous=current
+    )
+
+
+def patch_paths(patch):
+    """List changed paths without applying the patch, including both sides of path moves."""
+    data = patch.encode()
+    command = ["git", "apply", "--numstat", "-z", "--no-index"]
+    directions = ([], ["--reverse"]) if re.search(rb"(?m)^(rename|copy) from ", data) else ([],)
+    paths = set()
+    for direction in directions:
+        stats = subprocess.check_output([*command, *direction], input=data, stderr=subprocess.PIPE, timeout=20)
+        paths.update(line.split(b"\t", 2)[2].decode() for line in stats.split(b"\0")[:-1])
+    return paths
+
+
+def smith_test_path_overlap(rows):
+    """Find pinned SWE-smith tasks whose repair paths the test-file handling can delete or restore."""
+    import pyarrow.parquet as pq
+
+    inputs = json.loads((BASE.parent / "swe-rl-provisional/metadata.json").read_bytes())
+    by_file = defaultdict(list)
+    for row in rows:
+        if row["source"] == "swe_smith":
+            by_file[row["env"]["source_file"]].append(row)
+    overlaps = {}
+    fields = ["instance_id", "repo", "problem_statement", "patch", "FAIL_TO_PASS", "PASS_TO_PASS"]
+    for source, indexed in sorted(by_file.items()):
+        path = ROOT / "private_record/sources" / source
+        with path.open("rb") as stream:
+            if (
+                hashlib.file_digest(stream, "sha256").hexdigest()
+                != inputs["inputs_sha256"][str(path.relative_to(ROOT))]
+            ):
+                raise ValueError(f"SWE-smith source shard changed: {source}")
+        upstream = pq.read_table(path, columns=fields).take([row["env"]["source_row"] for row in indexed])
+        for row, raw in zip(indexed, upstream.to_pylist(), strict=True):
+            uid = row["id"]
+            if (uid, row["env"]["repo"], row["prompt"]) != (
+                raw["instance_id"],
+                raw["repo"],
+                raw["problem_statement"].strip(),
+            ):
+                raise ValueError(f"SWE-smith source row changed: {uid}")
+            changed = patch_paths(raw["patch"])
+            collision = {}
+            for field in ("FAIL_TO_PASS", "PASS_TO_PASS"):
+                nodes = raw[field]
+                if isinstance(nodes, str):
+                    nodes = json.loads(nodes)
+                paths = sorted(changed.intersection(node.split("::", 1)[0] for node in nodes))
+                if paths:
+                    collision[field] = paths
+            if collision:
+                overlaps[uid] = collision
+    return overlaps
+
+
+def filter_smith_overlap(source_release):
+    """Publish a filtered release without changing the default catalog or earlier releases."""
+    from competition.gemma12b.mixed_rl.routing import RouteLabels
+
+    key, original = catalog(source_release)
+    source_manifest = json.loads(release_path(key, ".manifest.json").read_bytes())
+    overlaps = smith_test_path_overlap(original)
+    if not overlaps:
+        return source_manifest
+    retained = [row for row in original if row["id"] not in overlaps]
+    if sum(row["domain"] == "software" for row in retained) < 4:
+        raise ValueError("Four distinct software problems required after filtering")
+    old_levels = RouteLabels.load(original, release=key).levels
+    levels = {row["id"]: old_levels[row["id"]] for row in retained}
+    return publish(
+        retained,
+        source_manifest["source_digests"],
+        source_manifest["panels"],
+        source_manifest["panel_sha256"],
+        source_manifest["excluded_global_overlap"],
+        levels=levels,
+        activate=False,
+        derivation={"source_release": key, "excluded_smith_test_path_overlap": overlaps},
     )
 
 
@@ -298,6 +387,8 @@ def main():
     sub.add_parser("build")
     replace = sub.add_parser("replace-research")
     replace.add_argument("tasks", type=Path, help="Selected research task records as JSONL")
+    filter_smith = sub.add_parser("filter-smith-overlap")
+    filter_smith.add_argument("release", help="Source catalog SHA-256 release to filter")
     sample = sub.add_parser("draw")
     sample.add_argument("--policy", required=True)
     sample.add_argument("--step", type=int, required=True)
@@ -312,6 +403,8 @@ def main():
         print(json.dumps(build()))
     elif args.command == "replace-research":
         print(json.dumps(replace_research(args.tasks)))
+    elif args.command == "filter-smith-overlap":
+        print(json.dumps(filter_smith_overlap(args.release)))
     else:
         key, rows = catalog()
         value = draw(key, rows, args.policy, args.step, args.seed, verified_only=args.verified_only)
