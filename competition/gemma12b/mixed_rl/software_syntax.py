@@ -79,13 +79,18 @@ def verified(repo, pin, required, patch, trace):
     )
     if not explicit and not default_discovery(repo, pin, required, patch, trace.splitlines()[0], conftest[1]):
         return False
-    name, number, line, kind, reason = source_error.groups()
+    return verified_source(repo, pin, patch, *source_error.groups())
+
+
+def verified_source(repo, pin, patch, name, number, line, kind, reason, *, observed_blob=None):
+    if not re.fullmatch(PYTHON_PATH, name):
+        return False
     header = re.search(
         rf"^diff --git a/{re.escape(name)} b/{re.escape(name)}\nindex ([a-f0-9]{{40}})\.\.([a-f0-9]{{40}}) 100644\n",
         patch,
         re.MULTILINE,
     )
-    if not header or not repo.is_dir():
+    if not header or not repo.is_dir() or (observed_blob is not None and header[2] != observed_blob):
         return False
     git = ["git", "--git-dir=" + str(repo)]
     base = subprocess.run(
@@ -121,12 +126,9 @@ def verified(repo, pin, required, patch, trace):
     try:
         compile(changed, name, "exec", dont_inherit=True)
     except SyntaxError as exc:
-        return (type(exc).__name__, exc.lineno, (exc.text or "").strip(), exc.msg) == (
-            kind,
-            int(number),
-            line.strip(),
-            reason,
-        )
+        if (type(exc).__name__, exc.lineno, exc.msg) != (kind, int(number), reason):
+            return False
+        return observed_blob is not None or (exc.text or "").strip() == line.strip()
     except ValueError:
         return False
     return False

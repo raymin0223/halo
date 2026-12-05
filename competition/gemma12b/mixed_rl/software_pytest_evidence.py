@@ -1,6 +1,7 @@
 """Record actual call-phase exception types without changing collection, order, or outcomes."""
 
 import ast
+import doctest
 import hashlib
 import json
 import os
@@ -58,6 +59,8 @@ class RequiredFailures:
         self.phases = {}
         self.collection_faults = {}
         self.import_faults = {}
+        self.syntax_faults = {}
+        self.output_mismatches = {}
 
     @pytest.hookimpl(hookwrapper=True)
     def pytest_runtest_makereport(self, item, call):
@@ -66,6 +69,8 @@ class RequiredFailures:
         if item.nodeid in self.required and call.when == "call" and call.excinfo is not None:
             exc = call.excinfo.value
             self.exceptions[item.nodeid] = type(exc).__name__
+            if type(exc) is doctest.DocTestFailure and {exc.example.want, exc.got} == {"True\n", "False\n"}:
+                self.output_mismatches[item.nodeid] = {"expected": exc.example.want, "actual": exc.got}
             cause = exc
             seen = set()
             while isinstance(cause, Exception) and id(cause) not in seen:
@@ -84,6 +89,22 @@ class RequiredFailures:
         if not isinstance(report, pytest.CollectReport) or not report.failed or call.excinfo is None:
             return
         exc = call.excinfo.value
+        cause = exc.__cause__ if isinstance(exc, pytest.Collector.CollectError) else exc
+        if type(cause) in (SyntaxError, IndentationError) and isinstance(cause.filename, str):
+            source, root = Path(cause.filename), Path(node.config.rootpath)
+            if (
+                source.is_relative_to(root)
+                and source.is_file()
+                and not source.is_symlink()
+                and source.stat().st_size <= 2 * 1024**2
+            ):
+                self.syntax_faults[node.nodeid] = {
+                    "source": str(source.relative_to(root)),
+                    "blob": git_blob(source.read_bytes()),
+                    "kind": type(cause).__name__,
+                    "line": cause.lineno,
+                    "reason": cause.msg,
+                }
         missing = missing_local_import(node, exc)
         if missing:
             self.import_faults[node.nodeid] = missing
@@ -110,6 +131,10 @@ class RequiredFailures:
         }
         body = {"spec_sha256": self.fingerprint, "exitstatus": int(exitstatus), "call_failures": failures}
         body["local_error_types"] = {k: self.local_errors[k] for k in failures if k in self.local_errors}
+        if self.output_mismatches:
+            body["doctest_mismatches"] = {k: v for k, v in self.output_mismatches.items() if k in failures}
+        if self.syntax_faults and len(self.syntax_faults) == session.testsfailed:
+            body["collection_syntax_errors"] = self.syntax_faults
         if self.collection_faults and len(self.collection_faults) == session.testsfailed:
             body["collection_attribute_errors"] = self.collection_faults
         if self.import_faults and len(self.import_faults) == session.testsfailed:

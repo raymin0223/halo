@@ -9,6 +9,10 @@ from pathlib import Path
 
 PLUGIN = Path(__file__).with_name("software_pytest_evidence.py")
 LEGACY_PLUGIN_SHA256 = "c11fc1c8f7cc9771345facae724b9549d8b5e921786a3c479bc514a69a65aca2"
+SYNTAX_PLUGIN_HASHES = {
+    "e59e2614b8a479e13a88da807aaedbee432bb6f2a1c5835e6b03d21a033371ec",
+    "ad4be98860a34f094183932e44c0fb9d00d48a137a16546d3870245ac82a3d99",
+}
 IMPORT_PLUGIN_SHA256 = "a9e5fd7e6eea29612011274698028b7f8f0ae1b83c6e3023e7ac8b386c0e916c"
 COLLECTION_PLUGIN_SHA256 = "384270cfecd0d355d54c000abb42fb06b8251a876d4e328775d5a479eec52c0f"
 UNITTEST_PLUGIN_SHA256 = "3191ca6317898479d41b189a59266f6caa40386ef568863316379d22b810890b"
@@ -21,6 +25,7 @@ def typed_observer(digest):
         UNITTEST_PLUGIN_SHA256,
         COLLECTION_PLUGIN_SHA256,
         IMPORT_PLUGIN_SHA256,
+        *SYNTAX_PLUGIN_HASHES,
         hashlib.sha256(PLUGIN.read_bytes()).hexdigest(),
     )
 
@@ -77,7 +82,15 @@ def failures(record, spec_hash):
         or record.get("exitstatus") != 1
     ):
         return set()
-    return {k for k, reason in record["call_failures"].items() if reason in BUG_EXCEPTIONS}
+    failures = {k for k, reason in record["call_failures"].items() if reason in BUG_EXCEPTIONS}
+    if record.get("plugin_sha256") in SYNTAX_PLUGIN_HASHES:
+        for k, comparison in record.get("doctest_mismatches", {}).items():
+            if record["call_failures"].get(k) == "DocTestFailure" and {
+                comparison["expected"],
+                comparison["actual"],
+            } == {"True\n", "False\n"}:
+                failures.add(k)
+    return failures
 
 
 def actual(container, deployed_digest):

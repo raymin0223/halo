@@ -281,30 +281,52 @@ def candidate_collection_failure(iid, evidence):
     pin = report["binding"]
     errors = actual.get("collection_attribute_errors", {})
     imports = actual.get("collection_missing_classes", {})
+    syntax = actual.get("collection_syntax_errors", {})
     if (
         report["native"].get("resolved") is not False
         or report["gate"].get("exitstatus") != 2
         or actual.get("exitstatus") != 2
         or actual.get("plugin_sha256")
-        not in (software_evidence.COLLECTION_PLUGIN_SHA256, software_evidence.IMPORT_PLUGIN_SHA256)
+        not in (
+            software_evidence.COLLECTION_PLUGIN_SHA256,
+            software_evidence.IMPORT_PLUGIN_SHA256,
+            *software_evidence.SYNTAX_PLUGIN_HASHES,
+        )
         or actual.get("spec_sha256") != pin["gate_spec_sha256"]
-        or len(errors) + len(imports) != 1
+        or len(errors) + len(imports) + len(syntax) != 1
     ):
         return False
-    node, detail = next(iter((errors or imports).items()))
-    if not re.fullmatch(r"(?:[A-Za-z0-9_-]+/)*(?:test_[A-Za-z0-9_-]+|[A-Za-z0-9_-]+_test)\.py", node):
+    node, detail = next(iter((errors or imports or syntax).items()))
+    if not syntax and not re.fullmatch(r"(?:[A-Za-z0-9_-]+/)*(?:test_[A-Za-z0-9_-]+|[A-Za-z0-9_-]+_test)\.py", node):
         return False
     repo = asset_dir(iid) / "branches.git"
     if not repo.is_dir():
         return False
-    if imports:
-        if actual["plugin_sha256"] != software_evidence.IMPORT_PLUGIN_SHA256:
+    if imports or syntax:
+        if actual["plugin_sha256"] not in (
+            software_evidence.IMPORT_PLUGIN_SHA256,
+            *software_evidence.SYNTAX_PLUGIN_HASHES,
+        ):
             return False
         failed_nodes = (
             k for group in ("FAIL_TO_PASS", "PASS_TO_PASS") for k in report["native"]["tests_status"][group]["failure"]
         )
         if not any(k.split("::", 1)[0] == node for k in failed_nodes):
             return False
+        if syntax:
+            if actual["plugin_sha256"] not in software_evidence.SYNTAX_PLUGIN_HASHES:
+                return False
+            return software_syntax.verified_source(
+                repo,
+                pin,
+                evidence["patch"],
+                detail["source"],
+                detail["line"],
+                "",
+                detail["kind"],
+                detail["reason"],
+                observed_blob=detail["blob"],
+            )
         return removed_class_import_failure(repo, pin["base_commit"], node, detail, evidence["patch"])
     blob = detail
     if not re.fullmatch(r"[a-f0-9]{40}", blob):

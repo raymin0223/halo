@@ -9,12 +9,12 @@ import sys
 from competition.gemma12b.mixed_rl import software_evidence, software_reward
 
 
-def observe(tmp_path):
+def observe(tmp_path, *, required="test_a::test_bug", flags=(), exitstatus=2):
     tmp_path.joinpath("conftest.py").write_text(
         "from pathlib import Path\nimport software_pytest_evidence as observer\n"
         "observer.Path = lambda p: Path('observer.json') if p == '/tmp/halo-swe-actual-exceptions.json' else Path(p)\n"
     )
-    (tmp_path / "spec.json").write_text('{"fail_to_pass": ["test_a::test_bug"], "pass_to_pass": []}')
+    (tmp_path / "spec.json").write_text(json.dumps({"fail_to_pass": [required], "pass_to_pass": []}))
     result = subprocess.run(
         [
             sys.executable,
@@ -29,6 +29,7 @@ def observe(tmp_path):
             "software_pytest_evidence",
             "--tb=no",
             "-q",
+            *flags,
             ".",
         ],
         cwd=tmp_path,
@@ -41,7 +42,7 @@ def observe(tmp_path):
             "HALO_SWE_GATE_SPEC": str(tmp_path / "spec.json"),
         },
     )
-    assert result.returncode == 2, result.stdout
+    assert result.returncode == exitstatus, result.stdout
     actual = json.loads((tmp_path / "observer.json").read_text())
     return actual
 
@@ -170,3 +171,56 @@ def test_missing_original_class_at_unchanged_test_import(tmp_path, monkeypatch):
 def test_missing_external_dependency_stays_unscored(tmp_path):
     (tmp_path / "test_official.py").write_text("from missing_external_package import ExternalClass\n")
     assert "collection_missing_classes" not in observe(tmp_path)
+
+
+def test_importing_syntax_error_requires_exact_source_and_official_test(tmp_path, monkeypatch):
+    monkeypatch.setattr(software_reward, "asset_dir", lambda _: tmp_path)
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    git = ["git", "-C", str(checkout)]
+    subprocess.run([*git, "init", "-q", "--separate-git-dir", str(tmp_path / "branches.git")], check=True)
+    source = checkout / "module.py"
+    source.write_text("value = 1\n")
+    (checkout / "test_official.py").write_text("import module\n")
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run(
+        [*git, "-c", "user.name=Tester", "-c", "user.email=t@example.org", "commit", "-qm", "base"], check=True
+    )
+    base = subprocess.check_output([*git, "rev-parse", "HEAD"]).decode().strip()
+    source.write_text("value = @@@\n")
+    patch = subprocess.check_output([*git, "diff", "--full-index"]).decode()
+    node = "test_official.py::test_example"
+    actual = observe(checkout, required=node)
+    actual["plugin_sha256"] = software_reward.digest(software_evidence.PLUGIN.read_bytes())
+    assert actual["collection_syntax_errors"]["test_official.py"]["source"] == "module.py"
+    report = {
+        "binding": {"base_commit": base, "gate_spec_sha256": actual["spec_sha256"]},
+        "actual_failures": actual,
+        "native": {
+            "resolved": False,
+            "tests_status": {"FAIL_TO_PASS": {"failure": [node]}, "PASS_TO_PASS": {"failure": []}},
+        },
+        "gate": {"exitstatus": 2},
+    }
+    evidence = {"report": report, "patch": patch}
+    assert software_reward.candidate_collection_failure("iid", evidence)
+    with monkeypatch.context() as change:
+        change.setitem(actual["collection_syntax_errors"]["test_official.py"], "blob", "a" * 40)
+        assert not software_reward.candidate_collection_failure("iid", evidence)
+    with monkeypatch.context() as change:
+        change.setitem(report["native"]["tests_status"]["FAIL_TO_PASS"], "failure", [])
+        assert not software_reward.candidate_collection_failure("iid", evidence)
+
+
+def test_doctest_only_actual_boolean_mismatch_is_new_proof(tmp_path, monkeypatch):
+    node = "tests.md::tests.md"
+    (tmp_path / "tests.md").write_text(">>> 1 == 2\nTrue\n")
+    record = observe(tmp_path, required=node, flags=("--doctest-glob=*.md",), exitstatus=1)
+    record["plugin_sha256"] = software_reward.digest(software_evidence.PLUGIN.read_bytes())
+    assert software_evidence.failures(record, record["spec_sha256"]) == {node}
+    for key, value in (("expected", "False\n"), ("actual", "could not connect\n")):
+        with monkeypatch.context() as change:
+            change.setitem(record["doctest_mismatches"][node], key, value)
+            assert not software_evidence.failures(record, record["spec_sha256"])
+    record["call_failures"][node] = "UnexpectedException"
+    assert not software_evidence.failures(record, record["spec_sha256"])
