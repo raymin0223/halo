@@ -23,6 +23,10 @@ HREV = "242429c188fcfd06aad13fce9a54d450470bf0ac"
 HARN = ROOT / "private_record/sources/swe_gym_harness" / ("SWE-Bench-Fork-" + HREV)
 CRANE = FIXTURE / "bin/crane"
 REGISTRY = re.compile(r"[a-zA-Z0-9_.-]+__[a-zA-Z0-9_.-]+-\d+")
+MYPY_TYPEDDICT_CASE = ("python__mypy-13963", "40d04a5af0b658ae5ef6181c7f3d89a984fe3547")
+MYPY_TYPEDDICT_NODE = (
+    "mypy/test/testcheck.py::TypeCheckSuite::check-typeddict.test::testCannotCreateTypedDictWithDecoratedFunction"
+)
 
 
 def directory(iid):
@@ -122,6 +126,27 @@ def gate_spec(row):
     ).encode()
 
 
+def mypy_typeddict_case(row):
+    return (row["instance_id"], row["base_commit"]) == MYPY_TYPEDDICT_CASE and tests(row, "FAIL_TO_PASS") == [
+        MYPY_TYPEDDICT_NODE
+    ]
+
+
+def observed_mypy_internal_failure(text):
+    """Match the pinned mypy regression from the required test's own pytest failure block."""
+    block = re.search(r"(?ms)^_+ testCannotCreateTypedDictWithDecoratedFunction _+\n(.*?)(?=^_+ |^=+ |\Z)", text)
+    if block is None:
+        return False
+    failure = block[1]
+    return (
+        "\nSystemExit: 2\n" in failure
+        and '\n  File "/testbed/mypy/messages.py",' in failure
+        and "\nAssertionError: fallback can't be filled out until semanal\n" in failure
+        and re.search(r'(?m)^  File "/testbed/mypy/nodes\.py", line \d+, in __getattribute__$', failure) is not None
+        and re.search(r"(?m)^main:\d+: error: INTERNAL ERROR -- ", failure) is not None
+    )
+
+
 def reuse_pandas_extensions(commands, row, model_patch):
     """Use the image's native extensions for Python-only edits to its exact pandas checkout."""
     install = "python -m pip install -ve . --no-build-isolation -Ceditable-verbose=true"
@@ -182,9 +207,19 @@ def verdict(task, evidence):
             if native["tests_status"][g]["failure"] or set(native["tests_status"][g]["success"]) != set(tests(row, g)):
                 raise ValueError("Incomplete required-test successes")
         return 1.0
-    failed = set(report["assertion_failures"]) | software_evidence.failures(
-        report.get("actual_failures"), digest(gate_spec(row))
-    )
+    spec_hash = digest(gate_spec(row))
+    observed = report.get("actual_failures", {})
+    failed = set(report["assertion_failures"]) | software_evidence.failures(observed, spec_hash)
+    if (
+        report.get("mypy_typeddict_internal_failure") is True
+        and mypy_typeddict_case(row)
+        and observed.get("spec_sha256") == spec_hash
+        and software_evidence.typed_observer(observed.get("plugin_sha256"))
+        and observed.get("exitstatus") == 1
+        and observed.get("call_failures", {}).get(MYPY_TYPEDDICT_NODE) == "SystemExit"
+    ):
+        # The required test catches mypy's fatal internal assertion as SystemExit.
+        failed.add(MYPY_TYPEDDICT_NODE)
     if native["resolved"] is False and any(
         failed.intersection(native["tests_status"][g]["failure"], tests(row, g)) for g in groups
     ):
@@ -342,6 +377,8 @@ def run(iid, model_patch, dest, calibrating=False):
         "assertion_failures": failed,
         "actual_failures": actual,
     }
+    if mypy_typeddict_case(row) and observed_mypy_internal_failure(text):
+        report["mypy_typeddict_internal_failure"] = True
     if calibrating:
         software_evidence.preserve(folder, dest.parent / ("logs-" + dest.stem), report)
     evidence = {"patch": patch_text, "patch_sha256": phash, "report": report}

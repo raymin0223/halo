@@ -94,6 +94,25 @@ def test_one_missing_fixture_preserves_graded_identity_for_every_attempt(tmp_pat
     assert len(calls) == len(records) - 2
 
 
+def test_failed_controls_release_rollout_capacity_before_receipts_are_written(tmp_path, local_round):
+    manifest, tasks, _, student = local_round
+    snapshots = []
+    software = next(g for g in manifest["groups"] if g["id"] == "software-0")
+    online.collect(
+        tmp_path,
+        manifest,
+        tasks,
+        student,
+        ("customer", "local"),
+        {software["id"]: failed_control()},
+        workers=dict.fromkeys(DOMAINS, 1),
+        spare=lambda ready, remaining, _: snapshots.append((ready.copy(), remaining.copy())),
+    )
+    ready, remaining = snapshots[0]
+    assert ready == remaining
+    assert sum(remaining.values()) == (len(manifest["groups"]) - 1) * manifest["generations"]
+
+
 def test_all_software_down_blocks_round_and_resume_reuses_successes(tmp_path, local_round):
     manifest, _, calls, _ = local_round
     with pytest.raises(RuntimeError, match="No complete software group"):

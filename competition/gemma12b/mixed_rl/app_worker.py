@@ -179,6 +179,7 @@ def run(request):
         os.environ["DATABASE_PATH"] = "sqlite:///" + str(db)
         server = load_source(code, "application")
         from sqlalchemy.engine import Engine
+        from sqlalchemy.exc import IntegrityError
 
         engines = [e for e in vars(server).values() if isinstance(e, Engine)]
         if not engines or any(Path(e.url.database).resolve() != db for e in engines):
@@ -192,9 +193,16 @@ def run(request):
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=server.app), base_url="http://local"
             ) as client:
-                r = await client.request(
-                    request["method"], request["path"], params=request.get("params"), json=request.get("body")
-                )
+                try:
+                    r = await client.request(
+                        request["method"], request["path"], params=request.get("params"), json=request.get("body")
+                    )
+                except IntegrityError as exc:
+                    if not isinstance(exc.orig, sqlite3.IntegrityError):
+                        raise
+                    # ASGITransport re-raises endpoint exceptions. A native HTTP client
+                    # would receive a 500 and can make another tool call.
+                    return {"status": 500, "body": "Internal Server Error"}
                 return {"status": r.status_code, "body": r.text[:16384]}
 
         return loop.run_until_complete(dispatch())

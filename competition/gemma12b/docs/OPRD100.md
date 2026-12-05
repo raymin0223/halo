@@ -158,6 +158,10 @@ The first production update admitted seven mixed-reward groups, all at one pass.
 
 The vLLM adapter treats the skipped K-normalization scales in E4B's 18 shared-KV decoder layers as buffers. The suffix receives already normalized keys from its producer layers. The adapter accepts both the original conversion, which includes these unused scales, and the HF-saved optimizer checkpoint, which omits them.
 
+A separate audit of the first round recovered results for 15 of the 16 software patches from the two calibrated issues. One passed and 14 failed. Twelve failures were verified after the grader learned to recognize repeated reports of one broken import or syntax error in the patched source. The remaining patch has ambiguous collection evidence. This audit does not change the published optimizer update, which used no software groups.
+
+Second-round checks found a native mypy test that reports its internal assertion as `SystemExit: 2`. For that pinned issue the verifier now checks the exact assertion and required node. The empty control scored 0 and an isolated gold run scored 1. An AWM inventory endpoint also raised a SQLite integrity error on a model-requested write. The App worker now returns the native HTTP 500 response to the agent on such a failure so it can continue the episode.
+
 ```bash
 private_record/phase1/agent-envs/tau2-venv/bin/python -u -m competition.gemma12b.mixed_rl.online \
   --student-model e4b --reference-source student --guidance-direction reverse-kl \

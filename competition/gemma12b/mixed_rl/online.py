@@ -127,9 +127,14 @@ def collect(folder, manifest, tasks, student, customer, controls, *, workers, sp
         ready = Counter()
 
         def submit(group, draw, needs_model):
+            nonlocal support_left
             key = group["loop_num_passes"]
             if needs_model:
                 ready[key] += 1
+            else:
+                remaining[key] -= 1
+                if group["domain"] == "support":
+                    support_left -= 1
             future = queues[group["domain"]].submit(episode, group, draw)
             future.add_done_callback(lambda done: events.put(("done", (group, draw, needs_model, done))))
 
@@ -166,11 +171,12 @@ def collect(folder, manifest, tasks, student, customer, controls, *, workers, sp
                     submit_prepared(group, draw, event)
                 continue
             group, draw, needs_model, future = event
-            remaining[group["loop_num_passes"]] -= 1
-            if group["domain"] == "support":
-                support_left -= 1
             if needs_model:
-                ready[group["loop_num_passes"]] -= 1
+                depth = group["loop_num_passes"]
+                remaining[depth] -= 1
+                ready[depth] -= 1
+                if group["domain"] == "support":
+                    support_left -= 1
             try:
                 path = future.result()
                 outputs.append(path)

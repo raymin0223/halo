@@ -1,5 +1,8 @@
-"""Check when a pinned pandas image can reuse its compiled extensions."""
+"""Check controlled changes to native SWE-Gym evaluation."""
 
+import pytest
+
+from competition.gemma12b.mixed_rl import software_evidence, software_gym
 from competition.gemma12b.mixed_rl.software_gym import reuse_pandas_extensions
 
 
@@ -28,3 +31,67 @@ def test_new_standalone_script_keeps_native_extensions():
     for excluded in (b"setup.py", b"conftest.py", b"pandas.py", b"sitecustomize.py"):
         assert reuse_pandas_extensions([install], row, script.replace(b"reproduce_issue.py", excluded)) == [install]
     assert reuse_pandas_extensions([install], row, script.replace(b"100644", b"120000")) == [install]
+
+
+def test_mypy_internal_error_requires_the_specific_pytest_failure():
+    output = """________________ testCannotCreateTypedDictWithDecoratedFunction ________________
+data: /testbed/test-data/unit/check-typeddict.test:224:
+SystemExit: 2
+----------------------------- Captured stdout call -----------------------------
+  File "/testbed/mypy/messages.py", line 2422, in find_type_overlaps
+  File "/testbed/mypy/nodes.py", line 3178, in __getattribute__
+AssertionError: fallback can't be filled out until semanal
+----------------------------- Captured stderr call -----------------------------
+main:5: error: INTERNAL ERROR -- Please try using mypy master on GitHub:
+==================================== PASSES ====================================
+"""
+    assert software_gym.observed_mypy_internal_failure(output)
+    assert not software_gym.observed_mypy_internal_failure(output.replace("SystemExit: 2", "SystemExit: 1"))
+    assert not software_gym.observed_mypy_internal_failure(output.replace("/testbed/mypy/nodes.py", "/other/nodes.py"))
+    assert not software_gym.observed_mypy_internal_failure(
+        output.replace(
+            "----------------------------- Captured stdout call", "_______ testUnrelated _______\nCaptured stdout call"
+        )
+    )
+
+
+def test_mypy_system_exit_bound_to_fixture_and_native_observer(monkeypatch):
+    iid, commit = software_gym.MYPY_TYPEDDICT_CASE
+    node = software_gym.MYPY_TYPEDDICT_NODE
+    row = {"instance_id": iid, "base_commit": commit, "FAIL_TO_PASS": [node], "PASS_TO_PASS": ["other_test"]}
+    pin = {"dataset_revision": "gym"}
+    task = {"id": iid, "source": "swe_gym", "env": {"dataset_revision": "gym"}}
+    monkeypatch.setattr(software_gym, "source", lambda _: (row, pin))
+    patch_hash = software_gym.digest(b"")
+    observer = {
+        "spec_sha256": software_gym.digest(software_gym.gate_spec(row)),
+        "plugin_sha256": software_gym.digest(software_evidence.PLUGIN.read_bytes()),
+        "exitstatus": 1,
+        "call_failures": {node: "SystemExit"},
+    }
+    report = {
+        "binding": pin,
+        "patch_sha256": patch_hash,
+        "status": "completed",
+        "native": {
+            "patch_successfully_applied": True,
+            "resolved": False,
+            "tests_status": {"FAIL_TO_PASS": {"failure": [node]}, "PASS_TO_PASS": {"failure": []}},
+        },
+        "assertion_failures": [],
+        "actual_failures": observer,
+        "mypy_typeddict_internal_failure": True,
+    }
+    evidence = {"patch": "", "patch_sha256": patch_hash, "report": report}
+    assert software_gym.verdict(task, evidence) == 0.0
+    for invalid in (
+        {**report, "mypy_typeddict_internal_failure": False},
+        {**report, "actual_failures": {**observer, "spec_sha256": "other"}},
+        {**report, "actual_failures": {**observer, "plugin_sha256": "other"}},
+        {**report, "actual_failures": {**observer, "call_failures": {"other_test": "SystemExit"}}},
+    ):
+        with pytest.raises(ValueError, match="No confirmed"):
+            software_gym.verdict(task, {**evidence, "report": invalid})
+    row["base_commit"] = "8" * 40
+    with pytest.raises(ValueError, match="No confirmed"):
+        software_gym.verdict(task, evidence)
