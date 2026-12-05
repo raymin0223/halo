@@ -16,7 +16,7 @@ from tempfile import NamedTemporaryFile
 from unittest.mock import patch
 
 from competition.gemma12b.mixed_rl import software_evidence, software_syntax
-from competition.gemma12b.mixed_rl.software_reward import FIXTURE, ROOT, digest
+from competition.gemma12b.mixed_rl.software_reward import FIXTURE, ROOT, control_directory, digest, grading_binding
 
 POOL = ROOT / "private_record/phase1/mixed-rl/software"
 HREV = "242429c188fcfd06aad13fce9a54d450470bf0ac"
@@ -218,6 +218,7 @@ def verified_collection_syntax(observed, spec_hash, required_failures, patch_tex
 
 def verdict(task, evidence):
     row, pin = source(task["id"])
+    pin = grading_binding(pin)
     report = evidence["report"]
     patch_digest = digest(evidence["patch"].encode())
     if (
@@ -263,10 +264,11 @@ def verdict(task, evidence):
 
 
 def has_controls(iid):
-    dest = directory(iid)
+    dest = control_directory(directory(iid))
     if not (dest / "controls.json").is_file():
         return False
     _, pin = source(iid)
+    pin = grading_binding(pin)
     record = json.loads((dest / "controls.json").read_bytes())
     task = {"id": iid, "source": "swe_gym", "env": {"dataset_revision": pin["dataset_revision"]}}
     if record["binding"] != pin:
@@ -293,6 +295,7 @@ def run(iid, model_patch, dest, calibrating=False):
     from competition.gemma12b.mixed_rl.software_limits import GradingDeadline, bounded_run
 
     row, pin = source(iid)
+    pin = grading_binding(pin)
     if not calibrating and not has_controls(iid):
         raise ValueError("Run negative and positive Gym controls before this policy patch")
     if Path(harness.__file__).resolve().parents[2] != HARN:
@@ -431,12 +434,14 @@ def run(iid, model_patch, dest, calibrating=False):
 
 
 def controls(iid):
-    dest = directory(iid)
+    fixture_dir = directory(iid)
+    dest = control_directory(fixture_dir)
     _, pin = source(iid)
-    record = {"binding": pin}
+    dest.mkdir(exist_ok=True)
+    record = {"binding": grading_binding(pin)}
     for name, patch_file, wanted in (("negative", "empty.diff", 0.0), ("positive", "positive.diff", 1.0)):
         receipt = dest / (name + ".json")
-        if run(iid, dest / patch_file, receipt, calibrating=True) != wanted:
+        if run(iid, fixture_dir / patch_file, receipt, calibrating=True) != wanted:
             raise ValueError("Unexpected control result")
         record[name] = file_hash(receipt)
     tmp = dest / ("controls-" + uuid.uuid4().hex + ".tmp")

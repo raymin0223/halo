@@ -8,9 +8,16 @@ from types import SimpleNamespace
 
 import pytest
 
-from competition.gemma12b.mixed_rl import prepare_round, software_evidence, software_pytest_evidence
+from competition.gemma12b.mixed_rl import (
+    prepare_round,
+    software_evidence,
+    software_native,
+    software_pytest_evidence,
+    software_rollout,
+)
 from competition.gemma12b.mixed_rl import software_reward as rewards
 from competition.gemma12b.mixed_rl.prepare_round import control_disposition
+from competition.gemma12b.mixed_rl.software_limits import PATCH_CPUS_ENV
 from competition.gemma12b.mixed_rl.software_pytest_evidence import RequiredFailures
 
 
@@ -204,6 +211,86 @@ def test_exclude_control_when_native_harness_reverts_gold_edit(tmp_path, monkeyp
     assert control_disposition(task) == f"issue native grader restored {file} after applying the gold patch"
     (tmp_path / "positive.diff").write_bytes(b"changed patch")
     assert control_disposition(task) is None
+
+
+def test_smith_controls_and_verdicts_are_bound_to_grader_allocation(tmp_path, monkeypatch):
+    iid = "smith__profile"
+    row = {"FAIL_TO_PASS": ["bug"], "PASS_TO_PASS": ["regression"]}
+    pin = {"fixture_sha256": "fixture", "dataset_revision": "release", "positive_diff_sha256": rewards.digest(b"gold")}
+    task = {"source": "swe_smith", "id": iid, "env": {"dataset_revision": "release"}}
+    monkeypatch.setattr(rewards, "staged", lambda _: (row, pin))
+    monkeypatch.setattr(rewards, "legacy_binding", dict)
+    monkeypatch.setattr(rewards, "fixture", lambda: (None, {"loaded_daemon_image_id": "image"}, None))
+    monkeypatch.setattr(rewards, "asset_dir", lambda _: tmp_path)
+    monkeypatch.setattr(software_native, "asset_dir", lambda _: tmp_path)
+    (tmp_path / "positive.diff").write_text("gold")
+    (tmp_path / "empty.diff").write_text("")
+
+    def run_control(iid, path, output, *, control_run):
+        assert control_run and path.parent == tmp_path
+        _, binding = rewards.native_inputs(iid)
+        patch = path.read_text()
+        patch_hash = rewards.digest(patch.encode())
+        evidence = {
+            "patch": patch,
+            "patch_sha256": patch_hash,
+            "report": {
+                "binding": binding,
+                "patch_sha256": patch_hash,
+                "status": "completed",
+                "native": {
+                    "patch_exists": True,
+                    "resolved": bool(patch),
+                    "tests_status": {
+                        "FAIL_TO_PASS": {"success": ["bug"] if patch else [], "failure": [] if patch else ["bug"]},
+                        "PASS_TO_PASS": {"success": ["regression"], "failure": []},
+                    },
+                },
+                "gate": {
+                    "spec_sha256": binding["gate_spec_sha256"],
+                    "decision": "required_failure",
+                    "first_failure": "bug",
+                    "exitstatus": 1,
+                    "failure_exception": "AssertionError",
+                    "observed": {"bug": {"setup": "passed", "call": "failed", "teardown": "passed"}},
+                },
+            },
+        }
+        output.write_text(json.dumps(evidence))
+
+    monkeypatch.setattr(software_native, "run", run_control)
+    monkeypatch.setenv(PATCH_CPUS_ENV, "2")
+    software_native.calibrate(iid)
+    legacy = (tmp_path / "positive.json").read_bytes()
+    assert "grading_resources" not in json.loads(legacy)["report"]["binding"]
+
+    monkeypatch.setenv(PATCH_CPUS_ENV, "4")
+    assert not rewards.has_controls(iid)
+    software_native.calibrate(iid)
+    high = json.loads((tmp_path / "controls-4cpu/positive.json").read_bytes())
+    assert high["report"]["binding"]["grading_resources"] == {"cpus": 4, "memory_gib": 8}
+    assert rewards.grade(task, high) == 1.0
+    with pytest.raises(ValueError, match="Mismatched"):
+        rewards.grade(task, json.loads(legacy))
+
+    monkeypatch.setenv(PATCH_CPUS_ENV, "2")
+    assert (tmp_path / "positive.json").read_bytes() == legacy
+    assert rewards.grade(task, json.loads(legacy)) == 1.0
+    with pytest.raises(ValueError, match="Mismatched"):
+        rewards.grade(task, high)
+
+
+def test_software_actor_uses_controller_grading_profile(tmp_path, monkeypatch):
+    monkeypatch.setenv(PATCH_CPUS_ENV, "4")
+    guest = SimpleNamespace(instance="test__issue", acquire=lambda _: "mock-socket")
+
+    def run_actor(args, *, env, **kwargs):
+        assert args[-1] == "mock-socket"
+        assert env[PATCH_CPUS_ENV] == "4"
+        (tmp_path / "actor-evidence.json").write_text(json.dumps({"patch": ""}))
+
+    monkeypatch.setattr(software_rollout.subprocess, "run", run_actor)
+    assert software_rollout.run_software({"id": guest.instance}, None, 0, tmp_path, guest=guest) == {"patch": ""}
 
 
 def test_prepare_uses_native_controls_after_optional_snapshot_failure(monkeypatch):

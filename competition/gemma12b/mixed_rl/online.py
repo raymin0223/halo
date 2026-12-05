@@ -23,6 +23,7 @@ from competition.gemma12b.mixed_rl.oprd_checkpoints import checkpoint_run
 from competition.gemma12b.mixed_rl.oprd_replay import actor_alias
 from competition.gemma12b.mixed_rl.pool import ROOT, atomic, canonical, catalog, verify_group
 from competition.gemma12b.mixed_rl.prepare_round import FixtureUnscorable, prepare
+from competition.gemma12b.mixed_rl.software_limits import PATCH_CPUS_ENV, patch_cpus, patch_workers
 
 HERE = Path(__file__).resolve().parents[1]
 FIRST_PORT = 19380
@@ -446,6 +447,24 @@ def round_servers(stack, checkpoint, policy, folder, manifest, *, customer_max_t
     return students, (customer, customer_url), rebalance
 
 
+def bind_swe_grading(run_dir):
+    """Keep the SWE resource policy fixed while resuming a recorded run."""
+    path = run_dir / "swe-grading.json"
+    saved = json.loads(path.read_bytes()) if path.is_file() else None
+    if saved is not None:
+        os.environ.setdefault(PATCH_CPUS_ENV, str(saved["patch_cpus"]))
+    cpus = patch_cpus()
+    patch_workers(cpus)
+    settings = {"patch_cpus": cpus}
+    if saved is not None:
+        if saved != settings:
+            raise ValueError("This run already uses another SWE patch CPU limit. Choose a new run directory.")
+    else:
+        if cpus != 2 and any((run_dir / "rounds").glob("round-*/round.json")):
+            raise ValueError("This historical run used two CPUs per SWE patch. Choose a new run directory.")
+        atomic(path, canonical(settings))
+
+
 def train(
     run_dir,
     until,
@@ -460,6 +479,7 @@ def train(
         student_model, reference_source, guidance_direction
     )
     run_dir, recipe = oprd100.run_settings(run_dir, reference_source, guidance_direction, student_model=student_model)
+    bind_swe_grading(run_dir)
     initial = oprd100.student_checkpoint(student_model)
     customer_max_tokens = support_limits.E4B_CUSTOMER_MAX_TOKENS if student_model == "e4b" else None
     runtime, env = training_env()
@@ -544,8 +564,15 @@ if __name__ == "__main__":
     parser.add_argument("--guidance-direction", choices=oprd100.GUIDANCE_DIRECTIONS)
     parser.add_argument("--prefix-reuse", choices=oprd100.PREFIX_REUSE_MODES, default="all")
     parser.add_argument("--replay-offload", choices=oprd100.REPLAY_OFFLOAD_MODES, default="adaptive")
+    parser.add_argument("--swe-patch-cpus", type=int, choices=(2, 4), help="CPU quota per SWE patch (default: 2)")
     parser.add_argument("--until-update", type=int)
     args = parser.parse_args()
+    if args.swe_patch_cpus is not None:
+        os.environ[PATCH_CPUS_ENV] = str(args.swe_patch_cpus)
+    try:
+        patch_cpus()
+    except ValueError as exc:
+        parser.error(str(exc))
     limit = oprd100.update_limit(args.student_model)
     until = limit if args.until_update is None else args.until_update
     if not 1 <= until <= limit:

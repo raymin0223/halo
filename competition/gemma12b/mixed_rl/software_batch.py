@@ -10,6 +10,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from competition.gemma12b.mixed_rl.software_limits import patch_cpus, patch_workers
+
 
 def run_patch_group(iid, jobs):
     module = "software_gym" if iid.rsplit("-", 1)[-1].isdigit() and "." not in iid else "software_native"
@@ -36,9 +38,7 @@ def run_local(iid, jobs):
     by_patch = defaultdict(list)
     for patch, receipt in jobs:
         by_patch[patch.read_bytes()].append((patch, receipt))
-    workers = int(os.environ.get("HALO_SWE_PATCH_WORKERS", "2"))
-    if workers not in (1, 2):
-        raise ValueError("HALO_SWE_PATCH_WORKERS must be 1 or 2 for the four-vCPU guest")
+    workers = patch_workers(patch_cpus())
     if workers == 1 or len(by_patch) <= 1:
         results = [run_patch_group(iid, group) for group in by_patch.values()]
     else:

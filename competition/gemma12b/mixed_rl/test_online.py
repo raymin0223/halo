@@ -21,6 +21,7 @@ from competition.gemma12b.agents.serving import ReplicaRoutes, route_students
 from competition.gemma12b.mixed_rl import online, oprd100, patches, software_batch, software_rollout, tool_rollout
 from competition.gemma12b.mixed_rl.pool import DOMAINS, draw
 from competition.gemma12b.mixed_rl.routing import RouteLabels
+from competition.gemma12b.mixed_rl.software_limits import PATCH_CPUS_ENV
 
 
 @pytest.fixture
@@ -257,6 +258,24 @@ def test_patch_cache_uses_warm_socket_only_for_missing_distinct_diffs(tmp_path, 
     assert patches.grade_patches(task, diffs) == [1, 0, 1]
     assert calls == [("issue", 2, 2100, "warm")]
 
+    monkeypatch.setenv("HALO_SWE_PATCH_CPUS", "4")
+    assert patches.grade_patches(task, diffs) == [1, 0, 1]
+    assert patches.grade_patches(task, diffs) == [1, 0, 1]
+    assert calls == [("issue", 2, 2100, "warm"), ("issue", 2, 2100, None)]
+
+
+def test_swe_profile_resumes_the_saved_cpu_limit(tmp_path, monkeypatch):
+    monkeypatch.delenv("HALO_SWE_PATCH_WORKERS", raising=False)
+    monkeypatch.setenv("HALO_SWE_PATCH_CPUS", "4")
+    online.bind_swe_grading(tmp_path)
+    monkeypatch.delenv("HALO_SWE_PATCH_CPUS")
+    online.bind_swe_grading(tmp_path)
+    assert os.environ["HALO_SWE_PATCH_CPUS"] == "4"
+
+    monkeypatch.setenv("HALO_SWE_PATCH_CPUS", "2")
+    with pytest.raises(ValueError, match="already uses another SWE patch CPU limit"):
+        online.bind_swe_grading(tmp_path)
+
 
 def test_inconclusive_patch_retains_bounded_native_diagnostics_separately(tmp_path, monkeypatch):
     task = {"id": "issue", "source": "swe_smith", "env": {"dataset_revision": "r"}}
@@ -305,6 +324,7 @@ def test_patch_batch_borrows_one_guest_and_falls_back_when_busy(tmp_path, monkey
 
 def test_native_patch_batch_runs_two_isolated_graders_and_reuses_duplicates(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv(PATCH_CPUS_ENV, raising=False)
     monkeypatch.delenv("HALO_SWE_PATCH_WORKERS", raising=False)
     barrier = Barrier(2)
     jobs = []
@@ -328,6 +348,30 @@ def test_native_patch_batch_runs_two_isolated_graders_and_reuses_duplicates(tmp_
     assert [receipt.read_text() for _, receipt in jobs] == ["first", "second", "first"]
 
 
+def test_full_guest_patch_cpu_setting_serializes_local_batch(tmp_path, monkeypatch):
+    monkeypatch.setenv(PATCH_CPUS_ENV, "4")
+    monkeypatch.delenv("HALO_SWE_PATCH_WORKERS", raising=False)
+    jobs = [(tmp_path / f"{i}.diff", tmp_path / f"{i}.json") for i in range(2)]
+    for path, _ in jobs:
+        path.write_text(path.name)
+    seen = []
+
+    def local(iid, group):
+        seen.append(group)
+        return False
+
+    def unexpected_pool(*_):
+        pytest.fail("A patch using all guest CPUs must run alone")
+
+    monkeypatch.setattr(software_batch, "run_patch_group", local)
+    monkeypatch.setattr(software_batch, "ThreadPoolExecutor", unexpected_pool)
+    assert not software_batch.run_local("issue", jobs)
+    assert seen == [[job] for job in jobs]
+    monkeypatch.setenv("HALO_SWE_PATCH_WORKERS", "2")
+    with pytest.raises(ValueError, match="with 4 CPUs per patch"):
+        software_batch.run_local("issue", jobs)
+
+
 def test_socket_handoff_checks_issue_and_runs_the_native_batch_in_a_clean_cwd(tmp_path):
     # Only the harness Python is stubbed; execute the real shell launcher/socket guards.
     launcher = Path(software_rollout.WORKER)
@@ -341,7 +385,7 @@ def test_socket_handoff_checks_issue_and_runs_the_native_batch_in_a_clean_cwd(tm
         "import json, os, sys\n"
         f"with open({str(report)!r}, 'w') as f: json.dump([sys.orig_argv[1:], os.getcwd(), dict(os.environ)], f)\n"
     )
-    env = {**os.environ, "HALO_SWE_CHECKOUT": str(tmp_path), "UNRELATED_ROLLOUT_TOKEN": "dummy"}
+    env = {**os.environ, "HALO_SWE_CHECKOUT": str(tmp_path), PATCH_CPUS_ENV: "4", "UNRELATED_ROLLOUT_TOKEN": "dummy"}
     with TemporaryDirectory(dir="/tmp", prefix="halo-swe-") as name, socket.socket(socket.AF_UNIX) as sock:
         # tempfile can include underscores but production mktemp generates only alnum.
         directory = Path(name)
@@ -365,6 +409,7 @@ def test_socket_handoff_checks_issue_and_runs_the_native_batch_in_a_clean_cwd(tm
         arguments, cwd, clean_env = json.loads(report.read_text())
         assert arguments == ["-m", "competition.gemma12b.mixed_rl.software_batch", "--borrow-guest", *args[-4:]]
         assert clean_env["DOCKER_HOST"] == "unix://" + str(path) and clean_env["SMITH_TRAIN_PYTHON"] == str(runner)
+        assert clean_env[PATCH_CPUS_ENV] == "4"
         assert "UNRELATED_ROLLOUT_TOKEN" not in clean_env
         assert Path(cwd).parent == directory and not Path(cwd).exists()
 

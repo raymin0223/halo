@@ -1,9 +1,13 @@
 """Check controlled changes to native SWE-Gym evaluation."""
 
+import json
+
 import pytest
 
 from competition.gemma12b.mixed_rl import software_evidence, software_gym
 from competition.gemma12b.mixed_rl.software_gym import reuse_pandas_extensions
+from competition.gemma12b.mixed_rl.software_limits import PATCH_CPUS_ENV
+from competition.gemma12b.mixed_rl.software_reward import grading_binding
 
 
 def test_pure_python_and_compiled_patches():
@@ -148,3 +152,57 @@ def test_gym_syntax_failure_requires_changed_source_and_failed_official_collecti
         bad = {**evidence, "report": {**report, "actual_failures": invalid}}
         with pytest.raises(ValueError, match="No confirmed"):
             software_gym.verdict(task, bad)
+
+
+def test_gym_controls_keep_legacy_fixture_paths_and_bind_allocation(tmp_path, monkeypatch):
+    iid = "maintainer__package-1"
+    bug = "tests/test_bug.py::test_reported_bug"
+    row = {"FAIL_TO_PASS": [bug], "PASS_TO_PASS": []}
+    pin = {"dataset_revision": "gym", "positive_diff_sha256": software_gym.digest(b"gold")}
+    task = {"id": iid, "source": "swe_gym", "env": {"dataset_revision": "gym"}}
+    monkeypatch.setattr(software_gym, "source", lambda _: (row, pin))
+    monkeypatch.setattr(software_gym, "directory", lambda _: tmp_path)
+    (tmp_path / "positive.diff").write_text("gold")
+    (tmp_path / "empty.diff").write_text("")
+
+    def run_control(iid, path, output, *, calibrating):
+        assert calibrating and path.parent == tmp_path
+        patch = path.read_text()
+        digest = software_gym.digest(patch.encode())
+        evidence = {
+            "patch": patch,
+            "patch_sha256": digest,
+            "report": {
+                "binding": grading_binding(pin),
+                "patch_sha256": digest,
+                "status": "completed",
+                "native": {
+                    "patch_successfully_applied": True,
+                    "resolved": bool(patch),
+                    "tests_status": {
+                        "FAIL_TO_PASS": {"success": [bug] if patch else [], "failure": [] if patch else [bug]},
+                        "PASS_TO_PASS": {"success": [], "failure": []},
+                    },
+                },
+                "assertion_failures": [] if patch else [bug],
+            },
+        }
+        output.write_text(json.dumps(evidence))
+        return software_gym.verdict(task, evidence)
+
+    monkeypatch.setattr(software_gym, "run", run_control)
+    monkeypatch.setenv(PATCH_CPUS_ENV, "2")
+    software_gym.controls(iid)
+    assert software_gym.has_controls(iid)
+    legacy = (tmp_path / "positive.json").read_bytes()
+
+    monkeypatch.setenv(PATCH_CPUS_ENV, "4")
+    assert not software_gym.has_controls(iid)
+    software_gym.controls(iid)
+    assert software_gym.has_controls(iid)
+    high = json.loads((tmp_path / "controls-4cpu/positive.json").read_bytes())
+    assert high["report"]["binding"]["grading_resources"] == {"cpus": 4, "memory_gib": 8}
+    assert software_gym.verdict(task, high) == 1.0
+    with pytest.raises(ValueError, match="binding mismatch"):
+        software_gym.verdict(task, json.loads(legacy))
+    assert (tmp_path / "positive.json").read_bytes() == legacy

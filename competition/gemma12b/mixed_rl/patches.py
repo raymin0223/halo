@@ -10,7 +10,8 @@ from tempfile import TemporaryDirectory
 
 from competition.gemma12b.mixed_rl.pool import BASE, ROOT, atomic, canonical, digest
 from competition.gemma12b.mixed_rl.software_gym import directory as gym_directory
-from competition.gemma12b.mixed_rl.software_reward import asset_dir, grade
+from competition.gemma12b.mixed_rl.software_limits import patch_cpus
+from competition.gemma12b.mixed_rl.software_reward import asset_dir, control_directory, grade
 
 WORKER = Path(__file__).with_name("software_worker.sh")
 
@@ -69,7 +70,11 @@ def grade_patches(task, patches, *, guest_socket=None):
     if not patches:
         return []
     uid = task["id"]
-    folder = BASE / "software/patch-cache" / digest(canonical([uid, task["env"]["dataset_revision"]]))
+    identity = [uid, task["env"]["dataset_revision"]]
+    cpus = patch_cpus()
+    if cpus != 2:
+        identity.append(cpus)
+    folder = BASE / "software/patch-cache" / digest(canonical(identity))
     folder.mkdir(parents=True, exist_ok=True)
     results = {}
     with (folder / "worker.lock").open("a") as lock, TemporaryDirectory() as temp:
@@ -82,7 +87,7 @@ def grade_patches(task, patches, *, guest_socket=None):
             source = cached
             if not patch and not cached.is_file():
                 controls = gym_directory(uid) if task["source"] == "swe_gym" else asset_dir(uid)
-                source = controls / "negative.json"
+                source = control_directory(controls) / "negative.json"
             if source.is_file():
                 try:
                     data = source.read_bytes()

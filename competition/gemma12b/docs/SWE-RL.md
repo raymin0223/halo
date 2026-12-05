@@ -51,6 +51,12 @@ The grading worker can load `-p swe_rl_pytest_gate` in a supported source-native
 
 Measure the first complete 8×8 round. Record time from last rollout to last verified reward, peak queue depth, fixture setup, warm test execution, cache hits, timeouts, invalid attempts, mixed groups, optimizer and weight sync. Try 16 graders only if several patches are still queued at the last rollout and CPU and memory headroom allow it. Use four if test contention is slowing generation. One long final test benefits from faster execution or failure-first ordering. [Local 2-vs-8 measurements](SWE.md#native-grader-throughput) · [DeepSWE training-time budget](https://www2.eecs.berkeley.edu/Pubs/TechRpts/2026/EECS-2026-158.pdf#page=97)
 
+### Patch CPU options in the mixed-domain controller
+
+The mixed E4B controller uses four-vCPU, 12-GiB issue guests. Its default runs up to two 2-CPU, 4-GiB patch containers per guest. To run one 4-CPU, 8-GiB patch container per guest, start the mixed controller with `--swe-patch-cpus 4`. The chosen allocation is recorded with the run and restored on resume. The 4-CPU allocation uses its own empty and gold controls and patch cache, and runs the native required test suite. Model generation, actor limits, and per-case deadlines follow the existing task protocols.
+
+One CPU benchmark graded six identical sqlparse patches in a fresh guest per arm. Two concurrent 2-CPU containers finished in 166.27 seconds and one 4-CPU container at a time finished in 251.77 seconds. All six verdicts agreed, including the passing gold patch. These wall times include guest startup. The separate first calibration for the 4-CPU profile took 114.71 seconds and passed both controls. The comparison and its receipts are in `private_record/phase1/jobs/mixed-swe-per-patch-4cpu-diaw47gv/`.
+
 ## December 4 · Source-native grading control
 
 One SWE-smith PrettyTable formatting issue exercised the training test order in isolated, warm containers. The stock grader ran 11 F2P and 188 P2P tests. The original bug failed all 11 F2P tests. The ordered run stopped after the first required assertion in 23.45 seconds wall time versus 28.34 seconds for the full bug run. The reference fix passed all 199 required tests in both orders (26.95 seconds ordered, 26.59 seconds stock). Each run had 2 vCPUs, 4 GiB and a 256-process limit. This timing covers one issue with one grader. The five native runs, limits and individual test names are in `private_record/phase1/jobs/smith-prettytable-grader-20261204/PREFLIGHT.md`.

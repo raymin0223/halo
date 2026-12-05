@@ -21,7 +21,8 @@ run_native() (
     cd "$cwd"
     env -i PATH="$fixture/bin:/usr/local/bin:/usr/bin:/bin" LC_ALL=C.UTF-8 USER=osi_lab \
         PYTHONPATH="$root:$fixture/SWE-smith-9b74ac08118a85c39c356802f7961893af73e07f" PYTHONDONTWRITEBYTECODE=1 \
-        SMITH_TRAIN_PYTHON="$py" DOCKER_HOST="unix://$socket" HALO_SWE_PATCH_WORKERS="${HALO_SWE_PATCH_WORKERS:-2}" \
+        SMITH_TRAIN_PYTHON="$py" DOCKER_HOST="unix://$socket" HALO_SWE_PATCH_CPUS="${HALO_SWE_PATCH_CPUS-2}" \
+        HALO_SWE_PATCH_WORKERS="${HALO_SWE_PATCH_WORKERS-}" \
         "$py" -m "competition.gemma12b.mixed_rl.$module" "$@"
 )
 if [[ ${1:-} == --reuse-guest ]]; then

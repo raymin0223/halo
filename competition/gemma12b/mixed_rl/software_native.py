@@ -17,6 +17,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from competition.gemma12b.mixed_rl import software_evidence, software_offline_data, software_selection, software_syntax
+from competition.gemma12b.mixed_rl.software_limits import patch_cpus
 from competition.gemma12b.mixed_rl.software_reward import (
     FAMILY,
     FIXTURE,
@@ -25,6 +26,7 @@ from competition.gemma12b.mixed_rl.software_reward import (
     adjudicate,
     asset_dir,
     bundle_for,
+    control_directory,
     deleted_actor_sources,
     digest,
     fixture,
@@ -75,18 +77,18 @@ def run(iid, patch_path, output_path, *, control_run=False, select_required=Fals
             return io.BytesIO(metadata_bytes)
 
         urllib.request.urlopen = offline_profile
-    from docker.models.containers import Container, ContainerCollection
     from swebench.harness.constants import KEY_MODEL, KEY_PREDICTION, LOG_REPORT, RUN_EVALUATION_LOG_DIR
     from swesmith.harness import utils
     from swesmith.harness.eval import run_evaluation
 
     import docker
+    from docker.models.containers import Container, ContainerCollection
 
     _, control, _ = fixture()
     row, expected = native_inputs(iid)
     if not control_run:
-        select_required = software_selection.approved(asset_dir(iid), expected)
-    if select_required and expected.get("fixture_sha256") != software_selection.FIXTURE:
+        select_required = patch_cpus() == 2 and software_selection.approved(asset_dir(iid), expected)
+    if select_required and (patch_cpus() != 2 or expected.get("fixture_sha256") != software_selection.FIXTURE):
         raise ValueError("Uncalibrated required-test selector")
     patch_text = patch_path.read_bytes().decode("utf-8")
     from swesmith.profiles import registry
@@ -270,14 +272,16 @@ def run(iid, patch_path, output_path, *, control_run=False, select_required=Fals
 
 
 def calibrate(iid):
-    dest = asset_dir(iid)
+    fixture_dir = asset_dir(iid)
+    dest = control_directory(fixture_dir)
     row, expected = native_inputs(iid)
     if missing := deleted_actor_sources(iid, row, expected):
         raise ValueError(f"Test removal deleted Python implementation files from the actor checkout: {missing}")
+    dest.mkdir(exist_ok=True)
     started = time.monotonic()
     for label, patch_file in (
-        ("positive", dest / "positive.diff"),
-        ("negative", (FAMILY if dest.parent == FAMILY else dest) / "empty.diff"),
+        ("positive", fixture_dir / "positive.diff"),
+        ("negative", (FAMILY if fixture_dir.parent == FAMILY else fixture_dir) / "empty.diff"),
     ):
         run(iid, patch_file, dest / (label + ".json"), control_run=True)
     summary = {"binding": expected, "wall_seconds": time.monotonic() - started}
@@ -305,6 +309,8 @@ if __name__ == "__main__":
     parser.add_argument("--verify-required-selection", action="store_true")
     args = parser.parse_args()
     if args.verify_required_selection:
+        if patch_cpus() != 2:
+            raise ValueError("The optional required-test comparison uses the 2-CPU grader")
         if not has_controls(args.instance):
             raise ValueError("Complete full native controls before comparing selectors")
         row, pin = native_inputs(args.instance)

@@ -1,10 +1,34 @@
 """Bound and verify the resources of a single native SWE grading subprocess."""
 
 import json
+import os
 import signal
 from contextlib import suppress
 from pathlib import Path
 from unittest.mock import patch
+
+PATCH_CPUS_ENV = "HALO_SWE_PATCH_CPUS"
+PATCH_WORKERS_ENV = "HALO_SWE_PATCH_WORKERS"
+GUEST_CPUS = 4
+
+
+def patch_cpus():
+    value = os.environ.get(PATCH_CPUS_ENV, "2")
+    if value not in ("2", "4"):
+        raise ValueError(f"{PATCH_CPUS_ENV} must be 2 or 4")
+    return int(value)
+
+
+def patch_memory_gib(cpus):
+    return cpus * 2
+
+
+def patch_workers(cpus):
+    maximum = GUEST_CPUS // cpus
+    workers = int(os.environ.get(PATCH_WORKERS_ENV) or maximum)
+    if not 1 <= workers <= maximum:
+        raise ValueError(f"{PATCH_WORKERS_ENV} must be between 1 and {maximum} with {cpus} CPUs per patch")
+    return workers
 
 
 class GradingDeadline(BaseException):
@@ -15,10 +39,12 @@ def bounded_run(grade, pred, row, run_id, *, source_seconds, wall_seconds=300, *
     from docker.errors import DockerException  # noqa: PLC0415
     from docker.models.containers import ContainerCollection  # noqa: PLC0415
 
+    cpus = patch_cpus()
+    memory = patch_memory_gib(cpus) * 1024**3
     expected = {
-        "NanoCpus": 2_000_000_000,
-        "Memory": 4 * 1024**3,
-        "MemorySwap": 4 * 1024**3,
+        "NanoCpus": cpus * 10**9,
+        "Memory": memory,
+        "MemorySwap": memory,
         "PidsLimit": 256,
         "NetworkMode": "none",
     }

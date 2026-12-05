@@ -14,7 +14,7 @@ import requests
 from competition.gemma12b import sft_software_support_6400 as policy
 from competition.gemma12b import sft_software_support_rows as prior
 from competition.gemma12b.mixed_rl import software_gym
-from competition.gemma12b.mixed_rl.software_reward import asset_dir, has_controls, native_inputs
+from competition.gemma12b.mixed_rl.software_reward import has_controls, native_inputs
 
 ROOT = Path(__file__).resolve().parents[3]
 PHASE = ROOT / "private_record/phase1"
@@ -231,9 +231,7 @@ def build():
                 elif seen.matches(prompt):
                     reasons["within_pool_near_duplicate"] += 1
                 else:
-                    controlled = (asset_dir(iid) / "controls.json").exists() and has_controls(iid)
-                    if row["source"] == "swe_gym":
-                        controlled = software_gym.has_controls(iid)
+                    controlled = software_gym.has_controls(iid) if row["source"] == "swe_gym" else has_controls(iid)
                     status = "native_controls_passed" if controlled else "native_controls_pending"
                     env = {
                         "instance_id": iid,

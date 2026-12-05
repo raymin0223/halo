@@ -13,6 +13,7 @@ from pathlib import Path
 
 from competition.gemma12b.mixed_rl import software_evidence, software_syntax
 from competition.gemma12b.mixed_rl.pool import atomic, canonical, smith_inline_f2p_paths
+from competition.gemma12b.mixed_rl.software_limits import patch_cpus, patch_memory_gib
 
 ROOT = Path(__file__).resolve().parents[3]
 FIXTURE = ROOT / "private_record/phase1/jobs/smith-prettytable-grader-20261204"
@@ -68,6 +69,19 @@ def asset_dir(iid):
     return (FAMILY if iid.startswith("prettytable__prettytable.ca90b055.") else FAMILY.parent / "smith-fixtures") / iid
 
 
+def control_directory(fixture_dir):
+    """Keep default receipts at their legacy paths and isolate other grader allocations."""
+    cpus = patch_cpus()
+    return fixture_dir if cpus == 2 else fixture_dir / f"controls-{cpus}cpu"
+
+
+def grading_binding(pin):
+    cpus = patch_cpus()
+    if cpus == 2:
+        return pin
+    return {**pin, "grading_resources": {"cpus": cpus, "memory_gib": patch_memory_gib(cpus)}}
+
+
 def bundle_for(iid):
     path = asset_dir(iid)
     return (FAMILY if path.parent == FAMILY else path) / "fixture.bundle"
@@ -104,7 +118,9 @@ def native_inputs(iid):
     ):
         pin = {**pin, "grading_timeouts": {"test": 360, "case": 420}}
     base = legacy_binding()
-    return row, {**base, "image_id": fixture()[1]["loaded_daemon_image_id"], **pin, "gate_spec_sha256": digest(spec)}
+    return row, grading_binding(
+        {**base, "image_id": fixture()[1]["loaded_daemon_image_id"], **pin, "gate_spec_sha256": digest(spec)}
+    )
 
 
 def deleted_actor_sources(iid, row, pin):
@@ -132,7 +148,7 @@ def deleted_actor_sources(iid, row, pin):
 
 
 def has_controls(iid):
-    path = asset_dir(iid) / "controls.json"
+    path = control_directory(asset_dir(iid)) / "controls.json"
     if not path.is_file():
         return False
     receipt = json.loads(path.read_bytes())
@@ -157,14 +173,15 @@ def restore_verified_controls(task):
     """Recover both calibration receipts from completed source-native runs on the exact fixture."""
     if task["source"] != "swe_smith":
         return False
-    folder = asset_dir(task["id"])
+    fixture_dir = asset_dir(task["id"])
+    folder = control_directory(fixture_dir)
     paths = {k: folder / f"logs-{k}/native-receipt.json" for k in ("negative", "positive")}
     if not all(path.is_file() for path in paths.values()):
         return False
     _, pin = native_inputs(task["id"])
     saved = {}
     for label, score in (("negative", 0.0), ("positive", 1.0)):
-        patch = b"" if label == "negative" else (folder / "positive.diff").read_bytes()
+        patch = b"" if label == "negative" else (fixture_dir / "positive.diff").read_bytes()
         report = json.loads(paths[label].read_bytes())
         if report.get("status") != "completed" or report.get("binding") != pin:
             return False
@@ -221,7 +238,7 @@ def observed_skips(report):
 
 
 def gold_skips(iid, binding):
-    path = asset_dir(iid) / "logs-positive/native-receipt.json"
+    path = control_directory(asset_dir(iid)) / "logs-positive/native-receipt.json"
     if not path.exists():
         return set()
     gold = json.loads(path.read_bytes())
@@ -250,7 +267,7 @@ def matched_control_failure(iid, pin, required, report):
     candidate = typed(report)
     if not candidate:
         return False
-    folder = asset_dir(iid)
+    folder = control_directory(asset_dir(iid))
     files = [folder / ("logs-" + tag) / "native-receipt.json" for tag in ("negative", "positive")]
     if not all(path.exists() for path in files):
         return False

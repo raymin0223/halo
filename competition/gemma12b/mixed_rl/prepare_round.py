@@ -11,6 +11,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from competition.gemma12b.mixed_rl.pool import BASE, ROOT, catalog, digest, verify_group
+from competition.gemma12b.mixed_rl.software_limits import patch_cpus
+from competition.gemma12b.mixed_rl.software_reward import control_directory, grading_binding
 
 
 class FixtureUnscorable(RuntimeError):
@@ -24,7 +26,7 @@ def reverted_gold_file(folder, pin, node):
         return None
     try:
         gold = (folder / "positive.diff").read_bytes()
-        log = (folder / "logs-positive/run_instance.log").read_text()
+        log = (control_directory(folder) / "logs-positive/run_instance.log").read_text()
     except FileNotFoundError:
         return None
     if digest(gold) != pin["positive_diff_sha256"] or f"+++ b/{file}".encode() not in gold.splitlines():
@@ -43,10 +45,12 @@ def control_disposition(task, *, fresh_since=None):
     try:
         if task["source"] == "swe_gym":
             _, pin = software_gym.source(iid)
-            folder = software_gym.directory(iid)
+            pin = grading_binding(pin)
+            fixture_dir = software_gym.directory(iid)
         else:
             row, pin = software_reward.native_inputs(iid)
-            folder = software_reward.asset_dir(iid)
+            fixture_dir = software_reward.asset_dir(iid)
+        folder = control_directory(fixture_dir)
     except (FileNotFoundError, KeyError, ValueError):
         return None
     if pin["dataset_revision"] != task["env"]["dataset_revision"]:
@@ -83,7 +87,7 @@ def control_disposition(task, *, fresh_since=None):
                 if (
                     gate.get("decision") == "required_failure"
                     and node in required_missing
-                    and (file := reverted_gold_file(folder, pin, node))
+                    and (file := reverted_gold_file(fixture_dir, pin, node))
                 ):
                     return f"{iid} native grader restored {file} after applying the gold patch"
         if fresh_since is not None and path.stat().st_mtime_ns >= fresh_since and record.get("status") == "timeout":
@@ -99,7 +103,7 @@ def prepare(task):
     with (locks / digest(task["id"].encode())).open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         uid = _prepare(task)
-        if uid == "pandas-dev__pandas.95280573.func_pm_ctrl_shuffle__bvaujk44":
+        if patch_cpus() == 2 and uid == "pandas-dev__pandas.95280573.func_pm_ctrl_shuffle__bvaujk44":
             from competition.gemma12b.mixed_rl import software_reward, software_selection
 
             _, pin = software_reward.native_inputs(uid)
