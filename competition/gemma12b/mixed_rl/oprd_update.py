@@ -19,7 +19,7 @@ from time import monotonic
 import torch
 
 from competition.gemma12b.mixed_rl.oprd import guided_logits, student_support
-from competition.gemma12b.mixed_rl.oprd_offload import offload_replay_checkpoints
+from competition.gemma12b.mixed_rl.oprd_offload import can_keep_long_replay_on_gpu, offload_replay_checkpoints
 from competition.gemma12b.mixed_rl.oprd_prefix import can_reuse_prefixes, replay_prefixes
 from competition.gemma12b.mixed_rl.oprd_prefix_cache import FrozenPrefixReplay, frozen_prefix_lengths
 from competition.gemma12b.mixed_rl.oprd_replay import policy_revision, replay_rows
@@ -141,21 +141,93 @@ class ReplaySettings:
     cache_frozen: bool
 
 
-def _backward_student(
-    student, teacher, reference, turns, inputs, positions, teacher_hidden, reference_hidden, statistics, settings
-):
+@dataclass(slots=True)
+class ReplayMemory:
+    adaptive: bool = False
+    resident: int = 0
+    offloaded: int = 0
+    forward_ooms: int = 0
+    shard_ooms: int = 0
+
+
+class _ResidentReplayOOM(torch.cuda.OutOfMemoryError):
+    """A resident call ran out of memory after its forward and may have changed gradients."""
+
+
+def _student_hidden(student, inputs, positions, depth, chunk_tokens, memory):
     device = student.get_input_embeddings().weight.device
-    merged = len(turns) > 1
-    if merged:
-        positions, action_indices = positions.unique(return_inverse=True)
-        action_indices = action_indices.to(device)
     length = inputs["input_ids"].size(1)
-    # Long calls already use host activations. A merged forward has the length of a real recorded call.
-    offload = device.type == "cuda" and length > GPU_CHECKPOINT_TOKENS
-    with offload_replay_checkpoints() if offload else nullcontext():
-        hidden = active_hidden(student, inputs, positions, depth=turns[0].loop_num_passes)
+    if device.type != "cuda" or length <= GPU_CHECKPOINT_TOKENS:
+        return active_hidden(student, inputs, positions, depth=depth), False
+    if (
+        memory is not None
+        and memory.adaptive
+        and can_keep_long_replay_on_gpu(student, length, depth, chunk_tokens=chunk_tokens)
+    ):
+        try:
+            hidden = active_hidden(student, inputs, positions, depth=depth)
+        except torch.cuda.OutOfMemoryError:
+            # No backward has run for this call. Drop the failed graph before freeing cached memory.
+            memory.adaptive = False
+            memory.forward_ooms += 1
+        else:
+            memory.resident += 1
+            return hidden, True
+        torch.cuda.empty_cache()
+    if memory is not None:
+        memory.offloaded += 1
+    with offload_replay_checkpoints():
+        return active_hidden(student, inputs, positions, depth=depth), False
+
+
+def _backward_student(
+    student,
+    teacher,
+    reference,
+    turns,
+    inputs,
+    positions,
+    teacher_hidden,
+    reference_hidden,
+    statistics,
+    settings,
+    *,
+    memory=None,
+):
+    action_indices = None
+    if len(turns) > 1:
+        positions, action_indices = positions.unique(return_inverse=True)
+        action_indices = action_indices.to(student.get_input_embeddings().weight.device)
+    hidden, resident = _student_hidden(
+        student, inputs, positions, turns[0].loop_num_passes, settings.chunk_tokens, memory
+    )
+    try:
+        _backward_from_hidden(
+            student,
+            teacher,
+            reference,
+            turns,
+            hidden,
+            action_indices,
+            teacher_hidden,
+            reference_hidden,
+            statistics,
+            settings,
+        )
+    except torch.cuda.OutOfMemoryError as error:
+        if resident:
+            raise _ResidentReplayOOM(str(error)) from error
+        raise
+
+
+def _backward_from_hidden(
+    student, teacher, reference, turns, hidden, action_indices, teacher_hidden, reference_hidden, statistics, settings
+):
+    device = hidden.device
     # Aggregate repeated predictor gradients in FP32 when several actions use the same hidden state.
-    hidden_grad = torch.zeros_like(hidden, dtype=torch.float32) if merged else torch.empty_like(hidden)
+    hidden_grad = (
+        torch.zeros_like(hidden, dtype=torch.float32) if action_indices is not None else torch.empty_like(hidden)
+    )
     offset = 0
     for row in turns:
         actions = torch.tensor(row.token_ids, device=device)
@@ -164,7 +236,7 @@ def _backward_student(
             end = min(start + settings.chunk_tokens, len(actions))
             chunk = slice(start, end)
             batch_slice = slice(offset + start, offset + end)
-            indices = action_indices[batch_slice] if merged else None
+            indices = action_indices[batch_slice] if action_indices is not None else None
             leaf = (
                 (hidden[batch_slice] if indices is None else hidden.index_select(0, indices)).detach().requires_grad_()
             )
@@ -224,7 +296,7 @@ def _frozen_jobs(prefixes, *, reuse):
     return list(chain.from_iterable(groups.values()))
 
 
-def accumulate_rows(student, teacher, reference, prefixes, *, settings, locks):
+def accumulate_rows(student, teacher, reference, prefixes, *, settings, locks, memory):
     device = student.get_input_embeddings().weight.device
     statistics = torch.zeros(3, device=device)
     use_teacher = settings.strength > 0 or settings.negative_scale > 0
@@ -271,6 +343,7 @@ def accumulate_rows(student, teacher, reference, prefixes, *, settings, locks):
                 reference_hidden,
                 statistics,
                 settings,
+                memory=memory,
             )
         else:
             offset = 0
@@ -287,6 +360,7 @@ def accumulate_rows(student, teacher, reference, prefixes, *, settings, locks):
                     reference_hidden[offset:end] if reference_hidden is not None else None,
                     statistics,
                     settings,
+                    memory=memory,
                 )
                 offset = end
         action_tokens += prefix.actions
@@ -304,7 +378,12 @@ def accumulate_rows(student, teacher, reference, prefixes, *, settings, locks):
         else sum(_call_shape(row)[0] for prefix in prefixes for row in prefix.turns)
     )
     frozen_forwards = len(prefixes) if settings.merge_frozen else call_count
-    replay_counts = Counter()
+    replay_counts = Counter(
+        long_gpu_resident_calls=memory.resident,
+        long_host_offload_calls=memory.offloaded,
+        resident_forward_oom_retries=memory.forward_ooms,
+        resident_shard_oom_retries=memory.shard_ooms,
+    )
     for name, model, replay in (("teacher", teacher, teacher_replay), ("reference", reference, reference_replay)):
         if use_teacher and model is not None:
             replay_counts[f"{name}_forwards"] = replay.forward_calls if replay is not None else frozen_forwards
@@ -327,6 +406,7 @@ def update_round(
     replicas=(),
     guidance_direction="logit-delta",
     prefix_reuse="off",
+    replay_offload="adaptive",
 ):
     """Apply one update. With guidance enabled, a missing reference reuses the student logits."""
     if (
@@ -337,6 +417,8 @@ def update_round(
         raise ValueError("Invalid OPRD chunk size or branch strength")
     if guidance_direction == "reverse-kl" and reference is not None:
         raise ValueError("Reverse-KL guidance requires the current student as its reference.")
+    if replay_offload not in ("adaptive", "host"):
+        raise ValueError(f"Unknown replay offload policy: {replay_offload}")
     total = sum(len(r.token_ids) for r in rows)
     active = [row for row in rows if row.advantage]
     if not total or not active:
@@ -382,20 +464,37 @@ def update_round(
     teacher_lock = Lock()
     locks = (teacher_lock, teacher_lock if teacher is reference else Lock())
 
+    occupied = {
+        model.get_input_embeddings().weight.device for model in (student, teacher, reference) if model is not None
+    }
+
+    def replay_shard(model, partition, memory):
+        return accumulate_rows(model, teacher, reference, partition, settings=settings, locks=locks, memory=memory)
+
     def worker_step(index):
         model = models[index]
         device = model.get_input_embeddings().weight.device
+        partition = partitions[index]
         with torch.cuda.device(device) if device.type == "cuda" else nullcontext():
             if index:
                 model.zero_grad(set_to_none=True)
-            return accumulate_rows(
-                model,
-                teacher,
-                reference,
-                partitions[index],
-                settings=settings,
-                locks=locks,
+            memory = ReplayMemory(adaptive=bool(index) and device not in occupied and replay_offload == "adaptive")
+            try:
+                return replay_shard(model, partition, memory)
+            except _ResidentReplayOOM:
+                pass
+            # This replica has not contributed gradients anywhere else. Start its shard over once
+            # from the same parameters. Leave the exception scope before releasing the failed graph.
+            print(
+                f"Replay {device}: resident backward ran out of memory; retrying this shard with host offload",
+                flush=True,
             )
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            model.zero_grad(set_to_none=True)
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+            return replay_shard(model, partition, ReplayMemory(forward_ooms=memory.forward_ooms, shard_ooms=1))
 
     if len(models) == 1:
         statistics, replay_counts = worker_step(0)
@@ -426,6 +525,7 @@ def update_round(
         "updated": True,
         "tokens": total,
         "prefix_reuse": prefix_reuse,
+        "replay_offload": replay_offload,
         "replay_sampled_calls": len(active),
         "replay_input_tokens": input_tokens,
         "student_forwards": len(prefixes) if merge_student else len(active),
@@ -527,6 +627,7 @@ def run(args):
         replicas=replicas,
         guidance_direction=args.guidance_direction,
         prefix_reuse=args.prefix_reuse,
+        replay_offload=args.replay_offload,
     )
     report = {
         **metrics,
@@ -534,6 +635,7 @@ def run(args):
         "peak_allocated_gib": {
             str(device): torch.cuda.max_memory_allocated(device) / 2**30 for device in used_devices
         },
+        "peak_reserved_gib": {str(device): torch.cuda.max_memory_reserved(device) / 2**30 for device in used_devices},
         "longest_prefix_tokens": max(len(r.prompt_token_ids) + len(r.token_ids) - 1 for r in rows),
         "student_devices": [str(m.get_input_embeddings().weight.device) for m in (student, *replicas)],
         "round": manifest["step"],
@@ -610,5 +712,11 @@ if __name__ == "__main__":
         choices=("all", "nested", "frozen", "off"),
         default="all",
         help="Reuse nested forwards and frozen K/V (all), only nested forwards, only frozen scoring, or disable reuse.",
+    )
+    train.add_argument(
+        "--replay-offload",
+        choices=("adaptive", "host"),
+        default="adaptive",
+        help="Keep tested long calls on secondary GPUs with sufficient memory, or always offload long calls to host.",
     )
     run(parser.parse_args())

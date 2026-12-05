@@ -1,13 +1,20 @@
 """Long replay retains one host copy of each repeated, immutable Inkling message."""
 
 import copy
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 import torch
 from transformers import Gemma4UnifiedConfig, Gemma4UnifiedTextConfig
 
 from competition.gemma12b.looped.modeling_looped_gemma import LoopedGemmaForConditionalGeneration
-from competition.gemma12b.mixed_rl.oprd_offload import _Saved, offload_replay_checkpoints
+from competition.gemma12b.mixed_rl.oprd_attention import BACKEND
+from competition.gemma12b.mixed_rl.oprd_offload import (
+    _Saved,
+    can_keep_long_replay_on_gpu,
+    offload_replay_checkpoints,
+)
 from competition.gemma12b.mixed_rl.oprd_scoring import active_hidden
 
 
@@ -72,3 +79,95 @@ def test_repeated_messages_transfer_once_and_preserve_backprop():
             assert q.grad is None
         else:
             torch.testing.assert_close(q.grad, p.grad, rtol=0, atol=0)
+
+
+@pytest.fixture
+def replay_gpu(monkeypatch):
+    gib = 2**30
+    device = torch.device("cuda:3")
+    text = SimpleNamespace(
+        num_hidden_layers=48,
+        hidden_size=3840,
+        intermediate_size=15360,
+        vocab_size=262_144,
+        enable_moe_block=False,
+        _attn_implementation=BACKEND,
+    )
+    config = SimpleNamespace(
+        model_type="gemma4_unified",
+        loop_variant="inkling",
+        loop_reader_layout="split_qkv",
+        loop_gate_rank=64,
+        get_text_config=lambda: text,
+    )
+    weight = SimpleNamespace(device=device, dtype=torch.bfloat16)
+    student = SimpleNamespace(
+        config=config,
+        get_input_embeddings=lambda: SimpleNamespace(weight=weight),
+        is_activation_checkpointing=True,
+    )
+    stats = {
+        "reserved_bytes.all.current": 0,
+        "active_bytes.all.current": 0,
+        "inactive_split_bytes.all.current": 0,
+    }
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (10, 0))
+    monkeypatch.setattr(torch.cuda, "memory_stats", lambda _: stats)
+    monkeypatch.setattr(torch.cuda, "get_allocator_backend", lambda: "native")
+
+    def set_free_memory(free):
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _: (free * gib, 179 * gib))
+
+    return student, stats, weight, set_free_memory
+
+
+@pytest.mark.parametrize(("depth", "limit", "budget"), [(1, 45_056, 64), (2, 40_960, 100), (3, 36_864, 100)])
+def test_long_residency_respects_measured_limits_and_free_memory(replay_gpu, depth, limit, budget):
+    student, _, _, set_free_memory = replay_gpu
+    set_free_memory(budget)
+    assert can_keep_long_replay_on_gpu(student, limit, depth, chunk_tokens=128)
+    assert not can_keep_long_replay_on_gpu(student, limit + 1, depth, chunk_tokens=128)
+    assert not can_keep_long_replay_on_gpu(student, limit, depth, chunk_tokens=256)
+
+    set_free_memory(budget - 1)
+    assert not can_keep_long_replay_on_gpu(student, limit, depth, chunk_tokens=128)
+
+
+def test_long_residency_excludes_fragmented_cache_and_live_gradients(replay_gpu, monkeypatch):
+    student, stats, _, set_free_memory = replay_gpu
+    gib = 2**30
+    set_free_memory(70)
+    stats.update(
+        {
+            "reserved_bytes.all.current": 109 * gib,
+            "active_bytes.all.current": 53 * gib,
+            "inactive_split_bytes.all.current": 24 * gib,
+        }
+    )
+    assert can_keep_long_replay_on_gpu(student, 40_000, 2, chunk_tokens=128)
+
+    # More accumulated gradients consume capacity within the same reservation.
+    stats["active_bytes.all.current"] = 57 * gib
+    assert not can_keep_long_replay_on_gpu(student, 40_000, 2, chunk_tokens=128)
+
+    stats["active_bytes.all.current"] = 53 * gib
+    monkeypatch.setattr(torch.cuda, "get_allocator_backend", lambda: "cudaMallocAsync")
+    assert not can_keep_long_replay_on_gpu(student, 40_000, 2, chunk_tokens=128)
+
+
+def test_long_residency_rejects_unmeasured_configurations(replay_gpu, monkeypatch):
+    student, _, weight, set_free_memory = replay_gpu
+    set_free_memory(140)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (9, 0))
+    assert not can_keep_long_replay_on_gpu(student, 35_000, 3, chunk_tokens=128)
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (10, 0))
+    student.is_activation_checkpointing = False
+    assert not can_keep_long_replay_on_gpu(student, 35_000, 3, chunk_tokens=128)
+    student.is_activation_checkpointing = True
+
+    weight.dtype = torch.float32
+    assert not can_keep_long_replay_on_gpu(student, 35_000, 3, chunk_tokens=128)
+    weight.dtype = torch.bfloat16
+    student.config.get_text_config()._attn_implementation = "sdpa"
+    assert not can_keep_long_replay_on_gpu(student, 35_000, 3, chunk_tokens=128)

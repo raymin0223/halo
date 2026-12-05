@@ -23,6 +23,7 @@ REVERSE_KL_RECIPE = "inkling-oprd100-split-qkv-31bit-reverse-kl-v1"
 REFERENCE_SOURCES = ("checkpoint", "student")
 GUIDANCE_DIRECTIONS = ("logit-delta", "reverse-kl")
 PREFIX_REUSE_MODES = ("all", "nested", "frozen", "off")
+REPLAY_OFFLOAD_MODES = ("adaptive", "host")
 UPDATES = 100
 ANNEAL = 45
 LR_WARMUP = 5
@@ -89,6 +90,7 @@ def updater_command(
     reference_source="checkpoint",
     guidance_direction="logit-delta",
     prefix_reuse="all",
+    replay_offload="adaptive",
 ):
     rates = schedule(update)
     reference_args = (
@@ -108,6 +110,8 @@ def updater_command(
         guidance_direction,
         "--prefix-reuse",
         prefix_reuse,
+        "--replay-offload",
+        replay_offload,
         "--round",
         str(folder / "round.json"),
         "--receipts",
@@ -199,6 +203,7 @@ def run(args):
     reference_source = getattr(args, "reference_source", "checkpoint")
     guidance_direction = getattr(args, "guidance_direction", "logit-delta")
     prefix_reuse = getattr(args, "prefix_reuse", "all")
+    replay_offload = getattr(args, "replay_offload", "adaptive")
     run_dir, recipe = run_settings(args.run_dir, reference_source, guidance_direction)
     if args.command == "plan":
         print(
@@ -209,6 +214,7 @@ def run(args):
                     "reference_source": reference_source,
                     "guidance_direction": guidance_direction,
                     "prefix_reuse": prefix_reuse,
+                    "replay_offload": replay_offload,
                     "teacher_reference": str(REFERENCE) if reference_source == "checkpoint" else None,
                     "run_dir": str(run_dir),
                     "updates": UPDATES,
@@ -255,6 +261,7 @@ def run(args):
                         reference_source=reference_source,
                         guidance_direction=guidance_direction,
                         prefix_reuse=prefix_reuse,
+                        replay_offload=replay_offload,
                     ),
                     cwd=ROOT,
                     check=True,
@@ -270,6 +277,7 @@ if __name__ == "__main__":
     parser.add_argument("--reference-source", choices=REFERENCE_SOURCES, default="checkpoint")
     parser.add_argument("--guidance-direction", choices=GUIDANCE_DIRECTIONS, default="logit-delta")
     parser.add_argument("--prefix-reuse", choices=PREFIX_REUSE_MODES, default="all")
+    parser.add_argument("--replay-offload", choices=REPLAY_OFFLOAD_MODES, default="adaptive")
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("plan", "draw", "evaluate20"):
         commands.add_parser(name)

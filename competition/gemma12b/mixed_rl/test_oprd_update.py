@@ -2,6 +2,8 @@
 
 import copy
 from array import array
+from collections import Counter
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -310,3 +312,117 @@ def test_partition_shares_offloaded_calls_across_secondary_replicas(monkeypatch)
     assert any(len(row.prompt_token_ids) > 20 for row in secondary)
     assert any(len(row.prompt_token_ids) > 20 for row in third)
     assert sorted(map(id, primary + secondary + third)) == sorted(map(id, rows))
+
+
+def test_resident_backward_oom_retries_only_the_failed_replica_without_duplicate_gradients(monkeypatch):
+    class PlaceableStudent(torch.nn.Module):
+        def __init__(self, device):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.tensor([0.25, -0.125]))
+            self.placement = SimpleNamespace(weight=SimpleNamespace(device=torch.device(device)))
+
+        def get_input_embeddings(self):
+            return self.placement
+
+    rows = [
+        SimpleNamespace(prompt_token_ids=list(range(length)), token_ids=[3], loop_num_passes=1, advantage=advantage)
+        for length, advantage in ((4, 0.3), (8, -0.25), (9, 0.2))
+    ]
+    monkeypatch.setattr(oprd_update, "GPU_CHECKPOINT_TOKENS", 6)
+    monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
+    cleanup = []
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: cleanup.append(device))
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: cleanup.append("empty_cache"))
+
+    def run(policy):
+        student, secondary = PlaceableStudent("cpu"), PlaceableStudent("cuda:1")
+        attempts = []
+
+        def accumulate(model, teacher, reference, prefixes, *, settings, locks, memory):
+            assert model.weight.grad is None
+            attempts.append((model is secondary, memory.adaptive, tuple(len(p.input_ids) for p in prefixes)))
+            losses = []
+            for prefix in prefixes:
+                for row in prefix.turns:
+                    multiplier = model.weight.new_tensor([1.0, len(row.prompt_token_ids) * 0.1])
+                    loss = (model.weight @ multiplier) * row.advantage / settings.total
+                    loss.backward()
+                    losses.append(loss.detach())
+            if memory.adaptive:
+                # A failed backward can have already written some of this call's gradients.
+                model.weight.grad.add_(model.weight.new_tensor([87, -13]))
+                raise oprd_update._ResidentReplayOOM("injected after a partial backward")
+            return torch.stack((sum(losses), torch.tensor(0.0), torch.tensor(0.0))), Counter(
+                resident_shard_oom_retries=memory.shard_ooms
+            )
+
+        monkeypatch.setattr(oprd_update, "accumulate_rows", accumulate)
+        optimizer = torch.optim.SGD(student.parameters(), lr=0.1)
+        steps = []
+        optimizer.register_step_post_hook(lambda *_: steps.append(1))
+        result = update_round(
+            student,
+            None,
+            None,
+            optimizer,
+            rows,
+            strength=0,
+            negative_scale=0,
+            replicas=[secondary],
+            replay_offload=policy,
+        )
+        assert steps == [1]
+        assert secondary.weight.grad is None
+        torch.testing.assert_close(secondary.weight.detach(), torch.tensor([0.25, -0.125]))
+        return student, result, Counter(attempts)
+
+    baseline, expected, baseline_attempts = run("host")
+    recovered, result, attempts = run("adaptive")
+    assert cleanup == [torch.device("cuda:1"), "empty_cache"]
+    assert baseline_attempts == Counter({(False, False, (4,)): 1, (True, False, (9, 8)): 1})
+    assert attempts == baseline_attempts + Counter({(True, True, (9, 8)): 1})
+    assert result["resident_shard_oom_retries"] == 1
+    assert result["loss"] == expected["loss"]
+    assert result["grad_norm"] == expected["grad_norm"]
+    torch.testing.assert_close(recovered.weight, baseline.weight, rtol=0, atol=0)
+    torch.testing.assert_close(recovered.weight.grad, baseline.weight.grad, rtol=0, atol=0)
+
+
+def test_resident_forward_oom_retries_with_host_before_accumulating_gradients(monkeypatch):
+    device = torch.device("cuda:1")
+    model = SimpleNamespace(
+        get_input_embeddings=lambda: SimpleNamespace(weight=SimpleNamespace(device=device)),
+    )
+    inputs = {"input_ids": torch.zeros((1, 10), dtype=torch.long)}
+    positions = torch.tensor([1])
+    expected = torch.tensor([[1.0, 0.0]])
+    events = []
+    host = False
+
+    @contextmanager
+    def offload():
+        nonlocal host
+        host = True
+        try:
+            yield
+        finally:
+            host = False
+
+    def active(student, actual_inputs, actual_positions, *, depth):
+        assert student is model and actual_inputs is inputs and actual_positions is positions and depth == 2
+        events.append("host-forward" if host else "resident-forward")
+        if not host:
+            raise torch.cuda.OutOfMemoryError("injected resident forward failure")
+        return expected
+
+    monkeypatch.setattr(oprd_update, "GPU_CHECKPOINT_TOKENS", 6)
+    monkeypatch.setattr(oprd_update, "can_keep_long_replay_on_gpu", lambda *args, **kwargs: True)
+    monkeypatch.setattr(oprd_update, "offload_replay_checkpoints", offload)
+    monkeypatch.setattr(oprd_update, "active_hidden", active)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("empty_cache"))
+    memory = oprd_update.ReplayMemory(adaptive=True)
+    for _ in range(2):
+        hidden, resident = oprd_update._student_hidden(model, inputs, positions, 2, 128, memory)
+        assert hidden is expected and not resident
+    assert events == ["resident-forward", "empty_cache", "host-forward", "host-forward"]
+    assert memory.resident == 0 and memory.offloaded == 2 and memory.forward_ooms == 1
