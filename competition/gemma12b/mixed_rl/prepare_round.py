@@ -17,6 +17,24 @@ class FixtureUnscorable(RuntimeError):
     """Native control evidence makes this specific issue ineligible in the current round."""
 
 
+def reverted_gold_file(folder, pin, node):
+    """Identify a required inline test whose file was restored after applying the gold patch."""
+    file, separator, _ = node.partition("::")
+    if not separator:
+        return None
+    try:
+        gold = (folder / "positive.diff").read_bytes()
+        log = (folder / "logs-positive/run_instance.log").read_text()
+    except FileNotFoundError:
+        return None
+    if digest(gold) != pin["positive_diff_sha256"] or f"+++ b/{file}".encode() not in gold.splitlines():
+        return None
+    marker = " - INFO - Reverted changes to test files in container: "
+    if any(marker in line and file in line.split(marker, 1)[1].split() for line in log.splitlines()):
+        return file
+    return None
+
+
 def control_disposition(task, *, fresh_since=None):
     """Only attribute a failure to a fixture when the source, image and control patch match."""
     from competition.gemma12b.mixed_rl import software_gym, software_reward
@@ -47,15 +65,25 @@ def control_disposition(task, *, fresh_since=None):
                 native.get("resolved") is False
                 and native.get("patch_exists")
                 and gate.get("spec_sha256") == pin["gate_spec_sha256"]
-                and gate.get("exitstatus") == 0
-                and gate.get("fallback_reason") == "required_collection_incomplete_or_ambiguous"
             ):
-                required_missing = set(native["tests_status"]["FAIL_TO_PASS"]["failure"]) & set(row["FAIL_TO_PASS"])
-                if required_missing:
+                failures = native.get("tests_status", {}).get("FAIL_TO_PASS", {}).get("failure", [])
+                required_missing = set(failures) & set(row["FAIL_TO_PASS"])
+                if (
+                    required_missing
+                    and gate.get("exitstatus") == 0
+                    and gate.get("fallback_reason") == "required_collection_incomplete_or_ambiguous"
+                ):
                     return (
                         f"{iid} gold control passed pytest but the native grader missed "
                         f"{len(required_missing)} required F2P IDs"
                     )
+                node = gate.get("first_failure")
+                if (
+                    gate.get("decision") == "required_failure"
+                    and node in required_missing
+                    and (file := reverted_gold_file(folder, pin, node))
+                ):
+                    return f"{iid} native grader restored {file} after applying the gold patch"
         if fresh_since is not None and path.stat().st_mtime_ns >= fresh_since and record.get("status") == "timeout":
             deadline = record.get("deadline", "source_test")
             return f"{iid} {label} control exceeded its {deadline} deadline ({record['source_timeout']} s)"

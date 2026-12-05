@@ -127,3 +127,37 @@ def test_observer_reads_unittest_exception_after_pytest_builds_report():
     with pytest.raises(StopIteration):
         next(hook)
     assert observer.local_errors == {node.nodeid: "builtins.AttributeError"}
+
+
+def test_exclude_control_when_native_harness_reverts_gold_edit(tmp_path, monkeypatch):
+    file, node = "src/inline.py", "src/inline.py::test_feature"
+    gold = f"--- a/{file}\n+++ b/{file}\n".encode()
+    pin = {"dataset_revision": "release", "positive_diff_sha256": rewards.digest(gold), "gate_spec_sha256": "spec"}
+    monkeypatch.setattr(rewards, "native_inputs", lambda _: ({"FAIL_TO_PASS": [node]}, pin))
+    monkeypatch.setattr(rewards, "asset_dir", lambda _: tmp_path)
+    (tmp_path / "positive.diff").write_bytes(gold)
+    folder = tmp_path / "logs-positive"
+    folder.mkdir()
+    (folder / "native-receipt.json").write_text(
+        json.dumps(
+            {
+                "binding": pin,
+                "patch_sha256": pin["positive_diff_sha256"],
+                "status": "completed",
+                "gate": {"spec_sha256": "spec", "decision": "required_failure", "first_failure": node},
+                "native": {
+                    "resolved": False,
+                    "patch_exists": True,
+                    "tests_status": {"FAIL_TO_PASS": {"failure": [node]}},
+                },
+            }
+        )
+    )
+    task = {"source": "swe_smith", "id": "issue", "env": {"dataset_revision": "release"}}
+    log = folder / "run_instance.log"
+    log.write_text("timestamp - INFO - Reverted changes to test files in container: tests/test_other.py\n")
+    assert control_disposition(task) is None
+    log.write_text(f"timestamp - INFO - Reverted changes to test files in container: {file}\n")
+    assert control_disposition(task) == f"issue native grader restored {file} after applying the gold patch"
+    (tmp_path / "positive.diff").write_bytes(b"changed patch")
+    assert control_disposition(task) is None

@@ -152,6 +152,8 @@ The scheduler can reassign an unused rollout GPU to an outstanding depth after i
 
 A 49,152-token depth-three replay probe on a secondary B200 took 20.29 seconds with resident checkpoints and 32.64 seconds with host offload. Both trials reported the same replay loss and clipping count. Resident replay reserved 147.65 GiB at peak. The adaptive policy keeps a call resident only within the measured length and available-memory limits. This probe measures student replay and excludes rollout, grading, optimizer, and checkpoint time.
 
+During the first SWE preparation, the pinned Patsy fixture's runner applied the gold patch and then restored `patsy/design_info.py`, which contains the required inline test. Both controls failed that test. Preparation recognizes this fixture failure when the reverted file matches the bound gold diff and the first required failure. It excludes the issue from the update without changing the native tests or assigning zero reward to the model.
+
 ```bash
 private_record/phase1/agent-envs/tau2-venv/bin/python -u -m competition.gemma12b.mixed_rl.online \
   --student-model e4b --reference-source student --guidance-direction reverse-kl \
