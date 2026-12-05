@@ -176,4 +176,4 @@ private_record/phase1/agent-envs/tau2-venv/bin/python -u -m competition.gemma12b
   --prefix-reuse all --replay-offload adaptive --until-update 75
 ```
 
-Logs and resumable training state are stored under `private_record/phase1/mixed-rl/inkling-e4b-oprd75/`.
+The participant stopped this experiment during the redrawn fourth rollout round. Three optimizer updates had completed. The scheduled restart was canceled and the remaining update-3 model and optimizer checkpoint was removed, freeing 47,870,888,256 bytes. The base model, episode receipts, and logs remain available. Logs and the completed update history for this retired run are stored under `private_record/phase1/mixed-rl/inkling-e4b-oprd75/`.
