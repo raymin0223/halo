@@ -2,11 +2,12 @@
 
 import copy
 import json
+import subprocess
 from types import SimpleNamespace
 
 import pytest
 
-from competition.gemma12b.mixed_rl import software_evidence
+from competition.gemma12b.mixed_rl import prepare_round, software_evidence
 from competition.gemma12b.mixed_rl import software_reward as rewards
 from competition.gemma12b.mixed_rl.prepare_round import control_disposition
 from competition.gemma12b.mixed_rl.software_pytest_evidence import RequiredFailures
@@ -161,3 +162,20 @@ def test_exclude_control_when_native_harness_reverts_gold_edit(tmp_path, monkeyp
     assert control_disposition(task) == f"issue native grader restored {file} after applying the gold patch"
     (tmp_path / "positive.diff").write_bytes(b"changed patch")
     assert control_disposition(task) is None
+
+
+def test_prepare_uses_native_controls_after_optional_snapshot_failure(monkeypatch):
+    attempts = []
+    monkeypatch.setattr(rewards, "is_ready", lambda _: "--controls" in attempts)
+    monkeypatch.setattr(rewards, "restore_verified_controls", lambda _: False)
+    monkeypatch.setattr(prepare_round, "control_disposition", lambda _: None)
+
+    def run(command, **_):
+        attempts.append(command[-1])
+        if command[-1] == "--warm-bounded":
+            raise subprocess.CalledProcessError(75, command)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    task = {"source": "swe_smith", "id": "issue"}
+    assert prepare_round._prepare(task) == "issue"
+    assert attempts == ["issue", "--warm-bounded", "--controls"]

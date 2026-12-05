@@ -46,7 +46,7 @@ def local_round(monkeypatch):
     def simulated_guest(uid, directory):
         yield f"socket-{uid}"
 
-    def support(task, student, customer, seed, *, logprobs_mode):
+    def support(task, student, customer, seed, *, logprobs_mode, customer_max_tokens=None):
         return sample(task, student, seed)
 
     prefix = "competition.gemma12b.mixed_rl."

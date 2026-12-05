@@ -118,3 +118,44 @@ def test_e4b_last_pass_writes_native_cache(serving, monkeypatch, passes):
     result = serving.LoopedGemma4E4BForConditionalGeneration.forward(model, torch.arange(3), torch.arange(3))
     assert used_slots[-1] == 0 and len(set(used_slots)) == passes
     torch.testing.assert_close(result, state + 1 + passes)
+
+
+def test_e4b_only_requires_k_norm_weights_for_kv_producers(serving, monkeypatch):
+    def initialize_stock(model, *, vllm_config, prefix):
+        nn.Module.__init__(model)
+        text = SimpleNamespace(
+            num_hidden_layers=42,
+            num_kv_shared_layers=18,
+            hidden_size_per_layer_input=256,
+            attention_bias=False,
+            attention_k_eq_v=False,
+            enable_moe_block=False,
+        )
+        model.config = SimpleNamespace(
+            text_config=text, loop_num_passes=1, loop_variant="inkling", loop_reader_layout="split_qkv"
+        )
+        model.language_model = nn.Module()
+        model.language_model.model = nn.Module()
+        decoder = model.language_model.model
+        decoder.fast_prefill_enabled = False
+        decoder.layers = nn.ModuleList()
+        for index in range(42):
+            layer = nn.Module()
+            layer.self_attn = nn.Module()
+            layer.self_attn.is_kv_shared_layer = index >= 24
+            layer.self_attn.k_norm = nn.RMSNorm(4)
+            decoder.layers.append(layer)
+
+    monkeypatch.setattr(serving.Gemma4ForConditionalGeneration, "__init__", initialize_stock)
+    monkeypatch.setattr(serving, "_install_core", lambda *args, **kwargs: None)
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1, tensor_parallel_size=1),
+        model_config=SimpleNamespace(override_generation_config={}),
+        quant_config=None,
+    )
+    net = serving.LoopedGemma4E4BForConditionalGeneration(vllm_config=config)
+    prefix = "language_model.model.layers."
+    name = ".self_attn.k_norm.weight"
+    assert set(dict(net.named_parameters())) == {f"{prefix}{i}{name}" for i in range(24)}
+    assert set(dict(net.named_buffers())) == {f"{prefix}{i}{name}" for i in range(24, 42)}
+    assert len(net.state_dict()) == 42

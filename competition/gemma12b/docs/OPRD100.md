@@ -154,6 +154,10 @@ A 49,152-token depth-three replay probe on a secondary B200 took 20.29 seconds w
 
 During the first SWE preparation, the pinned Patsy fixture's runner applied the gold patch and then restored `patsy/design_info.py`, which contains the required inline test. Both controls failed that test. Preparation recognizes this fixture failure when the reverted file matches the bound gold diff and the first required failure. It excludes the issue from the update without changing the native tests or assigning zero reward to the model.
 
+The first production update admitted seven mixed-reward groups, all at one pass. Four groups had uniform zero reward and five were invalid. Replay processed 172,987 sampled tokens in 123.65 seconds, with 276 student forwards for 437 sampled calls and no OOM retries. Collection took 1,293 seconds. A single support episode made two 32,768-token customer calls and drove the tail. From the second round, the E4B recipe caps each frozen customer call at 4,096 output tokens and treats a capped customer response as inconclusive. The student's cap remains 32,768. The first round's longest uncapped customer response was 3,790 tokens among 210 recorded turns.
+
+The vLLM adapter treats the skipped K-normalization scales in E4B's 18 shared-KV decoder layers as buffers. The suffix receives already normalized keys from its producer layers. The adapter accepts both the original conversion, which includes these unused scales, and the HF-saved optimizer checkpoint, which omits them.
+
 ```bash
 private_record/phase1/agent-envs/tau2-venv/bin/python -u -m competition.gemma12b.mixed_rl.online \
   --student-model e4b --reference-source student --guidance-direction reverse-kl \

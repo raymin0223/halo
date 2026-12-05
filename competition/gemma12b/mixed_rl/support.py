@@ -81,7 +81,7 @@ def start_support(row):
     return task, env
 
 
-def orchestrator(row, student, customer, seed):
+def orchestrator(row, student, customer, seed, *, customer_max_tokens=None):
     """Construct an unevaluated training episode using the frozen evaluation customer's instructions.
 
     Each model argument is (served_name, local OpenAI-compatible base_url).
@@ -96,7 +96,7 @@ def orchestrator(row, student, customer, seed):
     class ConfirmationUser(UserSimulator):
         def generate_next_message(self, message, state):
             response, state = super().generate_next_message(message, state)
-            check_customer_message(response, customer[0])
+            check_customer_message(response, customer[0], customer_max_tokens=customer_max_tokens)
             return response, state
 
         @property
@@ -126,7 +126,13 @@ def orchestrator(row, student, customer, seed):
         tools=env.get_user_tools() if env.user_tools else None,
         instructions=str(task.user_scenario),
         llm=f"openai/{customer[0]}",
-        llm_args={**shared, "api_base": customer[1], "temperature": 0, "extra_body": thinking},
+        llm_args={
+            **shared,
+            "api_base": customer[1],
+            "max_tokens": frozen.MAX_TOKENS if customer_max_tokens is None else customer_max_tokens,
+            "temperature": 0,
+            "extra_body": thinking,
+        },
     )
     return Orchestrator(
         domain=row["subdomain"],
@@ -142,7 +148,7 @@ def orchestrator(row, student, customer, seed):
     )
 
 
-def run_support(row, student, customer, seed, *, logprobs_mode):
+def run_support(row, student, customer, seed, *, logprobs_mode, customer_max_tokens=None):
     """Run the native support episode and capture only the student's actual vLLM responses.
 
     The student samples the full vocabulary and records the served policy probabilities.
@@ -153,7 +159,7 @@ def run_support(row, student, customer, seed, *, logprobs_mode):
 
     if logprobs_mode != "processed_logprobs":
         raise ValueError("Support rollout capture requires vLLM --logprobs-mode processed_logprobs")
-    episode = orchestrator(row, student, customer, seed)
+    episode = orchestrator(row, student, customer, seed, customer_max_tokens=customer_max_tokens)
     turns = []
 
     def capture(response):

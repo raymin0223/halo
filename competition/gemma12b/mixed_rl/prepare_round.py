@@ -139,7 +139,12 @@ def _prepare(task):
         command.append("--prepare")
     subprocess.run(command, check=True, cwd=ROOT, timeout=3600)
     worker = ["bash", str(Path(__file__).with_name("software_worker.sh")), "--instance", uid]
-    subprocess.run([*worker, "--warm-bounded"], check=True, cwd=ROOT, timeout=2100)
+    try:
+        subprocess.run([*worker, "--warm-bounded"], check=True, cwd=ROOT, timeout=2100)
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode != 75:
+            raise
+        print(f"Optional warm snapshot unavailable for {uid}. Running native controls.", flush=True)
     started = time.time_ns()
     try:
         subprocess.run([*worker, "--controls"], check=True, cwd=ROOT, timeout=2100)

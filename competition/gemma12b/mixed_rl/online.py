@@ -29,7 +29,9 @@ FIRST_PORT = 19380
 REPLICA_RETRY_SECONDS = 30
 
 
-def collect_one(folder, manifest, group, draw, task, student, customer, control=None, guest=None):
+def collect_one(
+    folder, manifest, group, draw, task, student, customer, control=None, guest=None, *, customer_max_tokens=None
+):
     from competition.gemma12b.mixed_rl.support import run_support
     from competition.gemma12b.mixed_rl.tool_rollout import run_tool_domain
 
@@ -43,7 +45,7 @@ def collect_one(folder, manifest, group, draw, task, student, customer, control=
         if {k: record[k] for k in identity} != identity:
             raise ValueError(f"Cached episode belongs to another rollout: {output}")
         return output
-    proof = support_limits.saved_limit(folder, manifest, group, draw)
+    proof = support_limits.saved_limit(folder, manifest, group, draw, customer_max_tokens=customer_max_tokens)
     if proof:
         raise support_limits.CustomerLengthLimit(proof)
     if control is not None:
@@ -54,7 +56,14 @@ def collect_one(folder, manifest, group, draw, task, student, customer, control=
 
         evidence = run_software(task, student, draw["seed"], attempt, guest=guest)
     elif task["domain"] == "support":
-        evidence = run_support(task, student, customer, draw["seed"], logprobs_mode="processed_logprobs")
+        evidence = run_support(
+            task,
+            student,
+            customer,
+            draw["seed"],
+            logprobs_mode="processed_logprobs",
+            customer_max_tokens=customer_max_tokens,
+        )
     else:
         evidence = run_tool_domain(task, student, draw["seed"], attempt)
     if not evidence["student_turns"] or any(t["served_model"] != student[0] for t in evidence["student_turns"]):
@@ -63,7 +72,7 @@ def collect_one(folder, manifest, group, draw, task, student, customer, control=
     return output
 
 
-def collect(folder, manifest, tasks, student, customer, controls, *, workers, spare=None):
+def collect(folder, manifest, tasks, student, customer, controls, *, workers, spare=None, customer_max_tokens=None):
     # Independent domain queues keep slow guest preparation out of the other three GPU workloads.
     from competition.gemma12b.mixed_rl.patches import grade_patches
     from competition.gemma12b.mixed_rl.software_rollout import IssueGuest
@@ -94,6 +103,7 @@ def collect(folder, manifest, tasks, student, customer, controls, *, workers, sp
                 customer,
                 controls.get(group["id"]),
                 guests.get(group["id"]),
+                customer_max_tokens=customer_max_tokens,
             )
 
         def warm_patch_cache(task, patches):
@@ -132,7 +142,9 @@ def collect(folder, manifest, tasks, student, customer, controls, *, workers, sp
                 draw = group["rollouts"][draw_index]
                 control = controls.get(group["id"])
                 cached = (folder / "episodes" / group["group"] / f"{draw['index']}.json").is_file()
-                cached = cached or bool(support_limits.saved_limit(folder, manifest, group, draw))
+                cached = cached or bool(
+                    support_limits.saved_limit(folder, manifest, group, draw, customer_max_tokens=customer_max_tokens)
+                )
                 if cached or control is None:
                     submit(group, draw, not cached)
                 elif control.done():
@@ -331,13 +343,15 @@ class RolloutSlot:
         return url
 
 
-def round_servers(stack, checkpoint, policy, folder, manifest):
+def round_servers(stack, checkpoint, policy, folder, manifest, *, customer_max_tokens=None):
     pending = Counter()
     need_customer = False
     for g in manifest["groups"]:
         for draw in g["rollouts"]:
             saved = folder / "episodes" / g["group"] / f"{draw['index']}.json"
-            if saved.exists() or support_limits.saved_limit(folder, manifest, g, draw):
+            if saved.exists() or support_limits.saved_limit(
+                folder, manifest, g, draw, customer_max_tokens=customer_max_tokens
+            ):
                 continue
             pending[g["loop_num_passes"]] += 1
             need_customer |= g["domain"] == "support"
@@ -376,6 +390,7 @@ def round_servers(stack, checkpoint, policy, folder, manifest):
                 print(f"GPU {gpu} server ready depth={depths[gpu]} {raw[gpu]}", flush=True)
     for gpu, exc in failed.items():
         if not any(depths[live] == depths[gpu] for live in raw):
+            print(f"GPU {gpu} required rollout server failed at depth={depths[gpu]}: {exc!r}", flush=True)
             raise exc
         print(f"GPU {gpu} optional rollout replica unavailable: {exc!r}", flush=True)
 
@@ -440,6 +455,7 @@ def train(
     )
     run_dir, recipe = oprd100.run_settings(run_dir, reference_source, guidance_direction, student_model=student_model)
     initial = oprd100.student_checkpoint(student_model)
+    customer_max_tokens = support_limits.E4B_CUSTOMER_MAX_TOKENS if student_model == "e4b" else None
     runtime, env = training_env()
     release, tasks = None, {}
     while True:
@@ -460,7 +476,9 @@ def train(
                     for g in manifest["groups"]
                     if g["domain"] == "software"
                 }
-                students, customer, spare = round_servers(stack, checkpoint, manifest["policy"], folder, manifest)
+                students, customer, spare = round_servers(
+                    stack, checkpoint, manifest["policy"], folder, manifest, customer_max_tokens=customer_max_tokens
+                )
                 collect(
                     folder,
                     manifest,
@@ -470,6 +488,7 @@ def train(
                     controls,
                     workers={"software": 8, "support": 16, "app": 16, "research": 16},
                     spare=spare,
+                    customer_max_tokens=customer_max_tokens,
                 )
         if not (folder / "graded.json").exists():
             subprocess.run(

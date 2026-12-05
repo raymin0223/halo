@@ -1,9 +1,14 @@
 """CPU-only controls with actual AReaL databases, tool execution and transcript replay."""
 
+import json
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from tau2.data_model.message import AssistantMessage, ToolCall, UserMessage
 
+from competition.gemma12b.agents.support import MAX_TOKENS
+from competition.gemma12b.mixed_rl import support_limits
 from competition.gemma12b.mixed_rl.pool import BASE, lines
 from competition.gemma12b.mixed_rl.support import grade, orchestrator, start_support
 
@@ -26,11 +31,14 @@ class SupportControls(unittest.TestCase):
     def test_actor_samples_from_the_full_vocabulary(self):
         row = next(iter(lines(BASE / "support/tasks.jsonl")))
         url = "http://localhost:8000/v1"
-        episode = orchestrator(row, ("policy", url), ("customer", url), seed=42)
-        actor = episode.agent.llm_args
-        self.assertEqual((actor["temperature"], actor["top_p"], actor["extra_body"]["top_k"]), (1.0, 1.0, -1))
-        self.assertTrue(actor["extra_body"]["chat_template_kwargs"]["enable_thinking"])
-        self.assertEqual(episode.user.llm_args["temperature"], 0)
+        for customer_cap in (None, support_limits.E4B_CUSTOMER_MAX_TOKENS):
+            episode = orchestrator(row, ("policy", url), ("customer", url), seed=42, customer_max_tokens=customer_cap)
+            actor = episode.agent.llm_args
+            self.assertEqual((actor["temperature"], actor["top_p"], actor["extra_body"]["top_k"]), (1.0, 1.0, -1))
+            self.assertTrue(actor["extra_body"]["chat_template_kwargs"]["enable_thinking"])
+            self.assertEqual(actor["max_tokens"], MAX_TOKENS)
+            self.assertEqual(episode.user.llm_args["temperature"], 0)
+            self.assertEqual(episode.user.llm_args["max_tokens"], customer_cap or MAX_TOKENS)
 
     def test_replay(self):
         rows = list(lines(BASE / "support/tasks.jsonl"))
@@ -52,3 +60,62 @@ class SupportControls(unittest.TestCase):
         row = next(r for r in rows if r["subdomain"] == "telecom" and "ACTION" not in r["private"]["basis"])
         task, _ = start_support(row)
         self.assertEqual(grade(row, simulation(task, [])), 0)
+
+    def test_customer_limit_reuse_binds_policy_seed_and_cap(self):
+        manifest = {"policy": "policy", "release": "release", "step": 1}
+        group = {"domain": "support", "group": "support-1", "id": "task", "loop_num_passes": 1}
+        draw = {"index": 0, "seed": 12}
+        capped = support_limits.E4B_CUSTOMER_MAX_TOKENS
+        with TemporaryDirectory() as root:
+            folder = Path(root)
+            path = folder / "episode-errors" / group["group"] / "0.json"
+            path.parent.mkdir(parents=True)
+            for cap in (None, capped):
+                message = UserMessage(
+                    role="user",
+                    content="truncated response" if cap else None,
+                    raw_data={"finish_reason": "length"},
+                    usage={"prompt_tokens": 500, "completion_tokens": cap or MAX_TOKENS},
+                )
+                if cap:
+                    support_limits.check_customer_message(message, "gemma-base")
+                with self.assertRaises(support_limits.CustomerLengthLimit) as failure:
+                    support_limits.check_customer_message(message, "gemma-base", customer_max_tokens=cap)
+                proof = failure.exception.proof
+                self.assertEqual(proof["has_text"], cap is not None)
+                path.write_text(
+                    json.dumps(
+                        {
+                            **manifest,
+                            **group,
+                            **draw,
+                            "inconclusive_reason": support_limits.REASON,
+                            "customer_limit": proof,
+                        }
+                    )
+                )
+                self.assertEqual(
+                    support_limits.saved_limit(folder, manifest, group, draw, customer_max_tokens=cap), proof
+                )
+                self.assertIsNone(
+                    support_limits.saved_limit(
+                        folder, manifest, group, draw, customer_max_tokens=capped if cap is None else None
+                    )
+                )
+                self.assertIsNone(
+                    support_limits.saved_limit(folder, manifest, group, {**draw, "seed": 13}, customer_max_tokens=cap)
+                )
+
+    def test_customer_limit_catches_parsed_tool_call_at_cap(self):
+        cap = support_limits.E4B_CUSTOMER_MAX_TOKENS
+        message = UserMessage(
+            role="user",
+            tool_calls=[ToolCall(id="tool", name="inspect", requestor="user", arguments={})],
+            raw_data={"finish_reason": "tool_calls"},
+            usage={"prompt_tokens": 100, "completion_tokens": cap - 1},
+        )
+        support_limits.check_customer_message(message, "gemma-base", customer_max_tokens=cap)
+        message.usage["completion_tokens"] = cap
+        with self.assertRaises(support_limits.CustomerLengthLimit) as failure:
+            support_limits.check_customer_message(message, "gemma-base", customer_max_tokens=cap)
+        self.assertTrue(failure.exception.proof["has_tool_calls"])

@@ -209,6 +209,15 @@ class LoopedGemma4E4BForConditionalGeneration(Gemma4ForConditionalGeneration):
             raise ValueError("Expected a dense E4B Inkling model with split QKV, 1–3 passes, and single-GPU replicas.")
         if vllm_config.model_config.override_generation_config.get("suppress_tokens") == []:
             self._suppress_token_ids = []
+        for layer in self.language_model.model.layers:
+            if layer.self_attn.is_kv_shared_layer:
+                # The suffix reuses the producer's normalized K. Native vLLM
+                # still allocates this unused scale, while HF saves omit it.
+                # Keep it loadable from original E4B artifacts as a buffer.
+                norm = layer.self_attn.k_norm
+                scale = norm.weight.detach()
+                del norm.weight
+                norm.register_buffer("weight", scale)
         _install_core(self, vllm_config, "split_qkv", core_end=24)
         logger.info(
             "Looped Gemma: %d passes, 42 physical layers, %d independent KV slots. Variant: %s. Reader layout: split_qkv.",
