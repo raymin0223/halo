@@ -3,11 +3,12 @@
 import copy
 import json
 import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from competition.gemma12b.mixed_rl import prepare_round, software_evidence
+from competition.gemma12b.mixed_rl import prepare_round, software_evidence, software_pytest_evidence
 from competition.gemma12b.mixed_rl import software_reward as rewards
 from competition.gemma12b.mixed_rl.prepare_round import control_disposition
 from competition.gemma12b.mixed_rl.software_pytest_evidence import RequiredFailures
@@ -87,6 +88,47 @@ def test_observer_excludes_chained_infrastructure_errors():
     list(observer.pytest_runtest_makereport(node, call))
     assert not observer.local_errors
     assert observer.exceptions[node.nodeid] == "ValidationFailure"
+
+
+def test_collection_observer_works_with_python38_path_and_exception_apis(tmp_path, monkeypatch):
+    class LegacyPath:
+        def __init__(self, path):
+            self.path = Path(path)
+
+        def __fspath__(self):
+            return str(self.path)
+
+        def __getattr__(self, name):
+            if name == "is_relative_to":
+                raise AttributeError(name)
+            return getattr(self.path, name)
+
+    monkeypatch.setattr(software_pytest_evidence, "Path", LegacyPath)
+    root = tmp_path / "checkout"
+    root.mkdir()
+    node = SimpleNamespace(config=SimpleNamespace(rootpath=root), nodeid="tests/test_required.py")
+    observer = RequiredFailures(set(), "manifest")
+    report = pytest.CollectReport(node.nodeid, "failed", "failed collection", [])
+    body = b"if :\n"
+    for path in (tmp_path / "outside.py", root / "source.py"):
+        path.write_bytes(body)
+        exc = SyntaxError("invalid syntax", (str(path), 1, 4, body.decode()))
+        observer.pytest_exception_interact(node, SimpleNamespace(excinfo=SimpleNamespace(value=exc)), report)
+        if path.parent == tmp_path:
+            assert not observer.syntax_faults
+    assert observer.syntax_faults[node.nodeid] == {
+        "source": "source.py",
+        "blob": software_pytest_evidence.git_blob(body),
+        "kind": "SyntaxError",
+        "line": 1,
+        "reason": "invalid syntax",
+    }
+
+    class LegacyAttributeError(Exception):
+        pass
+
+    monkeypatch.setattr(software_pytest_evidence, "AttributeError", LegacyAttributeError, raising=False)
+    assert software_pytest_evidence.missing_module_attribute(node, LegacyAttributeError("missing")) is None
 
 
 def test_exclude_only_bound_successful_pytest_with_missing_gold_nodes(tmp_path, monkeypatch):

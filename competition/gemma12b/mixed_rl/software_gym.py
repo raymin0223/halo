@@ -15,7 +15,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from unittest.mock import patch
 
-from competition.gemma12b.mixed_rl import software_evidence
+from competition.gemma12b.mixed_rl import software_evidence, software_syntax
 from competition.gemma12b.mixed_rl.software_reward import FIXTURE, ROOT, digest
 
 POOL = ROOT / "private_record/phase1/mixed-rl/software"
@@ -185,6 +185,37 @@ def reuse_pandas_extensions(commands, row, model_patch):
     return [s.replace(install, f"{{ {probe} || {{ {install}; }}; }}") for s in commands]
 
 
+def verified_collection_syntax(observed, spec_hash, required_failures, patch_text):
+    """Recognize a bound official-test collection failure in a candidate's changed Python file."""
+    errors = observed.get("collection_syntax_errors", {})
+    if (
+        observed.get("spec_sha256") != spec_hash
+        or observed.get("plugin_sha256") not in software_evidence.SYNTAX_PLUGIN_HASHES
+        or observed.get("exitstatus") != 2
+        or not errors
+        or not any(node.split("::", 1)[0] in errors for node in required_failures)
+    ):
+        return False
+    detail = next(iter(errors.values()))
+    source, blob = detail.get("source", ""), detail.get("blob", "")
+    if (
+        any(error != detail for error in errors.values())
+        or detail.get("kind") not in {"SyntaxError", "IndentationError"}
+        or not re.fullmatch(software_syntax.PYTHON_PATH, source)
+        or not re.fullmatch(r"[a-f0-9]{40}", blob)
+    ):
+        return False
+    # The native report proves application; the trusted observer hashes the file it read.
+    # Bind that postimage to a regular, changed Python file in the full-index model diff.
+    path = re.escape(source)
+    edit = re.search(
+        rf"^diff --git a/{path} b/{path}\nindex ([a-f0-9]{{40}})\.\.{blob} 100644\n--- a/{path}\n\+\+\+ b/{path}\n",
+        patch_text,
+        re.MULTILINE,
+    )
+    return edit is not None and edit[1] != blob
+
+
 def verdict(task, evidence):
     row, pin = source(task["id"])
     report = evidence["report"]
@@ -220,10 +251,14 @@ def verdict(task, evidence):
     ):
         # The required test catches mypy's fatal internal assertion as SystemExit.
         failed.add(MYPY_TYPEDDICT_NODE)
-    if native["resolved"] is False and any(
-        failed.intersection(native["tests_status"][g]["failure"], tests(row, g)) for g in groups
-    ):
-        return 0.0
+    if native["resolved"] is False:
+        required_failures = set().union(
+            *(set(tests(row, g)).intersection(native["tests_status"][g]["failure"]) for g in groups)
+        )
+        if failed & required_failures or verified_collection_syntax(
+            observed, spec_hash, required_failures, evidence["patch"]
+        ):
+            return 0.0
     raise ValueError("No confirmed required assertion failure or complete native pass")
 
 

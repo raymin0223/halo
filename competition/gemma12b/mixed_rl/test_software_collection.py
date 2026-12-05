@@ -17,13 +17,14 @@ def observe(tmp_path, *, required="test_a::test_bug", flags=(), exitstatus=2):
         "observer.Path = lambda p: Path('observer.json') if p == '/tmp/halo-swe-actual-exceptions.json' else Path(p)\n"
     )
     (tmp_path / "spec.json").write_text(json.dumps({"fail_to_pass": [required], "pass_to_pass": []}))
+    (tmp_path / "pytest.ini").write_text("[pytest]\n")
     result = subprocess.run(
         [
             sys.executable,
             "-m",
             "pytest",
             "-c",
-            "/dev/null",
+            "pytest.ini",
             "--rootdir=.",
             "-p",
             "no:cacheprovider",
@@ -54,6 +55,11 @@ def observe(tmp_path, *, required="test_a::test_bug", flags=(), exitstatus=2):
     [
         (b"import sys\nclass Broken(sys.missing_type):\n    pass\n", "collection_attribute_errors"),
         (b"unused = list(None)\n", "collection_new_test_type_errors"),
+        (b"from trio._deprecate import retired\nretired()\n", "collection_new_test_trio_warnings"),
+        (
+            b"import trio\nfrom trio._deprecate import retired\nretired()\n",
+            "collection_new_test_trio_warnings",
+        ),
     ],
 )
 def test_native_new_test_collection_error(tmp_path, monkeypatch, body, field):
@@ -80,6 +86,20 @@ def test_native_new_test_collection_error(tmp_path, monkeypatch, body, field):
             .strip()
         )
     monkeypatch.setattr(software_reward, "asset_dir", lambda _: tmp_path)
+    if field == "collection_new_test_trio_warnings":
+        package = tmp_path / "trio"
+        package.mkdir()
+        if body.startswith(b"import trio"):
+            package.joinpath("__init__.py").write_text(
+                "from ._deprecate import TrioDeprecationWarning\nTrioDeprecationWarning.__module__ = __name__\n"
+            )
+        else:
+            package.joinpath("__init__.py").touch()
+        package.joinpath("_deprecate.py").write_text(
+            "import warnings\n"
+            "class TrioDeprecationWarning(FutureWarning): pass\n"
+            "def retired(): warnings.warn('retired API', TrioDeprecationWarning)\n"
+        )
     (tmp_path / "test_new.py").write_bytes(body)
     (tmp_path / "test_ok.py").write_text("def test_original(): pass\n")
     patch = subprocess.run(
@@ -88,7 +108,7 @@ def test_native_new_test_collection_error(tmp_path, monkeypatch, body, field):
         capture_output=True,
         check=False,
     ).stdout.decode()
-    actual = observe(tmp_path)
+    actual = observe(tmp_path, flags=("-W", "error"))
     blob = hashlib.sha1(f"blob {len(body)}\0".encode() + body).hexdigest()
     assert actual[field] == {"test_new.py": blob}
     actual["plugin_sha256"] = software_reward.digest(software_evidence.PLUGIN.read_bytes())
@@ -105,9 +125,9 @@ def test_native_new_test_collection_error(tmp_path, monkeypatch, body, field):
     with monkeypatch.context() as change:
         change.setitem(evidence["report"]["binding"], "base_commit", existing_tree)
         assert not software_reward.candidate_collection_failure("issue", evidence)
-    for field, wrong in (("plugin_sha256", "untrusted"), ("exitstatus", 1), ("spec_sha256", "other")):
+    for key, wrong in (("plugin_sha256", "untrusted"), ("exitstatus", 1), ("spec_sha256", "other")):
         with monkeypatch.context() as change:
-            change.setitem(actual, field, wrong)
+            change.setitem(actual, key, wrong)
             assert not software_reward.candidate_collection_failure("issue", evidence)
     with monkeypatch.context() as change:
         change.setitem(evidence, "patch", patch.replace(blob, "f" * 40))

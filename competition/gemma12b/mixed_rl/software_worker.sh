@@ -21,7 +21,7 @@ run_native() (
     cd "$cwd"
     env -i PATH="$fixture/bin:/usr/local/bin:/usr/bin:/bin" LC_ALL=C.UTF-8 USER=osi_lab \
         PYTHONPATH="$root:$fixture/SWE-smith-9b74ac08118a85c39c356802f7961893af73e07f" PYTHONDONTWRITEBYTECODE=1 \
-        SMITH_TRAIN_PYTHON="$py" DOCKER_HOST="unix://$socket" \
+        SMITH_TRAIN_PYTHON="$py" DOCKER_HOST="unix://$socket" HALO_SWE_PATCH_WORKERS="${HALO_SWE_PATCH_WORKERS:-2}" \
         "$py" -m "competition.gemma12b.mixed_rl.$module" "$@"
 )
 if [[ ${1:-} == --reuse-guest ]]; then
@@ -119,7 +119,7 @@ export QEMU_MODULE_DIR="$q/usr/lib/x86_64-linux-gnu/qemu"
 export LD_LIBRARY_PATH="$q/usr/lib/x86_64-linux-gnu"
 "$q/usr/bin/qemu-img" create -q -f qcow2 -F qcow2 -b "$backing" "$work/guest.qcow2"
 "$q/usr/bin/qemu-system-x86_64" -name "halo-mixed-$slot" -machine q35 -accel tcg,thread=multi \
-    -cpu max -smp 4 -m 8G -nodefaults -display none -monitor none -daemonize -pidfile "$work/qemu.pid" \
+    -cpu max -smp 4 -m 12G -nodefaults -display none -monitor none -daemonize -pidfile "$work/qemu.pid" \
     -L "$q/usr/share/qemu" -bios "$q/usr/share/seabios/bios-256k.bin" -serial "file:$work/serial.log" \
     -drive "if=none,id=guest,file=$work/guest.qcow2,format=qcow2" -device virtio-blk-pci,drive=guest,bootindex=1 \
     -drive "if=none,id=seed,file=$vm/cloud-seed.iso,readonly=on,format=raw" -device virtio-blk-pci,drive=seed \

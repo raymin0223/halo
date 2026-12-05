@@ -7,6 +7,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import traceback
 from pathlib import Path
 from types import ModuleType
@@ -51,19 +52,31 @@ def missing_local_import(node, exc):
         return None
 
 
+def path_inside(path, root):
+    # The plugin also runs inside upstream Python 3.8 test images.
+    try:
+        return path.relative_to(root)
+    except ValueError:
+        return None
+
+
 def missing_module_attribute(node, exc):
-    if type(exc) is not AttributeError or type(exc.obj) is not ModuleType or not isinstance(exc.name, str):
+    if type(exc) is not AttributeError:
+        return None
+    obj, name = getattr(exc, "obj", None), getattr(exc, "name", None)
+    if type(obj) is not ModuleType or not isinstance(name, str):
         return None
     root = Path(node.config.rootpath)
-    location = vars(exc.obj).get("__file__")
+    location = vars(obj).get("__file__")
     if not isinstance(location, str):
         return None
     path = Path(location)
-    if not path.is_relative_to(root) or path.suffix != ".py" or not path.is_file() or path.is_symlink():
+    relative = path_inside(path, root)
+    if relative is None or path.suffix != ".py" or not path.is_file() or path.is_symlink():
         return None
     if path.stat().st_size > 2 * 1024**2:
         return None
-    return {"source": str(path.relative_to(root)), "symbol": exc.name, "blob": git_blob(path.read_bytes())}
+    return {"source": str(relative), "symbol": name, "blob": git_blob(path.read_bytes())}
 
 
 class RequiredFailures:
@@ -78,6 +91,7 @@ class RequiredFailures:
         self.syntax_faults = {}
         self.module_attribute_faults = {}
         self.new_test_type_errors = {}
+        self.new_test_trio_warnings = {}
         self.output_mismatches = {}
 
     @pytest.hookimpl(hookwrapper=True)
@@ -110,14 +124,15 @@ class RequiredFailures:
         cause = exc.__cause__ if isinstance(exc, pytest.Collector.CollectError) else exc
         if type(cause) in (SyntaxError, IndentationError) and isinstance(cause.filename, str):
             source, root = Path(cause.filename), Path(node.config.rootpath)
+            relative = path_inside(source, root)
             if (
-                source.is_relative_to(root)
+                relative is not None
                 and source.is_file()
                 and not source.is_symlink()
                 and source.stat().st_size <= 2 * 1024**2
             ):
                 self.syntax_faults[node.nodeid] = {
-                    "source": str(source.relative_to(root)),
+                    "source": str(relative),
                     "blob": git_blob(source.read_bytes()),
                     "kind": type(cause).__name__,
                     "line": cause.lineno,
@@ -132,16 +147,34 @@ class RequiredFailures:
         if attribute:
             self.module_attribute_faults[node.nodeid] = attribute
             return
-        if type(exc) not in (AttributeError, TypeError):
+        exception_type = type(exc)
+        exception_module = sys.modules.get(exception_type.__module__)
+        # Trio re-exports this warning publicly and rewrites the qualified module name.
+        trio_warning = (
+            isinstance(exc, FutureWarning)
+            and exception_type.__module__ in {"trio", "trio._deprecate", "src.trio._deprecate"}
+            and exception_module is not None
+            and vars(exception_module).get("TrioDeprecationWarning") is exception_type
+        )
+        if not trio_warning and type(exc) not in (AttributeError, TypeError):
             return
         # Tie a module-level failure directly to the exact file pytest tried to collect.
         path = Path(node.path)
-        if path.is_symlink() or not path.is_file() or Path(call.excinfo.traceback[-1].path) != path:
+        if path.is_symlink() or not path.is_file():
+            return
+        if trio_warning:
+            # A warning promoted to an exception ends in Trio; pytest was importing the test above it.
+            frames = traceback.extract_tb(exc.__traceback__)
+            if not any(frame.filename == str(path) and frame.name == "<module>" for frame in frames):
+                return
+        elif Path(call.excinfo.traceback[-1].path) != path:
             return
         if path.stat().st_size > 1024 * 1024:
             return
         data = path.read_bytes()
-        if type(exc) is AttributeError:
+        if trio_warning:
+            self.new_test_trio_warnings[node.nodeid] = git_blob(data)
+        elif type(exc) is AttributeError:
             self.collection_faults[node.nodeid] = git_blob(data)
         else:
             self.new_test_type_errors[node.nodeid] = git_blob(data)
@@ -170,6 +203,8 @@ class RequiredFailures:
             body["collection_missing_module_attributes"] = self.module_attribute_faults
         if self.new_test_type_errors and len(self.new_test_type_errors) == session.testsfailed:
             body["collection_new_test_type_errors"] = self.new_test_type_errors
+        if self.new_test_trio_warnings and len(self.new_test_trio_warnings) == session.testsfailed:
+            body["collection_new_test_trio_warnings"] = self.new_test_trio_warnings
         with Path("/tmp/halo-swe-actual-exceptions.json").open("x") as receipt:
             json.dump(body, receipt)
 

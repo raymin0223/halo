@@ -5,41 +5,47 @@ import json
 import os
 import subprocess
 import sys
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 
-def run_local(iid, jobs):
-    by_patch = {}
-    failed = []
+def run_patch_group(iid, jobs):
+    module = "software_gym" if iid.rsplit("-", 1)[-1].isdigit() and "." not in iid else "software_native"
+    command = [sys.executable, "-m", f"competition.gemma12b.mixed_rl.{module}", "--instance", iid]
+    successful = None
+    failed = False
     for patch, receipt in jobs:
-        raw = patch.read_bytes()
-        if raw in by_patch:
+        if successful is not None:
             tmp = receipt.with_suffix(receipt.suffix + ".tmp")
-            tmp.write_bytes(by_patch[raw].read_bytes())
+            tmp.write_bytes(successful.read_bytes())
             tmp.replace(receipt)
             continue
-        module = (
-            "software_gym"
-            if iid.rsplit("-", 1)[-1].isdigit() and "." not in iid
-            else "software_native"
-        )
-        cmd = [
-            sys.executable,
-            "-m",
-            "competition.gemma12b.mixed_rl." + module,
-            "--instance",
-            iid,
-            str(patch),
-            str(receipt),
-        ]
-        result = subprocess.run(cmd)
+        # The native harness writes to cwd, so simultaneous tests must not share it.
+        with TemporaryDirectory(prefix="patch-", dir=Path.cwd()) as scratch:
+            result = subprocess.run([*command, str(patch), str(receipt)], cwd=scratch)
         if result.returncode == 0:
-            by_patch[raw] = receipt
+            successful = receipt
         else:
-            failed.append(str(patch))
-    return bool(failed)
+            failed = True
+    return failed
+
+
+def run_local(iid, jobs):
+    by_patch = defaultdict(list)
+    for patch, receipt in jobs:
+        by_patch[patch.read_bytes()].append((patch, receipt))
+    workers = int(os.environ.get("HALO_SWE_PATCH_WORKERS", "2"))
+    if workers not in (1, 2):
+        raise ValueError("HALO_SWE_PATCH_WORKERS must be 1 or 2 for the four-vCPU guest")
+    if workers == 1 or len(by_patch) <= 1:
+        results = [run_patch_group(iid, group) for group in by_patch.values()]
+    else:
+        with ThreadPoolExecutor(workers) as pool:
+            pending = [pool.submit(run_patch_group, iid, group) for group in by_patch.values()]
+            results = [task.result() for task in pending]
+    return any(results)
 
 
 def run_extra(iid, jobs):

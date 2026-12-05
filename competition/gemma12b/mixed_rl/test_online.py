@@ -11,7 +11,7 @@ from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Condition, Event, Thread, Timer
+from threading import Barrier, Condition, Event, Thread, Timer
 from types import SimpleNamespace
 
 import httpx
@@ -301,6 +301,31 @@ def test_patch_batch_borrows_one_guest_and_falls_back_when_busy(tmp_path, monkey
     assert software_batch.grade_batch("issue", jobs, True) == 0
     assert ("extra", ["1", "3"]) in calls and ("warm", ["0", "2", "4"]) in calls
     assert (("warm", ["1", "3"]) in calls) == (spare_status == 75)
+
+
+def test_native_patch_batch_runs_two_isolated_graders_and_reuses_duplicates(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("HALO_SWE_PATCH_WORKERS", raising=False)
+    barrier = Barrier(2)
+    jobs = []
+    for i, text in enumerate(("first", "second", "first")):
+        patch = tmp_path / f"{i}.diff"
+        patch.write_text(text)
+        jobs.append((patch, tmp_path / f"{i}.json"))
+    observed = []
+
+    def run(command, *, cwd):
+        path, receipt = map(Path, command[-2:])
+        observed.append((path, Path(cwd)))
+        barrier.wait(timeout=5)
+        receipt.write_text(path.read_text())
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(software_batch.subprocess, "run", run)
+    assert not software_batch.run_local("issue", jobs)
+    assert {path for path, _ in observed} == {jobs[0][0], jobs[1][0]}
+    assert len({cwd for _, cwd in observed}) == 2
+    assert [receipt.read_text() for _, receipt in jobs] == ["first", "second", "first"]
 
 
 def test_socket_handoff_checks_issue_and_runs_the_native_batch_in_a_clean_cwd(tmp_path):

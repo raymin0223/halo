@@ -95,3 +95,56 @@ def test_mypy_system_exit_bound_to_fixture_and_native_observer(monkeypatch):
     row["base_commit"] = "8" * 40
     with pytest.raises(ValueError, match="No confirmed"):
         software_gym.verdict(task, evidence)
+
+
+def test_gym_syntax_failure_requires_changed_source_and_failed_official_collection(monkeypatch):
+    node = "tests/test_upstream.py::test_expected"
+    iid = "maintainer__package-1"
+    row = {"instance_id": iid, "FAIL_TO_PASS": [node], "PASS_TO_PASS": []}
+    pin = {"dataset_revision": "gym"}
+    task = {"id": iid, "source": "swe_gym", "env": {"dataset_revision": "gym"}}
+    monkeypatch.setattr(software_gym, "source", lambda _: (row, pin))
+    old, new = "a" * 40, "b" * 40
+    patch = (
+        f"diff --git a/src/example.py b/src/example.py\nindex {old}..{new} 100644\n"
+        "--- a/src/example.py\n+++ b/src/example.py\n@@ -1 +1 @@\n-x = 1\n+if :\n"
+    )
+    patch_hash = software_gym.digest(patch.encode())
+    observer = {
+        "spec_sha256": software_gym.digest(software_gym.gate_spec(row)),
+        "plugin_sha256": software_evidence.CURRENT_PLUGIN_SHA256,
+        "exitstatus": 2,
+        "call_failures": {},
+        "collection_syntax_errors": {
+            "tests/test_upstream.py": {"source": "src/example.py", "blob": new, "kind": "SyntaxError"},
+        },
+    }
+    report = {
+        "binding": pin,
+        "patch_sha256": patch_hash,
+        "status": "completed",
+        "native": {
+            "patch_successfully_applied": True,
+            "resolved": False,
+            "tests_status": {"FAIL_TO_PASS": {"failure": [node]}, "PASS_TO_PASS": {"failure": []}},
+        },
+        "assertion_failures": [],
+        "actual_failures": observer,
+    }
+    evidence = {"patch": patch, "patch_sha256": patch_hash, "report": report}
+    assert software_gym.verdict(task, evidence) == 0.0
+    for invalid in (
+        {**observer, "exitstatus": 3},
+        {**observer, "spec_sha256": "another fixture"},
+        {**observer, "plugin_sha256": "untrusted"},
+        {**observer, "collection_syntax_errors": {"test_extra.py": {"blob": new, "source": "src/example.py"}}},
+        {
+            **observer,
+            "collection_syntax_errors": {
+                "tests/test_upstream.py": {"blob": old, "source": "src/example.py", "kind": "SyntaxError"},
+            },
+        },
+    ):
+        bad = {**evidence, "report": {**report, "actual_failures": invalid}}
+        with pytest.raises(ValueError, match="No confirmed"):
+            software_gym.verdict(task, bad)

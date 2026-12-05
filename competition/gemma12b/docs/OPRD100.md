@@ -172,6 +172,14 @@ A separate audit of the first round recovered results for 15 of the 16 software 
 
 Second-round checks found a native mypy test that reports its internal assertion as `SystemExit: 2`. For that pinned issue the verifier now checks the exact assertion and required node. The empty control scored 0 and an isolated gold run scored 1. An AWM inventory endpoint also raised a SQLite integrity error on a model-requested write. The App worker now returns the native HTTP 500 response to the agent on such a failure so it can continue the episode.
 
+### SWE grading after the retired run
+
+The grader observes collection errors in Python 3.8 guests and recognizes a candidate syntax error in SWE-Gym when an official test cannot load the exact source postimage in the candidate diff. SWE-smith can also score a candidate-created scratch test that raises a Trio deprecation exception during collection. This requires a native exception witness and an exact added-file match against the pinned baseline. An ambiguous collection error or timeout still leaves the group unscored. A native CPU replay scored the two missing MONAI and three missing Trio patches as zero. With the existing valid receipts, each historical group has two successes and six failures.
+
+Each four-vCPU training guest now has 12 GiB of RAM and runs two distinct final-patch tests concurrently in isolated containers and working directories. A test container retains its two-CPU, four-GiB limit. The eight guest slots cap the configured guest CPUs at 32, which matches the current NHN container's CPU quota. This change increases batch concurrency. The deadline for an individual test suite stays at its configured value. Set `HALO_SWE_PATCH_WORKERS=1` for a serial comparison within one guest.
+
+One CPU benchmark used a fresh guest for each arm and graded the same six distinct sqlparse patches, including its reference patch. Elapsed time including guest startup was 261.92 seconds with one patch worker and 155.60 seconds with two, a 1.68× throughput increase for this batch. All six verdicts agreed. The replay receipts and timing summary are in `private_record/phase1/jobs/mixed-swe-archive-replay-591m9zrt/`.
+
 ```bash
 private_record/phase1/agent-envs/tau2-venv/bin/python -u -m competition.gemma12b.mixed_rl.online \
   --student-model e4b --reference-source student --guidance-direction reverse-kl \

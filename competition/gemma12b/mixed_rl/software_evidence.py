@@ -8,9 +8,15 @@ import tarfile
 from pathlib import Path
 
 PLUGIN = Path(__file__).with_name("software_pytest_evidence.py")
+CURRENT_PLUGIN_SHA256 = hashlib.sha256(PLUGIN.read_bytes()).hexdigest()
 LEGACY_PLUGIN_SHA256 = "c11fc1c8f7cc9771345facae724b9549d8b5e921786a3c479bc514a69a65aca2"
 MODULE_ATTRIBUTE_PLUGIN_SHA256 = "7b25fc9002a42e91d59e3563edb009879c4b403a784d3cc0873f7e56eb162916"
+TRIO_COLLECTION_PLUGIN_HASHES = {
+    CURRENT_PLUGIN_SHA256,
+    "8d083d8a1fe2e543af2115d075cc12f507bb0dc5f9f11ef4b95ed349d114a5c1",
+}
 SYNTAX_PLUGIN_HASHES = {
+    *TRIO_COLLECTION_PLUGIN_HASHES,
     MODULE_ATTRIBUTE_PLUGIN_SHA256,
     "e59e2614b8a479e13a88da807aaedbee432bb6f2a1c5835e6b03d21a033371ec",
     "ad4be98860a34f094183932e44c0fb9d00d48a137a16546d3870245ac82a3d99",
@@ -28,7 +34,6 @@ def typed_observer(digest):
         COLLECTION_PLUGIN_SHA256,
         IMPORT_PLUGIN_SHA256,
         *SYNTAX_PLUGIN_HASHES,
-        hashlib.sha256(PLUGIN.read_bytes()).hexdigest(),
     )
 
 

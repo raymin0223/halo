@@ -334,6 +334,7 @@ def candidate_collection_failure(iid, evidence):
     syntax = actual.get("collection_syntax_errors", {})
     missing = actual.get("collection_missing_module_attributes", {})
     type_errors = actual.get("collection_new_test_type_errors", {})
+    trio_warnings = actual.get("collection_new_test_trio_warnings", {})
     if (
         report["native"].get("resolved") is not False
         or report["gate"].get("exitstatus") != 2
@@ -345,10 +346,15 @@ def candidate_collection_failure(iid, evidence):
             *software_evidence.SYNTAX_PLUGIN_HASHES,
         )
         or actual.get("spec_sha256") != pin["gate_spec_sha256"]
-        or sum(bool(failures) for failures in (errors, imports, syntax, missing, type_errors)) != 1
+        or sum(bool(failures) for failures in (errors, imports, syntax, missing, type_errors, trio_warnings)) != 1
     ):
         return False
-    if (missing or type_errors) and actual["plugin_sha256"] != software_evidence.MODULE_ATTRIBUTE_PLUGIN_SHA256:
+    if (missing or type_errors) and actual["plugin_sha256"] not in (
+        software_evidence.MODULE_ATTRIBUTE_PLUGIN_SHA256,
+        *software_evidence.TRIO_COLLECTION_PLUGIN_HASHES,
+    ):
+        return False
+    if trio_warnings and actual["plugin_sha256"] not in software_evidence.TRIO_COLLECTION_PLUGIN_HASHES:
         return False
     common = syntax or missing
     if common:
@@ -358,7 +364,7 @@ def candidate_collection_failure(iid, evidence):
             return False
         files = common.keys()
     else:
-        candidates = errors or imports or type_errors
+        candidates = errors or imports or type_errors or trio_warnings
         if len(candidates) != 1:
             return False
         node, detail = next(iter(candidates.items()))
