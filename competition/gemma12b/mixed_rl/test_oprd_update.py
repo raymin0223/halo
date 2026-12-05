@@ -8,7 +8,7 @@ import torch
 from transformers import Gemma4UnifiedConfig, Gemma4UnifiedTextConfig
 
 from competition.gemma12b.looped.modeling_looped_gemma import LoopedGemmaForConditionalGeneration
-from competition.gemma12b.mixed_rl.oprd_update import sampled_logps, update_round
+from competition.gemma12b.mixed_rl.oprd_update import partition_replay, sampled_logps, update_round
 
 
 def test_sampling_distribution():
@@ -39,7 +39,8 @@ def test_tied_nucleus_matches_full_sort_gradients():
 
 
 @pytest.mark.parametrize("replicated", [False, True])
-def test_routed_single_update_matches_dense_gradients(replicated):
+def test_routed_single_update_matches_dense_gradients(replicated, monkeypatch):
+    monkeypatch.setattr("competition.gemma12b.mixed_rl.oprd_update.GPU_CHECKPOINT_TOKENS", 6)
     torch.manual_seed(43)
     text = Gemma4UnifiedTextConfig(
         hidden_size=16,
@@ -69,16 +70,17 @@ def test_routed_single_update_matches_dense_gradients(replicated):
     rows = []
     expected = 0
     for k, adv in ((1, 0.4), (2, -0.35), (3, 0.2), (1, 0)):
-        ids = torch.tensor([[2, 3, 9, 7]])
+        prefix = [2, 3] + [4] * (k - 1) * 3
         y = torch.tensor([9, 7, 5])
-        logits = dense(input_ids=ids, use_cache=False, loop_num_passes=k).logits[0, 1:]
+        ids = torch.tensor([prefix + y[:-1].tolist()])
+        logits = dense(input_ids=ids, use_cache=False, loop_num_passes=k).logits[0, len(prefix) - 1 :]
         logp = logits.log_softmax(-1).gather(-1, y[:, None])[:, 0]
         old = logp.detach() + torch.tensor([0, -0.5, 0.5])
         ratio = (logp - old).exp()
         expected -= torch.minimum(ratio * adv, ratio.clamp(0.8, 1.28) * adv).sum() / 12
         rows.append(
             SimpleNamespace(
-                prompt_token_ids=[2, 3],
+                prompt_token_ids=prefix,
                 token_ids=y.tolist(),
                 token_logprobs=old.tolist(),
                 advantage=adv,
@@ -108,3 +110,22 @@ def test_routed_single_update_matches_dense_gradients(replicated):
         if q.grad is not None:
             torch.testing.assert_close(p.grad, q.grad, rtol=2e-4, atol=3e-6)
     assert not update_round(student, None, None, optim, [], strength=0, negative_scale=0)["updated"]
+
+
+def test_partition_reserves_offloaded_work_and_covers_every_sample(monkeypatch):
+    monkeypatch.setattr("competition.gemma12b.mixed_rl.oprd_update.GPU_CHECKPOINT_TOKENS", 20)
+    rows = [
+        SimpleNamespace(prompt_token_ids=range(length + 1 - actions), token_ids=range(actions), loop_num_passes=depth)
+        for length, actions, depth in [(40, 6, 3), (24, 3, 1)]
+        + [(12 + i % 6, 1 + i % 5, 1 + i % 3) for i in range(60)]
+    ]
+    shards = partition_replay(rows, 4)
+    assert shards == partition_replay(rows, 4)
+    assert partition_replay(rows, 1)[0] is rows
+    assert sorted(id(r) for p in shards for r in p) == sorted(map(id, rows))
+    assert sum(len(r.token_ids) for p in shards for r in p) == sum(len(r.token_ids) for r in rows)
+    assert all(any(r is long_row for r in shards[-1]) for long_row in rows[:2])
+    assert all(shards)
+    for shard in shards:
+        old_order = [(len(r.token_ids) + len(r.prompt_token_ids)) * (1 + r.loop_num_passes) for r in shard]
+        assert old_order == sorted(old_order, reverse=True)

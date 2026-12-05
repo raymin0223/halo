@@ -63,6 +63,8 @@ SWE episodes enter the rollout worker pool as soon as their issue's fixture chec
 
 The updater releases the serving replicas and distributes complete student calls over GPUs 0 and 3, with the frozen teacher and reference on GPUs 1 and 2. From update 45 it can use all four GPUs for student replay. Gradients from disjoint calls use the same admitted-token denominator and are summed before one clipped AdamW step. The number of sampled problems determines round work, while the longest individual prompt plus response largely determines replay peak memory.
 
+Update 1 replayed 1,335 calls and 821,606 sampled actions in 2 h 17 min. GPU 0 finished its partition 44 min 48 s before GPU 3. Beginning with update 2, the scheduler first assigns every call longer than 32,768 input tokens to the same secondary replica, which offloads checkpoint boundaries to host memory. It assigns the other calls to replicas in descending estimated cost using context length, loop depth and the number of sampled actions. The context estimate includes a quadratic term for global attention. These are scheduling weights. Each receipt keeps its original input, actions and loop depth. Changing the assignment can affect floating-point gradient summation order.
+
 A full-weight three-pass BF16 probe on B200 with a 32,768-token total sequence and 32 supervised actions completed a guided AdamW step in 35.50 seconds. Peaks were 137.32 GiB (student), 66.09 GiB (31B teacher) and 26.44 GiB (12B reference). This measures single-call replay with warmed optimizer state. A whole 128-episode round and a 32,768-action response have different head-projection and backbone costs. Measurements are in `private_record/phase1/jobs/oprd-b200-preflight/`.
 
 ## Run a round manually

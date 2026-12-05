@@ -70,6 +70,41 @@ def sampled_logps(logits, actions, top_k, top_p):
 GPU_CHECKPOINT_TOKENS = 32_768
 
 
+def partition_replay(rows, workers):
+    """Assign whole calls deterministically, reserving the secondary replica for host-offloaded calls."""
+    if workers == 1:
+        return [rows]
+    assignment = [0] * len(rows)
+    loads = [0.0] * workers
+    scheduled = []
+    for i, row in enumerate(rows):
+        actions = len(row.token_ids)
+        length = len(row.prompt_token_ids) + actions - 1
+        depth = row.loop_num_passes
+        offload = length > GPU_CHECKPOINT_TOKENS
+        # Global attention grows quadratically with context. Replaying an assistant action also
+        # projects the vocabulary; longer multi-pass calls transfer their checkpoint boundaries.
+        weight = length * (1 + depth) * (1 + length / GPU_CHECKPOINT_TOKENS) + 2 * actions
+        if offload:
+            weight += 0.5 * length * (depth - 1)
+        scheduled.append((offload, weight, i))
+    # Allocate all forced work first so it counts against the secondary's remaining capacity.
+    for offload, weight, i in sorted(scheduled, key=lambda item: item[:2], reverse=True):
+        worker = workers - 1 if offload else min(range(workers), key=loads.__getitem__)
+        assignment[i] = worker
+        loads[worker] += weight
+    # Retain the previous within-replica order (including input order for equal weights).
+    partitions = [[] for _ in range(workers)]
+
+    def replay_order(i):
+        row = rows[i]
+        return (len(row.prompt_token_ids) + len(row.token_ids)) * (1 + row.loop_num_passes)
+
+    for i in sorted(range(len(rows)), key=replay_order, reverse=True):
+        partitions[assignment[i]].append(rows[i])
+    return partitions
+
+
 def accumulate_rows(
     student, teacher, reference, rows, *, total, strength, negative_scale, chunk_tokens, support_top_k, locks
 ):
@@ -157,18 +192,7 @@ def update_round(
         return {"updated": False, "tokens": 0}
     optimizer.zero_grad(set_to_none=True)
     models = (student, *replicas)[: len(active)]
-    partitions = [[] for _ in models]
-    loads = [0] * len(models)
-
-    def cost(row):
-        return (len(row.prompt_token_ids) + len(row.token_ids)) * (1 + row.loop_num_passes)
-
-    for row in sorted(active, key=cost, reverse=True) if len(models) > 1 else active:
-        # Keep at most one host-offloaded trajectory active. A secondary replica has no Adam state.
-        prefix = len(row.prompt_token_ids) + len(row.token_ids) - 1
-        worker = len(models) - 1 if prefix > GPU_CHECKPOINT_TOKENS else min(range(len(models)), key=loads.__getitem__)
-        partitions[worker].append(row)
-        loads[worker] += cost(row)
+    partitions = partition_replay(active, len(models))
     locks = (Lock(), Lock())
 
     def worker_step(index):
