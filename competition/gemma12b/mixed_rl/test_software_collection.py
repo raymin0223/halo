@@ -6,6 +6,8 @@ import os
 import subprocess
 import sys
 
+import pytest
+
 from competition.gemma12b.mixed_rl import software_evidence, software_reward
 
 
@@ -47,7 +49,14 @@ def observe(tmp_path, *, required="test_a::test_bug", flags=(), exitstatus=2):
     return actual
 
 
-def test_native_new_test_attribute_error(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("body", "field"),
+    [
+        (b"import sys\nclass Broken(sys.missing_type):\n    pass\n", "collection_attribute_errors"),
+        (b"unused = list(None)\n", "collection_new_test_type_errors"),
+    ],
+)
+def test_native_new_test_collection_error(tmp_path, monkeypatch, body, field):
     repo = tmp_path / "branches.git"
     subprocess.run(["git", "init", "-q", "--bare", str(repo)], check=True)
     tree = subprocess.check_output(["git", "--git-dir", str(repo), "mktree"], input=b"").strip()
@@ -71,7 +80,6 @@ def test_native_new_test_attribute_error(tmp_path, monkeypatch):
             .strip()
         )
     monkeypatch.setattr(software_reward, "asset_dir", lambda _: tmp_path)
-    body = b"import sys\nclass Broken(sys.missing_type):\n    pass\n"
     (tmp_path / "test_new.py").write_bytes(body)
     (tmp_path / "test_ok.py").write_text("def test_original(): pass\n")
     patch = subprocess.run(
@@ -82,7 +90,7 @@ def test_native_new_test_attribute_error(tmp_path, monkeypatch):
     ).stdout.decode()
     actual = observe(tmp_path)
     blob = hashlib.sha1(f"blob {len(body)}\0".encode() + body).hexdigest()
-    assert actual["collection_attribute_errors"] == {"test_new.py": blob}
+    assert actual[field] == {"test_new.py": blob}
     actual["plugin_sha256"] = software_reward.digest(software_evidence.PLUGIN.read_bytes())
     evidence = {
         "patch": patch,
@@ -105,10 +113,10 @@ def test_native_new_test_attribute_error(tmp_path, monkeypatch):
         change.setitem(evidence, "patch", patch.replace(blob, "f" * 40))
         assert not software_reward.candidate_collection_failure("issue", evidence)
     with monkeypatch.context() as change:
-        change.setitem(actual, "collection_attribute_errors", {"../test_new.py": blob})
+        change.setitem(actual, field, {"../test_new.py": blob})
         assert not software_reward.candidate_collection_failure("issue", evidence)
     with monkeypatch.context() as change:
-        change.setitem(actual, "collection_attribute_errors", {"test_new.py": blob, "test_ok.py": blob})
+        change.setitem(actual, field, {"test_new.py": blob, "test_ok.py": blob})
         assert not software_reward.candidate_collection_failure("issue", evidence)
 
 
@@ -182,6 +190,7 @@ def test_importing_syntax_error_requires_exact_source_and_official_test(tmp_path
     source = checkout / "module.py"
     source.write_text("value = 1\n")
     (checkout / "test_official.py").write_text("import module\n")
+    (checkout / "test_second.py").write_text("from module import value\n")
     subprocess.run([*git, "add", "."], check=True)
     subprocess.run(
         [*git, "-c", "user.name=Tester", "-c", "user.email=t@example.org", "commit", "-qm", "base"], check=True
@@ -193,6 +202,7 @@ def test_importing_syntax_error_requires_exact_source_and_official_test(tmp_path
     actual = observe(checkout, required=node)
     actual["plugin_sha256"] = software_reward.digest(software_evidence.PLUGIN.read_bytes())
     assert actual["collection_syntax_errors"]["test_official.py"]["source"] == "module.py"
+    assert set(actual["collection_syntax_errors"]) == {"test_official.py", "test_second.py"}
     report = {
         "binding": {"base_commit": base, "gate_spec_sha256": actual["spec_sha256"]},
         "actual_failures": actual,
@@ -210,6 +220,47 @@ def test_importing_syntax_error_requires_exact_source_and_official_test(tmp_path
     with monkeypatch.context() as change:
         change.setitem(report["native"]["tests_status"]["FAIL_TO_PASS"], "failure", [])
         assert not software_reward.candidate_collection_failure("iid", evidence)
+
+
+def test_repeated_missing_local_attribute_checks_exact_patched_module(tmp_path, monkeypatch):
+    monkeypatch.setattr(software_reward, "asset_dir", lambda _: tmp_path)
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    git = ["git", "-C", str(checkout)]
+    subprocess.run([*git, "init", "-q", "--separate-git-dir", str(tmp_path / "branches.git")], check=True)
+    source = checkout / "module.py"
+    source.write_text("class Kept: pass\nclass Removed: pass\n")
+    for name in ("test_first.py", "test_second.py"):
+        (checkout / name).write_text("import module\nobj = module.Removed\n")
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run(
+        [*git, "-c", "user.name=Tester", "-c", "user.email=t@example.org", "commit", "-qm", "base"], check=True
+    )
+    base = subprocess.check_output([*git, "rev-parse", "HEAD"]).decode().strip()
+    source.write_text("class Kept: pass\n")
+    patch = subprocess.check_output([*git, "diff", "--full-index"]).decode()
+    node = "test_first.py::test_bug"
+    actual = observe(checkout, required=node)
+    actual["plugin_sha256"] = software_reward.digest(software_evidence.PLUGIN.read_bytes())
+    faults = actual["collection_missing_module_attributes"]
+    assert faults["test_first.py"] == faults["test_second.py"]
+    assert faults["test_first.py"]["symbol"] == "Removed"
+    report = {
+        "binding": {"base_commit": base, "gate_spec_sha256": actual["spec_sha256"]},
+        "actual_failures": actual,
+        "native": {
+            "resolved": False,
+            "tests_status": {"FAIL_TO_PASS": {"failure": [node]}, "PASS_TO_PASS": {"failure": []}},
+        },
+        "gate": {"exitstatus": 2},
+    }
+    evidence = {"report": report, "patch": patch}
+    assert software_reward.candidate_collection_failure("iid", evidence)
+    for symbol in ("Kept", "NeverDefined"):
+        with monkeypatch.context() as change:
+            for fault in faults.values():
+                change.setitem(fault, "symbol", symbol)
+            assert not software_reward.candidate_collection_failure("iid", evidence)
 
 
 def test_doctest_only_actual_boolean_mismatch_is_new_proof(tmp_path, monkeypatch):

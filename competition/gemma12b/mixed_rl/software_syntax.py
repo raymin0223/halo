@@ -82,30 +82,27 @@ def verified(repo, pin, required, patch, trace):
     return verified_source(repo, pin, patch, *source_error.groups())
 
 
-def verified_source(repo, pin, patch, name, number, line, kind, reason, *, observed_blob=None):
+def reconstructed_python(repo, pin, patch, name, observed_blob):
+    """Reconstruct one source file from a pinned preimage and verify the observed postimage."""
     if not re.fullmatch(PYTHON_PATH, name):
-        return False
+        return None
     header = re.search(
         rf"^diff --git a/{re.escape(name)} b/{re.escape(name)}\nindex ([a-f0-9]{{40}})\.\.([a-f0-9]{{40}}) 100644\n",
         patch,
         re.MULTILINE,
     )
     if not header or not repo.is_dir() or (observed_blob is not None and header[2] != observed_blob):
-        return False
+        return None
     git = ["git", "--git-dir=" + str(repo)]
     base = subprocess.run(
         [*git, "rev-parse", "--verify", pin["base_commit"] + ":" + name], capture_output=True, timeout=15
     )
     if base.returncode or base.stdout.decode().strip() != header[1]:
-        return False
+        return None
     size = subprocess.check_output([*git, "cat-file", "-s", header[1]], timeout=15)
     if int(size) > 2 * 1024**2:
-        return False
+        return None
     original = subprocess.check_output([*git, "cat-file", "blob", header[1]], timeout=15)
-    try:
-        compile(original, name, "exec", dont_inherit=True)
-    except (SyntaxError, ValueError):
-        return False
     # Reconstruct only the reported module in a clean directory. No candidate code is executed.
     with TemporaryDirectory() as temp:
         module = Path(temp) / name
@@ -119,9 +116,21 @@ def verified_source(repo, pin, patch, name, number, line, kind, reason, *, obser
             timeout=15,
         )
         if applied.returncode or module.is_symlink() or not module.is_file() or module.stat().st_size > 2 * 1024**2:
-            return False
+            return None
         changed = module.read_bytes()
     if hashlib.sha1(f"blob {len(changed)}\0".encode() + changed).hexdigest() != header[2]:
+        return None
+    return original, changed
+
+
+def verified_source(repo, pin, patch, name, number, line, kind, reason, *, observed_blob=None):
+    sources = reconstructed_python(repo, pin, patch, name, observed_blob)
+    if sources is None:
+        return False
+    original, changed = sources
+    try:
+        compile(original, name, "exec", dont_inherit=True)
+    except (SyntaxError, ValueError):
         return False
     try:
         compile(changed, name, "exec", dont_inherit=True)

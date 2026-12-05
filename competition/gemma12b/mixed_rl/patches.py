@@ -55,6 +55,15 @@ def retain_diagnostics(folder, receipt):
             atomic(folder / "diagnostics" / receipt.stem / name, path.read_bytes())
 
 
+def retain_worker_log(folder, spec, jobs):
+    log = spec.with_name("worker.log")
+    if log.is_file():
+        key = digest(canonical(sorted(Path(job["receipt"]).stem for job in jobs)))
+        with log.open("rb") as stream:
+            stream.seek(max(0, log.stat().st_size - 32 * 1024))
+            atomic(folder / "diagnostics" / "batches" / f"{key}.log", stream.read())
+
+
 def grade_patches(task, patches, *, guest_socket=None):
     """Return aligned raw rewards. An incomplete batch invalidates its on-policy group."""
     if not patches:
@@ -89,7 +98,11 @@ def grade_patches(task, patches, *, guest_socket=None):
         if jobs:
             spec = work / "jobs.jsonl"
             spec.write_text("".join(json.dumps(job) + "\n" for job in jobs))
-            status = run_worker(uid, spec, timeout=900 + 600 * len(jobs), guest_socket=guest_socket)
+            try:
+                status = run_worker(uid, spec, timeout=900 + 600 * len(jobs), guest_socket=guest_socket)
+            except subprocess.TimeoutExpired:
+                retain_worker_log(folder, spec, jobs)
+                raise
             for job in jobs:
                 receipt = Path(job["receipt"])
                 if receipt.is_file():
@@ -100,5 +113,6 @@ def grade_patches(task, patches, *, guest_socket=None):
                 else:
                     retain_diagnostics(folder, receipt)
             if status or len(results) != len(set(patches)):
+                retain_worker_log(folder, spec, jobs)
                 raise RuntimeError(f"Native SWE batch incomplete for {uid} (worker exit {status})")
     return [results[p] for p in patches]

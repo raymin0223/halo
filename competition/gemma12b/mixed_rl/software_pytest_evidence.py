@@ -9,6 +9,7 @@ import re
 import subprocess
 import traceback
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -50,6 +51,21 @@ def missing_local_import(node, exc):
         return None
 
 
+def missing_module_attribute(node, exc):
+    if type(exc) is not AttributeError or type(exc.obj) is not ModuleType or not isinstance(exc.name, str):
+        return None
+    root = Path(node.config.rootpath)
+    location = vars(exc.obj).get("__file__")
+    if not isinstance(location, str):
+        return None
+    path = Path(location)
+    if not path.is_relative_to(root) or path.suffix != ".py" or not path.is_file() or path.is_symlink():
+        return None
+    if path.stat().st_size > 2 * 1024**2:
+        return None
+    return {"source": str(path.relative_to(root)), "symbol": exc.name, "blob": git_blob(path.read_bytes())}
+
+
 class RequiredFailures:
     def __init__(self, required, fingerprint):
         self.required = required
@@ -60,6 +76,8 @@ class RequiredFailures:
         self.collection_faults = {}
         self.import_faults = {}
         self.syntax_faults = {}
+        self.module_attribute_faults = {}
+        self.new_test_type_errors = {}
         self.output_mismatches = {}
 
     @pytest.hookimpl(hookwrapper=True)
@@ -108,7 +126,13 @@ class RequiredFailures:
         missing = missing_local_import(node, exc)
         if missing:
             self.import_faults[node.nodeid] = missing
-        if type(exc) is not AttributeError or exc.__cause__ is not None or exc.__context__ is not None:
+        if exc.__cause__ is not None or exc.__context__ is not None:
+            return
+        attribute = missing_module_attribute(node, exc)
+        if attribute:
+            self.module_attribute_faults[node.nodeid] = attribute
+            return
+        if type(exc) not in (AttributeError, TypeError):
             return
         # Tie a module-level failure directly to the exact file pytest tried to collect.
         path = Path(node.path)
@@ -117,7 +141,10 @@ class RequiredFailures:
         if path.stat().st_size > 1024 * 1024:
             return
         data = path.read_bytes()
-        self.collection_faults[node.nodeid] = git_blob(data)
+        if type(exc) is AttributeError:
+            self.collection_faults[node.nodeid] = git_blob(data)
+        else:
+            self.new_test_type_errors[node.nodeid] = git_blob(data)
 
     def pytest_runtest_logreport(self, report):
         if report.nodeid in self.required:
@@ -139,6 +166,10 @@ class RequiredFailures:
             body["collection_attribute_errors"] = self.collection_faults
         if self.import_faults and len(self.import_faults) == session.testsfailed:
             body["collection_missing_classes"] = self.import_faults
+        if self.module_attribute_faults and len(self.module_attribute_faults) == session.testsfailed:
+            body["collection_missing_module_attributes"] = self.module_attribute_faults
+        if self.new_test_type_errors and len(self.new_test_type_errors) == session.testsfailed:
+            body["collection_new_test_type_errors"] = self.new_test_type_errors
         with Path("/tmp/halo-swe-actual-exceptions.json").open("x") as receipt:
             json.dump(body, receipt)
 

@@ -279,14 +279,37 @@ def removed_class_import_failure(repo, base, node, failure, patch):
         return False
 
 
+def removed_module_attribute(repo, pin, patch, failure):
+    source, symbol, blob = (failure[k] for k in ("source", "symbol", "blob"))
+    if not symbol.isidentifier() or not re.fullmatch(r"[a-f0-9]{40}", blob):
+        return False
+    sources = software_syntax.reconstructed_python(repo, pin, patch, source, blob)
+    if sources is None:
+        return False
+    try:
+        before, after = (
+            {
+                stmt.name
+                for stmt in ast.parse(code).body
+                if isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+            }
+            for code in sources
+        )
+    except (SyntaxError, ValueError):
+        return False
+    return symbol in before - after
+
+
 def candidate_collection_failure(iid, evidence):
-    """Verify a single collection failure that the calibrated model patch demonstrably caused."""
+    """Verify a collection failure that the calibrated model patch demonstrably caused."""
     report = evidence["report"]
     actual = report.get("actual_failures", {})
     pin = report["binding"]
     errors = actual.get("collection_attribute_errors", {})
     imports = actual.get("collection_missing_classes", {})
     syntax = actual.get("collection_syntax_errors", {})
+    missing = actual.get("collection_missing_module_attributes", {})
+    type_errors = actual.get("collection_new_test_type_errors", {})
     if (
         report["native"].get("resolved") is not False
         or report["gate"].get("exitstatus") != 2
@@ -298,16 +321,30 @@ def candidate_collection_failure(iid, evidence):
             *software_evidence.SYNTAX_PLUGIN_HASHES,
         )
         or actual.get("spec_sha256") != pin["gate_spec_sha256"]
-        or len(errors) + len(imports) + len(syntax) != 1
+        or sum(bool(failures) for failures in (errors, imports, syntax, missing, type_errors)) != 1
     ):
         return False
-    node, detail = next(iter((errors or imports or syntax).items()))
-    if not syntax and not re.fullmatch(r"(?:[A-Za-z0-9_-]+/)*(?:test_[A-Za-z0-9_-]+|[A-Za-z0-9_-]+_test)\.py", node):
+    if (missing or type_errors) and actual["plugin_sha256"] != software_evidence.MODULE_ATTRIBUTE_PLUGIN_SHA256:
         return False
+    common = syntax or missing
+    if common:
+        # A single broken import can interrupt every test file that loads the changed module.
+        detail = next(iter(common.values()))
+        if any(v != detail for v in common.values()):
+            return False
+        files = common.keys()
+    else:
+        candidates = errors or imports or type_errors
+        if len(candidates) != 1:
+            return False
+        node, detail = next(iter(candidates.items()))
+        if not re.fullmatch(r"(?:[A-Za-z0-9_-]+/)*(?:test_[A-Za-z0-9_-]+|[A-Za-z0-9_-]+_test)\.py", node):
+            return False
+        files = (node,)
     repo = asset_dir(iid) / "branches.git"
     if not repo.is_dir():
         return False
-    if imports or syntax:
+    if imports or common:
         if actual["plugin_sha256"] not in (
             software_evidence.IMPORT_PLUGIN_SHA256,
             *software_evidence.SYNTAX_PLUGIN_HASHES,
@@ -316,8 +353,10 @@ def candidate_collection_failure(iid, evidence):
         failed_nodes = (
             k for group in ("FAIL_TO_PASS", "PASS_TO_PASS") for k in report["native"]["tests_status"][group]["failure"]
         )
-        if not any(k.split("::", 1)[0] == node for k in failed_nodes):
+        if not any(k.split("::", 1)[0] in files for k in failed_nodes):
             return False
+        if missing:
+            return removed_module_attribute(repo, pin, evidence["patch"], detail)
         if syntax:
             if actual["plugin_sha256"] not in software_evidence.SYNTAX_PLUGIN_HASHES:
                 return False
