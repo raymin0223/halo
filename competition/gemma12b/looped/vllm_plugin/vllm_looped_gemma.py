@@ -1,4 +1,4 @@
-"""Shared-weight looped Gemma 4 Unified inference with one paged KV slot per layer visit."""
+"""Shared-weight looped Gemma 4 inference with paged KV slots for each core visit."""
 
 from copy import copy
 
@@ -9,6 +9,8 @@ from torch import nn
 from torch.nn import functional as F
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
+from vllm.model_executor.models.gemma4 import _run_decoder_layers
+from vllm.model_executor.models.gemma4_mm import Gemma4ForConditionalGeneration
 from vllm.model_executor.models.gemma4_unified import Gemma4UnifiedForConditionalGeneration
 
 logger = init_logger("vllm.halo_looped_gemma")
@@ -37,7 +39,7 @@ def _split_attention(attention, positions, inputs):
     q_size, kv_size = attention.q_size, attention.kv_size
     weight = attention.qkv_proj.weight
     q = F.linear(inputs[0], weight[:q_size])
-    if attention.is_sliding:
+    if inputs.shape[0] == 3:
         # K and V have the same output width. One batched GEMM uses both slices in place.
         kv_weight = weight[q_size:].view(2, kv_size, weight.shape[-1])
         k, v = torch.bmm(inputs[1:], kv_weight.transpose(1, 2)).unbind()
@@ -53,13 +55,14 @@ def _split_attention(attention, positions, inputs):
     return output
 
 
-def _core_pass(layers, positions, anchor, previous, pass_index, collect, kwargs):
+def _core_pass(layers, positions, anchor, previous, cache_visit, collect, kwargs, *, block_size=12, ple=None):
     state = anchor
     blocks = []
-    for start in (12, 24):
+    for start in (12, 12 + block_size):
         message = None
-        for layer in layers[start : start + 12]:
-            attention = layer.self_attn if pass_index == 0 else layer.repeat_attention[pass_index - 1]
+        for i in range(start, start + block_size):
+            layer = layers[i]
+            attention = layer.self_attn if cache_visit == 0 else layer.repeat_attention[cache_visit - 1]
             if previous is not None and hasattr(layer, "attention_readers"):
                 inputs = serve_reader_inputs(layer.attention_readers, state, previous, layer.input_layernorm)
                 projected = _split_attention(attention, positions, inputs)
@@ -70,13 +73,48 @@ def _core_pass(layers, positions, anchor, previous, pass_index, collect, kwargs)
             after_attention = delta_a + state
             u = after_attention if previous is None else layer.mlp_reader(after_attention, previous)
             delta_m = layer.post_feedforward_layernorm(layer.mlp(layer.pre_feedforward_layernorm(u)))
-            state = (delta_m + after_attention) * layer.layer_scalar
+            state = delta_m + after_attention
+            if ple is not None:
+                gate = F.gelu(layer.per_layer_input_gate(state), approximate="tanh")
+                projected_ple = layer.per_layer_projection(gate * ple[:, i, :])
+                state = state + layer.post_per_layer_input_norm(projected_ple)
+            state = state * layer.layer_scalar
             if collect:
                 update = delta_a.float() + delta_m.float()
                 message = update if message is None else message + update
         if collect:
             blocks.append(message)
     return state, tuple(blocks) if collect else None
+
+
+def _install_core(model, vllm_config, layout, core_end):
+    config = model.config.text_config
+    full_attention = set(model._full_attn_layer_idxs)
+    layers = model.language_model.model.layers
+    for i in range(12, core_end):
+        layer = layers[i]
+        if model.variant == "inkling":
+            rank = getattr(model.config, "loop_gate_rank", 64)
+            if layout == "split_qkv":
+                streams = 2 if layer.self_attn.use_k_eq_v else 3
+                layer.attention_readers = PackedMessageReaders(
+                    config.hidden_size, streams, rank=rank, eps=config.rms_norm_eps
+                )
+            else:
+                layer.attention_reader = MessageReader(config.hidden_size, rank=rank, eps=config.rms_norm_eps)
+            layer.mlp_reader = MessageReader(config.hidden_size, rank=rank, eps=config.rms_norm_eps)
+        layer.repeat_attention = nn.ModuleList()
+        for repeat in range(model.num_passes - 1):
+            slot = len(layers) + repeat * (core_end - 12) + i - 12
+            # Preserve the native cache slots and allocate extra slots beyond the physical layers.
+            old = layer.self_attn.attn.layer_name
+            name = old.replace(f".layers.{i}.", f".layers.{slot}.")
+            if name == old:
+                raise ValueError(f"Unrecognized native attention name {old!r}")
+            layer.repeat_attention.append(_attention_for_pass(layer.self_attn, vllm_config.cache_config, name))
+            if i in full_attention:
+                full_attention.add(slot)
+    model._full_attn_layer_idxs = frozenset(full_attention)
 
 
 class LoopedGemmaForConditionalGeneration(Gemma4UnifiedForConditionalGeneration):
@@ -115,32 +153,7 @@ class LoopedGemmaForConditionalGeneration(Gemma4UnifiedForConditionalGeneration)
             and (self.variant != "inkling" or config.attention_bias or not config.attention_k_eq_v)
         ):
             raise ValueError("Split readers require Inkling with bias-free Gemma QKV and tied global K/V")
-        full_attention = set(self._full_attn_layer_idxs)
-        layers = self.language_model.model.layers
-        for i in range(12, 36):
-            layer = layers[i]
-            if self.variant == "inkling":
-                rank = getattr(self.config, "loop_gate_rank", 64)
-                if layout == "split_qkv":
-                    streams = 3 if layer.self_attn.is_sliding else 2
-                    layer.attention_readers = PackedMessageReaders(
-                        config.hidden_size, streams, rank=rank, eps=config.rms_norm_eps
-                    )
-                else:
-                    layer.attention_reader = MessageReader(config.hidden_size, rank=rank, eps=config.rms_norm_eps)
-                layer.mlp_reader = MessageReader(config.hidden_size, rank=rank, eps=config.rms_norm_eps)
-            layer.repeat_attention = nn.ModuleList()
-            for repeat in range(self.num_passes - 1):
-                slot = 48 + repeat * 24 + i - 12
-                # Physical slots 0..47 stay compatible with upstream checkpoint names.
-                old = layer.self_attn.attn.layer_name
-                name = old.replace(f".layers.{i}.", f".layers.{slot}.")
-                if name == old:
-                    raise ValueError(f"Unrecognized native attention name {old!r}")
-                layer.repeat_attention.append(_attention_for_pass(layer.self_attn, vllm_config.cache_config, name))
-                if i in full_attention:
-                    full_attention.add(slot)
-        self._full_attn_layer_idxs = frozenset(full_attention)
+        _install_core(self, vllm_config, layout, core_end=36)
         logger.info(
             "Looped Gemma: %d passes, 48 physical layers, %d independent KV slots. Variant: %s. Reader layout: %s.",
             self.num_passes,
@@ -169,4 +182,64 @@ class LoopedGemmaForConditionalGeneration(Gemma4UnifiedForConditionalGeneration)
                 state = dory_unit(state)
         for layer in model.layers[36:]:
             state, _ = layer(positions, state, None, **kwargs)
+        return model.norm(state)
+
+
+class LoopedGemma4E4BForConditionalGeneration(Gemma4ForConditionalGeneration):
+    def __init__(self, *, vllm_config, prefix=""):
+        super().__init__(vllm_config=vllm_config, prefix=prefix)
+        config = self.config.text_config
+        self.num_passes = self.config.loop_num_passes
+        self.variant = self.config.loop_variant
+        if (
+            self.num_passes not in (1, 2, 3)
+            or self.variant != "inkling"
+            or self.config.loop_reader_layout != "split_qkv"
+            or config.num_hidden_layers != 42
+            or config.num_kv_shared_layers != 18
+            or config.hidden_size_per_layer_input != 256
+            or config.attention_bias
+            or config.attention_k_eq_v
+            or config.enable_moe_block
+            or vllm_config.parallel_config.pipeline_parallel_size != 1
+            or vllm_config.parallel_config.tensor_parallel_size != 1
+            or vllm_config.quant_config is not None
+            or self.language_model.model.fast_prefill_enabled
+        ):
+            raise ValueError("Expected a dense E4B Inkling model with split QKV, 1–3 passes, and single-GPU replicas.")
+        if vllm_config.model_config.override_generation_config.get("suppress_tokens") == []:
+            self._suppress_token_ids = []
+        _install_core(self, vllm_config, "split_qkv", core_end=24)
+
+    def forward(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None, **kwargs):
+        if intermediate_tensors is not None:
+            raise ValueError("Looped Gemma expects one pipeline stage")
+        self._clear_mm_prefix_for_full_attn_layers()
+        model = self.language_model.model
+        if inputs_embeds is None:
+            state = model.embed_input_ids(input_ids)
+            raw_ple = model.get_per_layer_inputs(input_ids)
+        else:
+            state = inputs_embeds
+            # Gemma's multimodal wrapper cached the token-ID lookup before merging soft tokens.
+            raw_ple = self.per_layer_embeddings[: state.shape[0]]
+        ple = model.project_per_layer_inputs(state, raw_ple)
+        anchor = _run_decoder_layers(model.layers[:12], 0, positions, state, ple, **kwargs)
+        previous = None
+        for p in range(self.num_passes):
+            # The cross-decoder already points to physical layers 23/24 (one-based).
+            # Use their original slots on the final visit; earlier visits use independent slots.
+            cache_visit = (p + 1) % self.num_passes
+            state, previous = _core_pass(
+                model.layers,
+                positions,
+                anchor,
+                previous,
+                cache_visit,
+                p + 1 < self.num_passes,
+                kwargs,
+                block_size=6,
+                ple=ple,
+            )
+        state = _run_decoder_layers(model.layers[24:], 24, positions, state, ple, **kwargs)
         return model.norm(state)

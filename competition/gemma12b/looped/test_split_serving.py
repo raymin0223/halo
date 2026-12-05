@@ -21,8 +21,8 @@ def serving(monkeypatch):
     return vllm_looped_gemma
 
 
-@pytest.mark.parametrize("sliding", [True, False])
-def test_split_native_projections(serving, sliding):
+@pytest.mark.parametrize(("sliding", "tied_kv"), [(True, False), (False, True), (False, False)])
+def test_split_native_projections(serving, sliding, tied_kv):
     torch.manual_seed(503)
     q_size, kv_size, width, dim = 8, 4, 6, 2
     qkv = nn.Linear(width, q_size + 2 * kv_size, bias=False)
@@ -41,10 +41,10 @@ def test_split_native_projections(serving, sliding):
         attn=lambda q, k, v: torch.cat((q, k, v), dim=-1),
         o_proj=lambda y: (y, None),
     )
-    x = torch.randn(3 if sliding else 2, 7, width)
+    x = torch.randn(2 if tied_kv else 3, 7, width)
     qw, kw, vw = qkv.weight.split((q_size, kv_size, kv_size))
     q, k = F.linear(x[0], qw), F.linear(x[1], kw)
-    expected = torch.cat((q, k, F.linear(x[2], vw) if sliding else k), dim=-1)
+    expected = torch.cat((q, k, k if tied_kv else F.linear(x[2], vw)), dim=-1)
     torch.testing.assert_close(serving._split_attention(attention, None, x), expected)
 
 
@@ -72,3 +72,49 @@ def test_explicit_training_override_disables_native_special_token_mask(serving, 
     net = serving.LoopedGemmaForConditionalGeneration(vllm_config=config)
     logits = net.compute_logits(torch.zeros(1, 5))
     assert torch.isneginf(logits).tolist() == [[False, False, not full_vocabulary, not full_vocabulary, False]]
+
+
+@pytest.mark.parametrize("passes", [1, 2, 3])
+def test_e4b_last_pass_writes_native_cache(serving, monkeypatch, passes):
+    # The suffix consumes the native producer slots (cache_visit 0). Store the
+    # visit number, not a constant, so a stale first-pass value fails this check.
+    state = torch.zeros(3, 4)
+    ple = torch.arange(42).expand(3, 42).unsqueeze(-1)
+    visits = {}
+    used_slots = []
+    layers = list(range(42))
+    text = SimpleNamespace(
+        layers=layers,
+        embed_input_ids=lambda ids: state,
+        get_per_layer_inputs=lambda ids: ple,
+        project_per_layer_inputs=lambda state, raw: raw,
+        norm=nn.Identity(),
+    )
+
+    def run_layers(layers, start, positions, h, ple_inputs):
+        assert ple_inputs is ple
+        if start == 0:
+            return h + 1
+        assert layers == list(range(24, 42))
+        assert visits[0] == passes
+        return h
+
+    def core(layers, positions, anchor, previous, cache_visit, collect, kwargs, *, block_size, ple):
+        p = len(used_slots) + 1
+        torch.testing.assert_close(anchor, torch.ones_like(state))
+        assert previous == (None if p == 1 else p - 1)
+        assert collect == (p < passes) and block_size == 6
+        used_slots.append(cache_visit)
+        visits[cache_visit] = p
+        return anchor + p, p
+
+    monkeypatch.setattr(serving, "_run_decoder_layers", run_layers)
+    monkeypatch.setattr(serving, "_core_pass", core)
+    model = SimpleNamespace(
+        language_model=SimpleNamespace(model=text),
+        num_passes=passes,
+        _clear_mm_prefix_for_full_attn_layers=lambda: None,
+    )
+    result = serving.LoopedGemma4E4BForConditionalGeneration.forward(model, torch.arange(3), torch.arange(3))
+    assert used_slots[-1] == 0 and len(set(used_slots)) == passes
+    torch.testing.assert_close(result, state + 1 + passes)

@@ -95,3 +95,22 @@ Thinking Machines reports three-pass RL for its variable-loop research checkpoin
 On one B200 the current L2-boundary Dory checkpoint produced finite, distinct logits from stock at all three depths in text and image full forwards, cached prefills and cached decoding. One-pass prefill maximum absolute differences were 49.625 for text and 50.625 for the image prompt. Native vLLM also completed a two-token, three-pass BF16 generation on the updated checkpoint. The three-pass backward probe recorded identical forward logits for budgets 1, 2 and full. All three yielded finite, nonzero gradients in the prefix, core and suffix. A separate reference-formula test observes the actual core inputs and suffix input at every depth. Results are in `private_record/phase1/jobs/looped-gemma12b/dory-l2-hf.json`.
 
 The earlier one-pass parity and BF16/FP32 serving comparisons in `dory-hf-parity.json` and `private_record/phase1/jobs/dory-vllm/` used the historical anchor-scaled variant. Multi-depth task scores and rollout-to-trainer log-probability agreement for the L2-boundary variant remain unmeasured.
+
+## Gemma 4 E4B IT
+
+The E4B conversion uses the 42 physical text layers from [the pinned E4B release](e4b_source.json). Layers 1–12 produce a common anchor. On each pass, layers 13–18 and 19–24 run from that anchor as two consecutive blocks. Each block sums the post-norm attention and FFN residual contributions into one FP32 message. Beginning with pass two, the next pass's readers consume both messages. Layers 25–42 run once on the final state. Selecting one, two or three passes executes 42, 54 or 66 decoder layers.
+
+All 12 recurrent layers have separate Q, K, V and MLP readers, including the two global attention layers where E4B has independent K and V weights. These 48 readers add 31,825,920 trainable parameters. The rank-64 and zero-gain initialization matches the split-reader 12B setup. E4B computes the 256-dimensional per-token input for each physical layer once per forward. Each visit recomputes that layer's original PLE gate from its current hidden state. Earlier passes get independent KV cache slots. The final pass writes the native slots of layers 23 and 24. The last 18 layers reuse those respective sliding and global keys and values.
+
+From the Halo repository root, use the Gemma-capable Python environment. The checkpoint defaults to three passes. Set `model.set_loop_passes(1)` or supply `loop_num_passes=2` for a forward or generation call. Start a fresh cache when switching depth. Training backpropagates through every selected pass. Use the default non-reentrant activation checkpointing to retain gradients through shared K/V.
+
+```bash
+python competition/gemma12b/looped/convert.py --model e4b
+python -m competition.gemma12b.looped.verify_e4b private_record/models/gemma-4-E4B-it \
+    private_record/models/looped-gemma-4-E4B-it --output private_record/phase1/jobs/looped-e4b/hf-parity.json
+bash competition/gemma12b/looped/vllm_serve.sh private_record/models/looped-gemma-4-E4B-it looped-e4b 8100 0 3
+```
+
+On a B200, the converted BF16 checkpoint matched the stock full-vocabulary logits exactly on text, image and audio inputs at all three depths. This covered full forward, cached prefill and three incremental decode tokens. After one in-memory reader update, all 18 suffix attention layers read the final pass's shared K/V, and gradients reached the readers in both later passes.
+
+The local BF16 vLLM 0.26.0 server also matched stock E4B at three passes for two text prompts with four greedy decode tokens each. All eight selected token IDs and log probabilities matched. The comparison is recorded in `private_record/phase1/jobs/looped-e4b/vllm-step0.json`.

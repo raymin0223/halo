@@ -8,7 +8,6 @@ checkpoint=$(realpath -e "$1")
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$here/../../.."
 runtime="$PWD/private_record/.venv-agent-serve"
-base="$PWD/private_record/models/gemma-4-12B-it"
 site="$runtime/lib/python3.12/site-packages"
 for lib in "$site"/nvidia/*/lib "$site/torch/lib"; do
     export LD_LIBRARY_PATH="$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -36,8 +35,8 @@ import sys
 from pathlib import Path
 
 config = json.loads(Path(sys.argv[1]).read_bytes())
-if config.get("architectures") != ["LoopedGemmaForConditionalGeneration"]:
-    raise ValueError("Expected a converted Gemma 4 12B checkpoint")
+if config.get("architectures") not in (["LoopedGemmaForConditionalGeneration"], ["LoopedGemma4E4BForConditionalGeneration"]):
+    raise ValueError("Expected a converted Gemma 4 12B or E4B checkpoint")
 variant = config.get("loop_variant", "inkling")
 if variant not in {"inkling", "dory"}:
     raise ValueError(f"Unsupported loop variant {variant!r}")
@@ -50,6 +49,13 @@ else:
 print(json.dumps(options))
 PY
 )
+if [[ "$overrides" == *'"LoopedGemma4E4BForConditionalGeneration"'* ]]; then
+    base="$PWD/private_record/models/gemma-4-E4B-it"
+    context=131072
+else
+    base="$PWD/private_record/models/gemma-4-12B-it"
+    context=262144
+fi
 served_names=("$2")
 generation_options=(--generation-config "$base" --override-generation-config '{"max_new_tokens":32768}')
 if [[ ${HALO_OPRD_ROLLOUT:-0} == 1 ]]; then
@@ -74,6 +80,6 @@ exec "$runtime/bin/vllm" serve "$checkpoint" --tokenizer "$base" --chat-template
     --default-chat-template-kwargs '{"enable_thinking":true}' --tool-call-parser gemma4 \
     --enable-auto-tool-choice --reasoning-parser gemma4 --dtype bfloat16 \
     --tensor-parallel-size 1 --data-parallel-size "${#devices[@]}" --api-server-count 1 \
-    --max-model-len "${HALO_EVAL_CONTEXT:-262144}" --max-num-seqs "${HALO_EVAL_BATCH:-32}" \
+    --max-model-len "${HALO_EVAL_CONTEXT:-$context}" --max-num-seqs "${HALO_EVAL_BATCH:-32}" \
     --gpu-memory-utilization 0.80 --enforce-eager --enable-prefix-caching --disable-uvicorn-access-log \
     --limit-mm-per-prompt "{\"image\":${HALO_EVAL_IMAGES:-0},\"audio\":0,\"video\":0}"
