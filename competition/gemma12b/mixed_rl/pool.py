@@ -10,7 +10,7 @@ import random
 import re
 import subprocess
 from collections import Counter, defaultdict
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from tempfile import NamedTemporaryFile
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -211,8 +211,31 @@ def patch_paths(patch):
     return paths
 
 
-def smith_test_path_overlap(rows):
-    """Find pinned SWE-smith tasks whose repair paths the test-file handling can delete or restore."""
+def smith_test_nodes(raw, field):
+    nodes = raw[field]
+    return json.loads(nodes) if isinstance(nodes, str) else nodes
+
+
+def smith_inline_f2p_paths(raw):
+    """Find F2P test nodes in Python source paths the upstream generator may delete."""
+    paths = set()
+    for node in smith_test_nodes(raw, "FAIL_TO_PASS"):
+        file, separator, _ = node.partition("::")
+        path = PurePosixPath(file)
+        if (
+            separator
+            and path.suffix == ".py"
+            and not path.name.lower().startswith("test")
+            and not path.stem.endswith("test")
+            and not {"tests", "test", "specs"}.intersection(path.parts[:-1])
+        ):
+            # SWE-smith's convention recognizes dedicated test paths by their filenames and directories.
+            paths.add(file)
+    return paths
+
+
+def smith_file_risks(rows):
+    """Find repairs that can be restored and F2P source modules that can be deleted."""
     import pyarrow.parquet as pq
 
     inputs = json.loads((BASE.parent / "swe-rl-provisional/metadata.json").read_bytes())
@@ -220,7 +243,7 @@ def smith_test_path_overlap(rows):
     for row in rows:
         if row["source"] == "swe_smith":
             by_file[row["env"]["source_file"]].append(row)
-    overlaps = {}
+    overlaps, inline_f2p = {}, {}
     fields = ["instance_id", "repo", "problem_statement", "patch", "FAIL_TO_PASS", "PASS_TO_PASS"]
     for source, indexed in sorted(by_file.items()):
         path = ROOT / "private_record/sources" / source
@@ -242,15 +265,15 @@ def smith_test_path_overlap(rows):
             changed = patch_paths(raw["patch"])
             collision = {}
             for field in ("FAIL_TO_PASS", "PASS_TO_PASS"):
-                nodes = raw[field]
-                if isinstance(nodes, str):
-                    nodes = json.loads(nodes)
-                paths = sorted(changed.intersection(node.split("::", 1)[0] for node in nodes))
+                paths = sorted(changed.intersection(node.split("::", 1)[0] for node in smith_test_nodes(raw, field)))
                 if paths:
                     collision[field] = paths
             if collision:
                 overlaps[uid] = collision
-    return overlaps
+            paths = smith_inline_f2p_paths(raw)
+            if paths:
+                inline_f2p[uid] = sorted(paths)
+    return overlaps, inline_f2p
 
 
 def filter_smith_overlap(source_release):
@@ -259,10 +282,11 @@ def filter_smith_overlap(source_release):
 
     key, original = catalog(source_release)
     source_manifest = json.loads(release_path(key, ".manifest.json").read_bytes())
-    overlaps = smith_test_path_overlap(original)
-    if not overlaps:
+    overlaps, inline_f2p = smith_file_risks(original)
+    excluded = overlaps.keys() | inline_f2p.keys()
+    if not excluded:
         return source_manifest
-    retained = [row for row in original if row["id"] not in overlaps]
+    retained = [row for row in original if row["id"] not in excluded]
     if sum(row["domain"] == "software" for row in retained) < 4:
         raise ValueError("Four distinct software problems required after filtering")
     old_levels = RouteLabels.load(original, release=key).levels
@@ -275,7 +299,11 @@ def filter_smith_overlap(source_release):
         source_manifest["excluded_global_overlap"],
         levels=levels,
         activate=False,
-        derivation={"source_release": key, "excluded_smith_test_path_overlap": overlaps},
+        derivation={
+            "source_release": key,
+            "excluded_smith_test_path_overlap": overlaps,
+            "excluded_smith_inline_f2p": inline_f2p,
+        },
     )
 
 

@@ -51,6 +51,8 @@ def control_disposition(task, *, fresh_since=None):
         return None
     if pin["dataset_revision"] != task["env"]["dataset_revision"]:
         return None
+    if task["source"] == "swe_smith" and (missing := software_reward.deleted_actor_sources(iid, row, pin)):
+        return f"{iid} test removal deleted Python implementation files from the actor checkout: {missing}"
     for label, expected in (("positive", pin["positive_diff_sha256"]), ("negative", digest(b""))):
         path = folder / ("logs-" + label) / "native-receipt.json"
         if not path.is_file():
@@ -138,6 +140,8 @@ def _prepare(task):
     if task["source"] == "swe_gym":
         command.append("--prepare")
     subprocess.run(command, check=True, cwd=ROOT, timeout=3600)
+    if reason := control_disposition(task):
+        raise FixtureUnscorable(reason)
     worker = ["bash", str(Path(__file__).with_name("software_worker.sh")), "--instance", uid]
     try:
         subprocess.run([*worker, "--warm-bounded"], check=True, cwd=ROOT, timeout=2100)

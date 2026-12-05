@@ -25,6 +25,7 @@ from competition.gemma12b.mixed_rl.software_reward import (
     adjudicate,
     asset_dir,
     bundle_for,
+    deleted_actor_sources,
     digest,
     fixture,
     grade,
@@ -74,12 +75,12 @@ def run(iid, patch_path, output_path, *, control_run=False, select_required=Fals
             return io.BytesIO(metadata_bytes)
 
         urllib.request.urlopen = offline_profile
+    from docker.models.containers import Container, ContainerCollection
     from swebench.harness.constants import KEY_MODEL, KEY_PREDICTION, LOG_REPORT, RUN_EVALUATION_LOG_DIR
     from swesmith.harness import utils
     from swesmith.harness.eval import run_evaluation
 
     import docker
-    from docker.models.containers import Container, ContainerCollection
 
     _, control, _ = fixture()
     row, expected = native_inputs(iid)
@@ -270,7 +271,9 @@ def run(iid, patch_path, output_path, *, control_run=False, select_required=Fals
 
 def calibrate(iid):
     dest = asset_dir(iid)
-    _, expected = native_inputs(iid)
+    row, expected = native_inputs(iid)
+    if missing := deleted_actor_sources(iid, row, expected):
+        raise ValueError(f"Test removal deleted Python implementation files from the actor checkout: {missing}")
     started = time.monotonic()
     for label, patch_file in (
         ("positive", dest / "positive.diff"),

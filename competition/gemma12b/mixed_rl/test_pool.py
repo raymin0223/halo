@@ -24,8 +24,9 @@ def test_filter_smith_overlap_preserves_source_release_and_difficulty(tmp_path, 
     path.parent.mkdir(parents=True)
     smith = []
     rows = []
-    for index, uid in enumerate(("f2p", "p2p", "clean")):
-        f2p = ["src.py::test_failure" if uid == "f2p" else "tests.py::test_failure"]
+    for index, uid in enumerate(("f2p", "p2p", "inline", "clean")):
+        f2p_module = {"f2p": "src.py", "inline": "package/utility.py"}.get(uid, "tests.py")
+        f2p = [f"{f2p_module}::test_failure"]
         p2p = ["src.py::test_regression" if uid == "p2p" else "tests.py::test_regression"]
         smith.append(
             {
@@ -70,9 +71,12 @@ def test_filter_smith_overlap_preserves_source_release_and_difficulty(tmp_path, 
             "f2p": {"FAIL_TO_PASS": ["src.py"]},
             "p2p": {"PASS_TO_PASS": ["src.py"]},
         },
+        "excluded_smith_inline_f2p": {"f2p": ["src.py"], "inline": ["package/utility.py"]},
     }
     _, retained = pool.catalog(filtered["release"])
-    assert {row["id"]: row for row in retained} == {row["id"]: row for row in rows if row["id"] not in {"f2p", "p2p"}}
+    assert {row["id"]: row for row in retained} == {
+        row["id"]: row for row in rows if row["id"] not in {"f2p", "p2p", "inline"}
+    }
     assert RouteLabels.load(retained, release=filtered["release"]).levels == {
         row["id"]: levels[row["id"]] for row in retained
     }
@@ -83,6 +87,16 @@ def test_filter_smith_overlap_preserves_source_release_and_difficulty(tmp_path, 
 def test_patch_paths_include_old_and_new_paths_in_rename():
     patch = "diff --git a/old.py b/new.py\nsimilarity index 100%\nrename from old.py\nrename to new.py\n"
     assert pool.patch_paths(patch) == {"old.py", "new.py"}
+
+
+def test_smith_inline_f2p_paths_follows_upstream_test_file_convention():
+    raw = {
+        "FAIL_TO_PASS": '["src/code.py::test_example","src/code.py::test_second",'
+        '"src/Test_code.py::test_example","src/code_test.py::test_example",'
+        '"src/tests/code.py::test_example","test/code.py::test_example","specs/code.py::test_example",'
+        '"src/untagged.py","docs/example.rst::test_example"]'
+    }
+    assert pool.smith_inline_f2p_paths(raw) == {"src/code.py"}
 
 
 class SamplingTests(unittest.TestCase):

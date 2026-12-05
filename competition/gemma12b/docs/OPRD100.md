@@ -141,18 +141,18 @@ The run targets 75 optimizer updates. Linear warmup takes five updates and reach
 
 | Domain | Pinned pool | Problems per round |
 |---|---:|---:|
-| Software | 2,635 | 4 |
+| Software | 2,623 | 4 |
 | Support | 1,977 | 4 |
 | Research | 8 | 4 |
 | App | 3,199 | 4 |
 
 The initial release `dbcfa50ccee6d95684054703a65c3093304288a8147f3aa97810c0c48caa1771` supplies the six citation tasks and two search tasks described in the [Research calibration notes](MIXED-RL.md#research-dataset-calibration). The four Research problems in a round are distinct. Each new draw can reuse problems from earlier rounds.
 
-New draws use the derived release `65eea3de2022fa4a2e45d15ebfcda4bf1cfd1090ce6658b404dd44179da2cbcf`. It excludes 122 SWE-smith tasks whose patch paths overlap a declared test path. Of these, 91 overlap an F2P path and 31 overlap P2P paths only. The software pool now retains 1,988 SWE-smith tasks and 647 SWE-Gym tasks. Support, Research, App, and the difficulty labels for retained tasks carry over from the initial release. Existing round manifests keep their recorded release.
+The first filtered release `65eea3de2022fa4a2e45d15ebfcda4bf1cfd1090ce6658b404dd44179da2cbcf` excludes 122 SWE-smith tasks whose patch paths overlap a declared test path. Of these, 91 overlap an F2P path and 31 overlap P2P paths only. The derived release `ab3280336ed3bc44fcff531da06893c307d4f675931ddf03d7e6b46376264700` also excludes 12 additional tasks where the F2P tests point to apparent Python implementation modules that test removal can delete. New draws use the latter release. Its software pool retains 1,976 SWE-smith tasks and 647 SWE-Gym tasks. Support, Research, App, and the difficulty labels for retained tasks carry over from the initial release. Existing round manifests keep their recorded release.
 
 The filter uses the pinned source patches and test paths as a conservative check before sampling. It preserves the excluded task records under the original release. Restoring a specific excluded task would require keeping its editable implementation in the actor checkout, separating protected tests, and confirming the empty and gold controls in the resulting environment.
 
-The first draw for update 4 stopped before the optimizer because all four software fixtures failed preflight. The draw and its 94 successful episode receipts and 34 error receipts were archived under the run's `aborted-draws/` directory. Update 4 was redrawn on the derived release using the published update-3 checkpoint.
+The first draw for update 4 stopped before the optimizer because all four software fixtures failed preflight. The draw and its 94 successful episode receipts and 34 error receipts were archived under the run's `aborted-draws/` directory. Update 4 was redrawn on the first filtered release using the published update-3 checkpoint. One newly drawn Patsy task revealed that test removal can delete a required implementation file outside the paths touched by the repair. Preparation now also checks the actual pinned actor diff for these deletions before starting an unprepared software fixture.
 
 The scheduler can reassign an unused rollout GPU to an outstanding depth after its current calls finish. The stock 12B support customer uses a dedicated endpoint until no support episodes need it. Guided replay uses up to three student devices and one teacher. From update 45 all four can replay student calls. The run keeps optimizer checkpoints at updates 20, 40, 60 and 75, together with the latest resumable checkpoint. Update 20 triggers the fixed-depth quick evaluation on τ², AgentHop and AppWorld at mean@4.
 

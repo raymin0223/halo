@@ -12,7 +12,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from competition.gemma12b.mixed_rl import software_evidence, software_syntax
-from competition.gemma12b.mixed_rl.pool import atomic, canonical
+from competition.gemma12b.mixed_rl.pool import atomic, canonical, smith_inline_f2p_paths
 
 ROOT = Path(__file__).resolve().parents[3]
 FIXTURE = ROOT / "private_record/phase1/jobs/smith-prettytable-grader-20261204"
@@ -107,13 +107,37 @@ def native_inputs(iid):
     return row, {**base, "image_id": fixture()[1]["loaded_daemon_image_id"], **pin, "gate_spec_sha256": digest(spec)}
 
 
+def deleted_actor_sources(iid, row, pin):
+    """Confirm that the test-hiding commit deleted an apparent Python implementation file."""
+    inline = smith_inline_f2p_paths(row)
+    repo = asset_dir(iid) / "branches.git"
+    if not inline or not repo.is_dir():
+        return []
+    removed = subprocess.check_output(
+        [
+            "git",
+            "--git-dir=" + str(repo),
+            "diff",
+            "--diff-filter=D",
+            "--name-only",
+            "-z",
+            pin["base_commit"],
+            pin["agent_base_commit"],
+            "--",
+        ],
+        timeout=15,
+        text=True,
+    )
+    return sorted(inline.intersection(removed.split("\0")))
+
+
 def has_controls(iid):
     path = asset_dir(iid) / "controls.json"
     if not path.is_file():
         return False
     receipt = json.loads(path.read_bytes())
-    _, expected = native_inputs(iid)
-    if receipt["binding"] != expected:
+    row, expected = native_inputs(iid)
+    if receipt["binding"] != expected or deleted_actor_sources(iid, row, expected):
         return False
     task = {"id": iid, "source": "swe_smith", "env": {"dataset_revision": expected["dataset_revision"]}}
     for label, score, patch_hash in (
