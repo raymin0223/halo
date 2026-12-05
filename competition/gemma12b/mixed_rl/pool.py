@@ -133,6 +133,9 @@ def publish(rows, inputs, sizes, panel_hash, excluded, *, levels=None, previous=
             if json.loads(active.read_bytes()) != previous:
                 raise ValueError("The active catalog changed while selecting research tasks")
             if key == previous["release"]:
+                current_labels = previous.get("routing_labels_sha256")
+                if levels is not None and current_labels and current_labels != digest(canonical(levels)):
+                    raise ValueError("Cannot change the routing labels of a published release")
                 return previous
             former_manifest = release_path(previous["release"], ".manifest.json")
             if not former_manifest.exists():
@@ -159,16 +162,78 @@ def publish(rows, inputs, sizes, panel_hash, excluded, *, levels=None, previous=
     return manifest
 
 
-def replace_research(path):
-    """Publish the selected research slice alongside the active non-research tasks."""
+def load_research_labels(directory):
+    """Verify and index the archived task statements and their 31B difficulty labels."""
+    from competition.gemma12b.mixed_rl.routing import RouteLabels
+
+    candidates = (directory / "candidates.jsonl").read_bytes()
+    summary = json.loads((directory / "summary.json").read_bytes())
+    if summary.get("candidates_sha256") != digest(candidates) or summary.get("model") != "google/gemma-4-31B-it":
+        raise ValueError("Research difficulty archive does not match its candidates or model")
+    rows = [json.loads(line) for line in candidates.splitlines()]
+    if any(row["domain"] != "research" for row in rows):
+        raise ValueError("Research difficulty archive contains a non-research task")
+    return {row["id"]: row for row in rows}, RouteLabels.load(rows, directory=directory)
+
+
+def validate_labeled_research(row, candidate):
+    """Require the labeled prompt, source, and answer to match a supported reward schema."""
+    from competition.gemma12b.mixed_rl.research import CITATION_MODE, CitationSearch, answer_key, score
+
+    uid = row["id"]
+    fields = ("id", "domain", "source", "source_id", "source_revision", "prompt", "overlap_text")
+    metadata = row.get("metadata", {})
+    source_fields = ("source_record", "source_revision", "source_task_id")
+    if any(row.get(field) != candidate.get(field) for field in fields) or any(
+        metadata.get(field) != candidate.get("metadata", {}).get(field) for field in source_fields
+    ):
+        raise ValueError(f"Research statement or source identity differs from its label: {uid}")
+    private = row.get("private", {})
+    if any(private.get(field) != value for field, value in candidate["private"].items()):
+        raise ValueError(f"Research reward identity differs from its labeled candidate: {uid}")
+    gold = private.get("gold_answer")
+    mode = metadata.get("reward_mode")
+    if answer_key(gold) is None:
+        raise ValueError(f"Missing labeled research answer: {uid}")
+    if row["source"] == "trillionlabs/SimScholar-RL" and mode == "extractive_qa":
+        if not isinstance(private.get("paper_id"), str) or not re.fullmatch(r"[a-f0-9]{40}", private["paper_id"]):
+            raise ValueError(f"Missing extractive reward paper identity: {uid}")
+        return
+    if row["source"] != "simscholar_citations" or mode != CITATION_MODE:
+        raise ValueError(f"Unsupported labeled research reward schema: {uid}")
+    try:
+        fixture = private["citation_fixture"]
+        search = CitationSearch(fixture)
+        seed = str(private["seed_corpus_id"])
+        target = str(private["target_corpus_id"])
+        required = fixture["evidence_sections"]
+        references = {hit["paper_id"] for hit in search.references(seed)}
+        if target not in required or not required.keys() <= references:
+            raise ValueError("Missing citation path")
+        for paper_id, sections in required.items():
+            if not sections or not all(search.read_section(paper_id, section).get("text") for section in sections):
+                raise ValueError("Missing citation evidence section")
+        aliases = private.get("answer_aliases", [])
+        if not isinstance(aliases, list) or any(answer_key(alias) is None for alias in aliases):
+            raise ValueError("Invalid citation answer aliases")
+        grounded = score(row, gold, search.section_reads)
+        if (grounded, score(row, gold), score(row, "", search.section_reads)) != (1, 0, 0):
+            raise ValueError("Invalid citation reward controls")
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid citation fixture for labeled research: {uid}") from exc
+
+
+def replace_research(path, *, labels_directory=None, source_release=None, activate=True):
+    """Publish selected research alongside non-research tasks from a chosen catalog release."""
     from competition.gemma12b.mixed_rl.routing import RouteLabels, measurement_level
 
     current = json.loads((BASE / "catalog.json").read_bytes())
-    key, old_rows = catalog(current["release"])
+    key, old_rows = catalog(source_release or current["release"])
+    source = current if key == current["release"] else json.loads(release_path(key, ".manifest.json").read_bytes())
     panel, sizes, panel_hash = frozen_panel()
-    if current["panel_sha256"] != panel_hash:
-        raise ValueError("The active catalog uses a different frozen reference panel")
-    inputs = dict(current["source_digests"])
+    if source["release"] != key or source["panel_sha256"] != panel_hash:
+        raise ValueError("The source catalog manifest has a mismatched release or reference panel")
+    inputs = dict(source["source_digests"])
     selected = path.read_bytes()
     inputs["research"] = digest(selected)
     old_by_id = {row["id"]: row for row in old_rows}
@@ -178,13 +243,17 @@ def replace_research(path):
     research = [json.loads(line) for line in selected.splitlines()]
     if len(research) < 4:
         raise ValueError("Four distinct research problems required")
+    archive, labels = load_research_labels(labels_directory) if labels_directory is not None else ({}, None)
     for row in research:
         uid = row["id"]
         if uid in levels or row["domain"] != "research" or not row["prompt"].strip():
             raise ValueError(f"Invalid research candidate: {uid}")
         if overlaps_panel(panel, row):
             raise ValueError(f"Research candidate overlaps the frozen panel: {uid}")
-        if old_by_id.get(uid) == row:
+        if uid in archive:
+            validate_labeled_research(row, archive[uid])
+            level = labels.levels[uid]
+        elif old_by_id.get(uid) == row:
             level = old_levels[uid]
         else:
             measurement = row.get("metadata", {}).get("difficulty_measurement")
@@ -194,8 +263,21 @@ def replace_research(path):
         levels[uid] = level
         rows.append(row)
     RouteLabels.from_levels(rows, levels)
+    derivation = dict(source.get("derivation", {}))
+    if source_release or labels is not None:
+        derivation["research_replacement_source_release"] = key
+    if labels is not None:
+        derivation["research_difficulty_rows_sha256"] = labels.sha256
     return publish(
-        rows, inputs, sizes, panel_hash, current["excluded_global_overlap"], levels=levels, previous=current
+        rows,
+        inputs,
+        sizes,
+        panel_hash,
+        source["excluded_global_overlap"],
+        levels=levels,
+        previous=current if activate else None,
+        activate=activate,
+        derivation=derivation or None,
     )
 
 
@@ -415,6 +497,9 @@ def main():
     sub.add_parser("build")
     replace = sub.add_parser("replace-research")
     replace.add_argument("tasks", type=Path, help="Selected research task records as JSONL")
+    replace.add_argument("--labels-directory", type=Path, help="Archive of candidates and their 31B difficulty labels")
+    replace.add_argument("--source-release", help="Source catalog SHA-256 release; defaults to the active catalog")
+    replace.add_argument("--no-activate", action="store_true", help="Write the release without activating it")
     filter_smith = sub.add_parser("filter-smith-overlap")
     filter_smith.add_argument("release", help="Source catalog SHA-256 release to filter")
     sample = sub.add_parser("draw")
@@ -430,7 +515,16 @@ def main():
     if args.command == "build":
         print(json.dumps(build()))
     elif args.command == "replace-research":
-        print(json.dumps(replace_research(args.tasks)))
+        print(
+            json.dumps(
+                replace_research(
+                    args.tasks,
+                    labels_directory=args.labels_directory,
+                    source_release=args.source_release,
+                    activate=not args.no_activate,
+                )
+            )
+        )
     elif args.command == "filter-smith-overlap":
         print(json.dumps(filter_smith_overlap(args.release)))
     else:

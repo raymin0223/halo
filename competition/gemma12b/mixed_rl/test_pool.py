@@ -4,7 +4,10 @@ import copy
 import unittest
 from unittest.mock import patch
 
+import pytest
+
 from competition.gemma12b.mixed_rl import pool
+from competition.gemma12b.mixed_rl.difficulty import MODEL_REV, RUBRIC, statement
 from competition.gemma12b.mixed_rl.length_reward import output_length_penalty
 from competition.gemma12b.mixed_rl.pool import DOMAINS, Panel, draw
 from competition.gemma12b.mixed_rl.rewards import adjudicate, depth_summary, score
@@ -97,6 +100,84 @@ def test_smith_inline_f2p_paths_follows_upstream_test_file_convention():
         '"src/untagged.py","docs/example.rst::test_example"]'
     }
     assert pool.smith_inline_f2p_paths(raw) == {"src/code.py"}
+
+
+def test_replace_research_imports_bound_labels_on_an_inactive_filtered_release(tmp_path, monkeypatch):
+    def jsonl(path, rows):
+        data = b"".join(pool.canonical(row) + b"\n" for row in rows)
+        pool.atomic(path, data)
+        return pool.digest(data)
+
+    base = tmp_path / "catalog"
+    base.mkdir()
+    monkeypatch.setattr(pool, "BASE", base)
+    monkeypatch.setattr(pool, "frozen_panel", lambda: (Panel([]), {}, "panel"))
+    clean = {"id": "clean", "domain": "software", "source": "swe_smith"}
+    removed = {**clean, "id": "removed"}
+    active = pool.publish([clean, removed], {}, {}, "panel", [], levels={"clean": "easy", "removed": "hard"})
+    exclusions = {"excluded_smith_inline_f2p": {"removed": ["src.py"]}}
+    parent = pool.publish(
+        [clean], {}, {}, "panel", [], levels={"clean": "easy"}, activate=False, derivation=exclusions
+    )
+
+    directory = tmp_path / "labels"
+    candidates = [
+        {
+            "id": f"paper-{i}",
+            "domain": "research",
+            "source": "trillionlabs/SimScholar-RL",
+            "source_id": str(i),
+            "prompt": f"Which method does paper {i} establish?",
+            "metadata": {"reward_mode": "extractive_qa"},
+            "private": {"gold_answer": "Method X", "paper_id": "a" * 40},
+        }
+        for i in range(5)
+    ]
+    estimates = [
+        {
+            **{k: row[k] for k in ("id", "domain", "source")},
+            "origin": "model_estimate",
+            "revision": MODEL_REV,
+            "level": "hard" if i == 0 else "medium",
+            "key": pool.digest(pool.canonical([MODEL_REV, RUBRIC, statement(row)])),
+        }
+        for i, row in enumerate(candidates)
+    ]
+    summary = {
+        "model": "google/gemma-4-31B-it",
+        "model_revision": MODEL_REV,
+        "rubric_sha256": pool.digest(RUBRIC.encode()),
+        "candidates_sha256": jsonl(directory / "candidates.jsonl", candidates),
+        "rows_sha256": jsonl(directory / "difficulty.jsonl", estimates),
+        "task_ids_sha256": pool.digest(pool.canonical(sorted(row["id"] for row in candidates))),
+        "rows": len(candidates),
+        "total_tasks": len(candidates),
+    }
+    pool.atomic(directory / "summary.json", pool.canonical(summary))
+
+    selected = tmp_path / "selected.jsonl"
+    options = {"labels_directory": directory, "source_release": parent["release"], "activate": False}
+    jsonl(selected, [{**candidates[0], "prompt": "Changed statement"}, *candidates[1:4]])
+    with pytest.raises(ValueError, match="statement or source identity"):
+        pool.replace_research(selected, **options)
+    jsonl(selected, [{**candidates[0], "metadata": {}}, *candidates[1:4]])
+    with pytest.raises(ValueError, match="Unsupported labeled research reward schema"):
+        pool.replace_research(selected, **options)
+
+    jsonl(selected, candidates[:4])
+    release = pool.replace_research(selected, **options)
+    _, rows = pool.catalog(release["release"])
+    assert {row["id"]: row for row in rows} == {row["id"]: row for row in [clean, *candidates[:4]]}
+    assert dict(RouteLabels.load(rows, release=release["release"]).levels) == {
+        "clean": "easy",
+        **{record["id"]: record["level"] for record in estimates[:4]},
+    }
+    assert release["derivation"] == {
+        **exclusions,
+        "research_replacement_source_release": parent["release"],
+        "research_difficulty_rows_sha256": summary["rows_sha256"],
+    }
+    assert pool.catalog()[0] == active["release"]
 
 
 class SamplingTests(unittest.TestCase):

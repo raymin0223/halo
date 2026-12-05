@@ -139,7 +139,7 @@ The new run starts from `looped-gemma-4-E4B-it` and uses the frozen `gemma-4-31B
 
 The run targets 75 optimizer updates. Linear warmup takes five updates and reaches `1e-6`, which stays constant through update 75. The aligned coefficient starts at 0.5 and reaches zero at update 45. The opposing coefficient stays at zero. The verifier uses the existing native rewards with length and turn penalties disabled. Eight samples per problem and four problems per domain give 128 planned rollouts per round. Assignment remains 12 one-pass, two two-pass, and two three-pass problems, with the highest difficulty assigned first to three passes.
 
-| Domain | Pinned pool | Problems per round |
+| Domain | Retired run pool | Problems per round |
 |---|---:|---:|
 | Software | 2,623 | 4 |
 | Support | 1,977 | 4 |
@@ -148,7 +148,9 @@ The run targets 75 optimizer updates. Linear warmup takes five updates and reach
 
 The initial release `dbcfa50ccee6d95684054703a65c3093304288a8147f3aa97810c0c48caa1771` supplies the six citation tasks and two search tasks described in the [Research calibration notes](MIXED-RL.md#research-dataset-calibration). The four Research problems in a round are distinct. Each new draw can reuse problems from earlier rounds.
 
-The first filtered release `65eea3de2022fa4a2e45d15ebfcda4bf1cfd1090ce6658b404dd44179da2cbcf` excludes 122 SWE-smith tasks whose patch paths overlap a declared test path. Of these, 91 overlap an F2P path and 31 overlap P2P paths only. The derived release `ab3280336ed3bc44fcff531da06893c307d4f675931ddf03d7e6b46376264700` also excludes 12 additional tasks where the F2P tests point to apparent Python implementation modules that test removal can delete. New draws use the latter release. Its software pool retains 1,976 SWE-smith tasks and 647 SWE-Gym tasks. Support, Research, App, and the difficulty labels for retained tasks carry over from the initial release. Existing round manifests keep their recorded release.
+The first filtered release `65eea3de2022fa4a2e45d15ebfcda4bf1cfd1090ce6658b404dd44179da2cbcf` excludes 122 SWE-smith tasks whose patch paths overlap a declared test path. Of these, 91 overlap an F2P path and 31 overlap P2P paths only. The derived release `ab3280336ed3bc44fcff531da06893c307d4f675931ddf03d7e6b46376264700` also excludes 12 additional tasks where the F2P tests point to apparent Python implementation modules that test removal can delete. Its software pool retains 1,976 SWE-smith tasks and 647 SWE-Gym tasks. Support, Research, App, and the difficulty labels for retained tasks carried over from the initial release. Existing round manifests keep their recorded release.
+
+Fresh E4B draws use the [976-question Research release](MIXED-RL.md#research-release-with-archived-31b-difficulty-labels), with four distinct Research problems sampled per round. All 16 drawn problems are ranked together using the release's difficulty labels before filling the two 3-pass, two 2-pass, and twelve 1-pass slots. Ties use the seeded round order. The default run directory for this release is `private_record/phase1/mixed-rl/inkling-e4b-oprd75-research-31b-labels/`.
 
 The filter uses the pinned source patches and test paths as a conservative check before sampling. It preserves the excluded task records under the original release. Restoring a specific excluded task would require keeping its editable implementation in the actor checkout, separating protected tests, and confirming the empty and gold controls in the resulting environment.
 

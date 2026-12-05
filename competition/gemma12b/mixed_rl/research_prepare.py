@@ -15,8 +15,13 @@ from tempfile import TemporaryDirectory
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
-from research import STOP, PaperSearch, answer_key, score, words
-from research_assets import ARXIV, OUT, PASA, ROOT, S2, SIM, SOURCES, digest
+
+if __package__:
+    from .research import STOP, PaperSearch, answer_key, score, words
+    from .research_assets import ARXIV, OUT, PASA, ROOT, S2, SIM, SOURCES, digest
+else:
+    from research import STOP, PaperSearch, answer_key, score, words
+    from research_assets import ARXIV, OUT, PASA, ROOT, S2, SIM, SOURCES, digest
 
 AGENTHOP = ROOT / "private_record/sources/agenthop"
 BLOCK = re.compile(
