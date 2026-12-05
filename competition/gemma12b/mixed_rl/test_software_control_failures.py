@@ -17,7 +17,7 @@ from competition.gemma12b.mixed_rl import (
 )
 from competition.gemma12b.mixed_rl import software_reward as rewards
 from competition.gemma12b.mixed_rl.prepare_round import control_disposition
-from competition.gemma12b.mixed_rl.software_limits import PATCH_CPUS_ENV
+from competition.gemma12b.mixed_rl.software_limits import GUEST_CPUS_ENV, PATCH_CPUS_ENV
 from competition.gemma12b.mixed_rl.software_pytest_evidence import RequiredFailures
 
 
@@ -259,6 +259,7 @@ def test_smith_controls_and_verdicts_are_bound_to_grader_allocation(tmp_path, mo
         output.write_text(json.dumps(evidence))
 
     monkeypatch.setattr(software_native, "run", run_control)
+    monkeypatch.setenv(GUEST_CPUS_ENV, "4")
     monkeypatch.setenv(PATCH_CPUS_ENV, "2")
     software_native.calibrate(iid)
     legacy = (tmp_path / "positive.json").read_bytes()
@@ -273,6 +274,20 @@ def test_smith_controls_and_verdicts_are_bound_to_grader_allocation(tmp_path, mo
     with pytest.raises(ValueError, match="Mismatched"):
         rewards.grade(task, json.loads(legacy))
 
+    monkeypatch.setenv(GUEST_CPUS_ENV, "8")
+    assert not rewards.has_controls(iid)
+    software_native.calibrate(iid)
+    larger = json.loads((tmp_path / "controls-4cpu-8vcpu/positive.json").read_bytes())
+    assert larger["report"]["binding"]["grading_resources"] == {"cpus": 4, "memory_gib": 8, "guest_cpus": 8}
+    assert rewards.grade(task, larger) == 1.0
+    with pytest.raises(ValueError, match="Mismatched"):
+        rewards.grade(task, high)
+
+    monkeypatch.setenv(GUEST_CPUS_ENV, "4")
+    assert rewards.grade(task, high) == 1.0
+    with pytest.raises(ValueError, match="Mismatched"):
+        rewards.grade(task, larger)
+
     monkeypatch.setenv(PATCH_CPUS_ENV, "2")
     assert (tmp_path / "positive.json").read_bytes() == legacy
     assert rewards.grade(task, json.loads(legacy)) == 1.0
@@ -281,11 +296,13 @@ def test_smith_controls_and_verdicts_are_bound_to_grader_allocation(tmp_path, mo
 
 
 def test_software_actor_uses_controller_grading_profile(tmp_path, monkeypatch):
+    monkeypatch.setenv(GUEST_CPUS_ENV, "8")
     monkeypatch.setenv(PATCH_CPUS_ENV, "4")
     guest = SimpleNamespace(instance="test__issue", acquire=lambda _: "mock-socket")
 
     def run_actor(args, *, env, **kwargs):
         assert args[-1] == "mock-socket"
+        assert env[GUEST_CPUS_ENV] == "8"
         assert env[PATCH_CPUS_ENV] == "4"
         (tmp_path / "actor-evidence.json").write_text(json.dumps({"patch": ""}))
 

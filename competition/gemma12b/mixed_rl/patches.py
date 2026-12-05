@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 
 from competition.gemma12b.mixed_rl.pool import BASE, ROOT, atomic, canonical, digest
 from competition.gemma12b.mixed_rl.software_gym import directory as gym_directory
-from competition.gemma12b.mixed_rl.software_limits import patch_cpus
+from competition.gemma12b.mixed_rl.software_limits import guest_cpus, patch_cpus
 from competition.gemma12b.mixed_rl.software_reward import asset_dir, control_directory, grade
 
 WORKER = Path(__file__).with_name("software_worker.sh")
@@ -74,6 +74,9 @@ def grade_patches(task, patches, *, guest_socket=None):
     cpus = patch_cpus()
     if cpus != 2:
         identity.append(cpus)
+    guest = guest_cpus()
+    if guest != 4:
+        identity.append(guest)
     folder = BASE / "software/patch-cache" / digest(canonical(identity))
     folder.mkdir(parents=True, exist_ok=True)
     results = {}

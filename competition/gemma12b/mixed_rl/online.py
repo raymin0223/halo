@@ -23,7 +23,13 @@ from competition.gemma12b.mixed_rl.oprd_checkpoints import checkpoint_run
 from competition.gemma12b.mixed_rl.oprd_replay import actor_alias
 from competition.gemma12b.mixed_rl.pool import ROOT, atomic, canonical, catalog, verify_group
 from competition.gemma12b.mixed_rl.prepare_round import FixtureUnscorable, prepare
-from competition.gemma12b.mixed_rl.software_limits import PATCH_CPUS_ENV, patch_cpus, patch_workers
+from competition.gemma12b.mixed_rl.software_limits import (
+    GUEST_CPUS_ENV,
+    PATCH_CPUS_ENV,
+    guest_cpus,
+    patch_cpus,
+    patch_workers,
+)
 
 HERE = Path(__file__).resolve().parents[1]
 FIRST_PORT = 19380
@@ -453,15 +459,17 @@ def bind_swe_grading(run_dir):
     saved = json.loads(path.read_bytes()) if path.is_file() else None
     if saved is not None:
         os.environ.setdefault(PATCH_CPUS_ENV, str(saved["patch_cpus"]))
+        os.environ.setdefault(GUEST_CPUS_ENV, str(saved.get("guest_cpus", 4)))
     cpus = patch_cpus()
+    guest = guest_cpus()
     patch_workers(cpus)
-    settings = {"patch_cpus": cpus}
+    settings = {"patch_cpus": cpus, "guest_cpus": guest}
     if saved is not None:
-        if saved != settings:
-            raise ValueError("This run already uses another SWE patch CPU limit. Choose a new run directory.")
+        if {"guest_cpus": 4, **saved} != settings:
+            raise ValueError("This run already uses another SWE grading profile. Choose a new run directory.")
     else:
-        if cpus != 2 and any((run_dir / "rounds").glob("round-*/round.json")):
-            raise ValueError("This historical run used two CPUs per SWE patch. Choose a new run directory.")
+        if (cpus, guest) != (2, 4) and any((run_dir / "rounds").glob("round-*/round.json")):
+            raise ValueError("This historical run used the default SWE grading profile. Choose a new run directory.")
         atomic(path, canonical(settings))
 
 
@@ -565,10 +573,15 @@ if __name__ == "__main__":
     parser.add_argument("--prefix-reuse", choices=oprd100.PREFIX_REUSE_MODES, default="all")
     parser.add_argument("--replay-offload", choices=oprd100.REPLAY_OFFLOAD_MODES, default="adaptive")
     parser.add_argument("--swe-patch-cpus", type=int, choices=(2, 4), help="CPU quota per SWE patch (default: 2)")
+    parser.add_argument("--swe-guest-cpus", type=int, choices=(4, 8), help="vCPUs per SWE guest (default: 4)")
     parser.add_argument("--until-update", type=int)
     args = parser.parse_args()
     if args.swe_patch_cpus is not None:
         os.environ[PATCH_CPUS_ENV] = str(args.swe_patch_cpus)
+    if args.swe_guest_cpus is not None:
+        os.environ[GUEST_CPUS_ENV] = str(args.swe_guest_cpus)
+        if args.swe_guest_cpus == 8:
+            os.environ.setdefault(PATCH_CPUS_ENV, "4")
     try:
         patch_cpus()
     except ValueError as exc:

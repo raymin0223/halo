@@ -55,7 +55,11 @@ Measure the first complete 8×8 round. Record time from last rollout to last ver
 
 The mixed E4B controller uses four-vCPU, 12-GiB issue guests. Its default runs up to two 2-CPU, 4-GiB patch containers per guest. To run one 4-CPU, 8-GiB patch container per guest, start the mixed controller with `--swe-patch-cpus 4`. The chosen allocation is recorded with the run and restored on resume. The 4-CPU allocation uses its own empty and gold controls and patch cache, and runs the native required test suite. Model generation, actor limits, and per-case deadlines follow the existing task protocols.
 
+Set `--swe-guest-cpus 8 --swe-patch-cpus 4` to run two 4-CPU, 8-GiB patch containers concurrently in an 8-vCPU, 24-GiB guest. Each such guest reserves two four-vCPU worker slots. Four large guests fit within the NHN container's 32-CPU budget. Large guests have their own calibration receipts and patch cache.
+
 One CPU benchmark graded six identical sqlparse patches in a fresh guest per arm. Two concurrent 2-CPU containers finished in 166.27 seconds and one 4-CPU container at a time finished in 251.77 seconds. All six verdicts agreed, including the passing gold patch. These wall times include guest startup. The separate first calibration for the 4-CPU profile took 114.71 seconds and passed both controls. The comparison and its receipts are in `private_record/phase1/jobs/mixed-swe-per-patch-4cpu-diaw47gv/`.
+
+The 8-vCPU guest graded the same six patches in 168.68 seconds, including guest startup. Docker reported two running grading containers, each capped at four CPUs and 8 GiB of RAM. All six verdicts matched both prior runs. The separate large-guest calibration took 113.33 seconds. The timing comparison and receipts are in `private_record/phase1/jobs/mixed-swe-8vcpu-dual-pj2q73b1/`.
 
 ## December 4 · Source-native grading control
 

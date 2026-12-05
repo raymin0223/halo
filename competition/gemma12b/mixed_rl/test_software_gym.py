@@ -6,7 +6,7 @@ import pytest
 
 from competition.gemma12b.mixed_rl import software_evidence, software_gym
 from competition.gemma12b.mixed_rl.software_gym import reuse_pandas_extensions
-from competition.gemma12b.mixed_rl.software_limits import PATCH_CPUS_ENV
+from competition.gemma12b.mixed_rl.software_limits import GUEST_CPUS_ENV, PATCH_CPUS_ENV
 from competition.gemma12b.mixed_rl.software_reward import grading_binding
 
 
@@ -191,6 +191,7 @@ def test_gym_controls_keep_legacy_fixture_paths_and_bind_allocation(tmp_path, mo
         return software_gym.verdict(task, evidence)
 
     monkeypatch.setattr(software_gym, "run", run_control)
+    monkeypatch.setenv(GUEST_CPUS_ENV, "4")
     monkeypatch.setenv(PATCH_CPUS_ENV, "2")
     software_gym.controls(iid)
     assert software_gym.has_controls(iid)
@@ -206,3 +207,13 @@ def test_gym_controls_keep_legacy_fixture_paths_and_bind_allocation(tmp_path, mo
     with pytest.raises(ValueError, match="binding mismatch"):
         software_gym.verdict(task, json.loads(legacy))
     assert (tmp_path / "positive.json").read_bytes() == legacy
+
+    monkeypatch.setenv(GUEST_CPUS_ENV, "8")
+    assert not software_gym.has_controls(iid)
+    software_gym.controls(iid)
+    assert software_gym.has_controls(iid)
+    larger = json.loads((tmp_path / "controls-4cpu-8vcpu/positive.json").read_bytes())
+    assert larger["report"]["binding"]["grading_resources"] == {"cpus": 4, "memory_gib": 8, "guest_cpus": 8}
+    assert software_gym.verdict(task, larger) == 1.0
+    with pytest.raises(ValueError, match="binding mismatch"):
+        software_gym.verdict(task, high)

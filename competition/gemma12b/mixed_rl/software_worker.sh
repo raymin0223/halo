@@ -14,6 +14,16 @@ if [[ -z ${HALO_SWE_LAUNCH_COPY:-} ]]; then
 fi
 vm=$root/private_record/phase1/swe-vm
 fixture=$root/private_record/phase1/jobs/smith-prettytable-grader-20261204
+guest_cpus=${HALO_SWE_GUEST_CPUS-4}
+case $guest_cpus in
+    4) guest_ram=12G ;;
+    8) guest_ram=24G ;;
+    *) echo 'HALO_SWE_GUEST_CPUS must be 4 or 8' >&2; exit 2 ;;
+esac
+
+# Keep VM and image locks in the launcher rather than in the daemons it starts.
+without_launcher_locks() { "$@" 5>&- 6>&- 7>&- 8>&- 9>&-; }
+
 run_native() (
     local cwd=$1 socket=$2 module=$3
     shift 3
@@ -22,7 +32,7 @@ run_native() (
     env -i PATH="$fixture/bin:/usr/local/bin:/usr/bin:/bin" LC_ALL=C.UTF-8 USER=osi_lab \
         PYTHONPATH="$root:$fixture/SWE-smith-9b74ac08118a85c39c356802f7961893af73e07f" PYTHONDONTWRITEBYTECODE=1 \
         SMITH_TRAIN_PYTHON="$py" DOCKER_HOST="unix://$socket" HALO_SWE_PATCH_CPUS="${HALO_SWE_PATCH_CPUS-2}" \
-        HALO_SWE_PATCH_WORKERS="${HALO_SWE_PATCH_WORKERS-}" \
+        HALO_SWE_PATCH_WORKERS="${HALO_SWE_PATCH_WORKERS-}" HALO_SWE_GUEST_CPUS="$guest_cpus" \
         "$py" -m "competition.gemma12b.mixed_rl.$module" "$@"
 )
 if [[ ${1:-} == --reuse-guest ]]; then
@@ -34,6 +44,12 @@ if [[ ${1:-} == --reuse-guest ]]; then
     guest_dir=${socket%/*}
     if [[ ! -S $socket || ! -f $guest_dir/instance || $(<"$guest_dir/instance") != "$4" ]]; then
         echo 'Missing live socket for this SWE issue.' >&2
+        exit 75
+    fi
+    active_guest_cpus=4
+    if [[ -f $guest_dir/guest-cpus ]]; then active_guest_cpus=$(<"$guest_dir/guest-cpus"); fi
+    if [[ $guest_cpus != "$active_guest_cpus" ]]; then
+        echo 'Live SWE guest CPU count does not match this grading request.' >&2
         exit 75
     fi
     # Native harnesses write per-issue logs relative to cwd. Each batch gets a fresh directory.
@@ -77,12 +93,32 @@ for ((i=0; i<${#args[@]}; i++)); do
 done
 slot_root=$root/private_record/phase1/mixed-rl/software/worker-slots
 mkdir -p "$slot_root"
-for slot in {0..7}; do
-    exec 9>"$slot_root/$slot.lock"
-    if flock -n 9; then break; fi
+exec 4>"$slot_root/allocation.lock"
+flock -x 4
+slot=
+for candidate in {0..7}; do
+    exec 9>"$slot_root/$candidate.lock"
+    if flock -n 9; then
+        slot=$candidate
+        break
+    fi
     exec 9>&-
-    if [[ $slot == 7 ]]; then echo 'All eight grading slots are occupied' >&2; exit 75; fi
 done
+if [[ -z $slot ]]; then echo 'All eight grading slots are occupied' >&2; exit 75; fi
+if [[ $guest_cpus == 8 ]]; then
+    extra_slot=
+    for candidate in {0..7}; do
+        if [[ $candidate == "$slot" ]]; then continue; fi
+        exec 5>"$slot_root/$candidate.lock"
+        if flock -n 5; then
+            extra_slot=$candidate
+            break
+        fi
+        exec 5>&-
+    done
+    if [[ -z $extra_slot ]]; then echo 'Two grading slots are needed for an 8-vCPU guest' >&2; exit 75; fi
+fi
+exec 4>&-
 # The backing image is shared with the existing SWE evaluator, whose writes use this lock exclusively.
 exec 8<>"$vm/worker.lock"
 flock -s -n 8 || { echo 'Shared SWE backing image is in use by a writer' >&2; exit 75; }
@@ -105,27 +141,33 @@ elif [[ -s "$cache/guest.qcow2" ]]; then
 fi
 port=$((23960 + slot))
 work=$(mktemp -d /tmp/halo-swe-XXXXXXXX)
+guest_is_live() {
+    [[ -r /proc/$1/cmdline ]] && tr '\0' '\n' <"/proc/$1/cmdline" | grep -Fxq "halo-mixed-$slot"
+}
 cleanup() {
+    local pid
     if [[ -f "$work/qemu.pid" ]]; then
         pid=$(cat "$work/qemu.pid")
-        if [[ -r /proc/$pid/cmdline ]] && tr '\0' '\n' <"/proc/$pid/cmdline" | grep -Fxq "halo-mixed-$slot"; then
+        if guest_is_live "$pid"; then
             kill "$pid" 2>/dev/null || true
-            for _ in {1..20}; do [[ -r /proc/$pid/cmdline ]] || break; sleep 0.1; done
+            for _ in {1..20}; do guest_is_live "$pid" || break; sleep 0.1; done
+            if guest_is_live "$pid"; then kill -KILL "$pid" 2>/dev/null || true; fi
         fi
     fi
     rm -rf "$work"
 }
 trap cleanup EXIT
+trap 'exit 143' TERM
 export QEMU_MODULE_DIR="$q/usr/lib/x86_64-linux-gnu/qemu"
 export LD_LIBRARY_PATH="$q/usr/lib/x86_64-linux-gnu"
 "$q/usr/bin/qemu-img" create -q -f qcow2 -F qcow2 -b "$backing" "$work/guest.qcow2"
-"$q/usr/bin/qemu-system-x86_64" -name "halo-mixed-$slot" -machine q35 -accel tcg,thread=multi \
-    -cpu max -smp 4 -m 12G -nodefaults -display none -monitor none -daemonize -pidfile "$work/qemu.pid" \
+without_launcher_locks "$q/usr/bin/qemu-system-x86_64" -name "halo-mixed-$slot" -machine q35 -accel tcg,thread=multi \
+    -cpu max -smp "$guest_cpus" -m "$guest_ram" -nodefaults -display none -monitor none -daemonize -pidfile "$work/qemu.pid" \
     -L "$q/usr/share/qemu" -bios "$q/usr/share/seabios/bios-256k.bin" -serial "file:$work/serial.log" \
     -drive "if=none,id=guest,file=$work/guest.qcow2,format=qcow2" -device virtio-blk-pci,drive=guest,bootindex=1 \
     -drive "if=none,id=seed,file=$vm/cloud-seed.iso,readonly=on,format=raw" -device virtio-blk-pci,drive=seed \
     -drive "if=none,id=image,file=$image_tar,readonly=on,format=raw" -device virtio-blk-pci,drive=image,serial=haloimage \
-    -netdev "user,id=nat,restrict=on,hostfwd=tcp:127.0.0.1:$port-:22" -device virtio-net-pci,netdev=nat,romfile= 8>&- 9>&-
+    -netdev "user,id=nat,restrict=on,hostfwd=tcp:127.0.0.1:$port-:22" -device virtio-net-pci,netdev=nat,romfile=
 unset LD_LIBRARY_PATH
 ssh_opts=(-o BatchMode=yes -o ConnectTimeout=3 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
     -o "UserKnownHostsFile=$vm/guest-knownhosts" -o 'HostKeyAlias=[127.0.0.1]:23952' -i "$vm/vm-access-ed25519" -p "$port")
@@ -151,10 +193,11 @@ if [[ ${warm:-false} == true ]]; then
     mv "$cache/guest.tmp" "$cache/guest.qcow2"
     exit 0
 fi
-ssh -fNT -M -S "$work/ssh.sock" "${ssh_opts[@]}" -o ExitOnForwardFailure=yes \
-    -L "$work/docker.sock:/var/run/docker.sock" evaluator@127.0.0.1 8>&- 9>&-
+without_launcher_locks ssh -fNT -M -S "$work/ssh.sock" "${ssh_opts[@]}" -o ExitOnForwardFailure=yes \
+    -L "$work/docker.sock:/var/run/docker.sock" evaluator@127.0.0.1
 if [[ -n ${actor_ready:-} ]]; then
     printf '%s\n' "$instance" > "$work/instance"
+    printf '%s\n' "$guest_cpus" > "$work/guest-cpus"
     printf '%s\n' "$work/docker.sock" > "$actor_ready.tmp"
     mv "$actor_ready.tmp" "$actor_ready"
     # The owner holds stdin open until the last independent rollout container is gone.
@@ -163,4 +206,4 @@ if [[ -n ${actor_ready:-} ]]; then
 fi
 # Arguments are absolute paths because native harness logs are isolated per guest invocation.
 if [[ ${batch:-false} == true ]]; then module=software_batch; fi
-run_native "$work" "$work/docker.sock" "$module" "$@"
+without_launcher_locks run_native "$work" "$work/docker.sock" "$module" "$@"

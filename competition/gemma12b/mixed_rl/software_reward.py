@@ -13,7 +13,7 @@ from pathlib import Path
 
 from competition.gemma12b.mixed_rl import software_evidence, software_syntax
 from competition.gemma12b.mixed_rl.pool import atomic, canonical, smith_inline_f2p_paths
-from competition.gemma12b.mixed_rl.software_limits import patch_cpus, patch_memory_gib
+from competition.gemma12b.mixed_rl.software_limits import guest_cpus, patch_cpus, patch_memory_gib
 
 ROOT = Path(__file__).resolve().parents[3]
 FIXTURE = ROOT / "private_record/phase1/jobs/smith-prettytable-grader-20261204"
@@ -72,6 +72,9 @@ def asset_dir(iid):
 def control_directory(fixture_dir):
     """Keep default receipts at their legacy paths and isolate other grader allocations."""
     cpus = patch_cpus()
+    guest = guest_cpus()
+    if guest != 4:
+        return fixture_dir / f"controls-{cpus}cpu-{guest}vcpu"
     return fixture_dir if cpus == 2 else fixture_dir / f"controls-{cpus}cpu"
 
 
@@ -79,7 +82,11 @@ def grading_binding(pin):
     cpus = patch_cpus()
     if cpus == 2:
         return pin
-    return {**pin, "grading_resources": {"cpus": cpus, "memory_gib": patch_memory_gib(cpus)}}
+    resources = {"cpus": cpus, "memory_gib": patch_memory_gib(cpus)}
+    guest = guest_cpus()
+    if guest != 4:
+        resources["guest_cpus"] = guest
+    return {**pin, "grading_resources": resources}
 
 
 def bundle_for(iid):

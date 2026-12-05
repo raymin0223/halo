@@ -263,18 +263,31 @@ def test_patch_cache_uses_warm_socket_only_for_missing_distinct_diffs(tmp_path, 
     assert patches.grade_patches(task, diffs) == [1, 0, 1]
     assert calls == [("issue", 2, 2100, "warm"), ("issue", 2, 2100, None)]
 
+    monkeypatch.setenv("HALO_SWE_GUEST_CPUS", "8")
+    assert patches.grade_patches(task, diffs) == [1, 0, 1]
+    assert patches.grade_patches(task, diffs) == [1, 0, 1]
+    assert calls[-2:] == [("issue", 2, 2100, None)] * 2 and len(calls) == 3
+
 
 def test_swe_profile_resumes_the_saved_cpu_limit(tmp_path, monkeypatch):
     monkeypatch.delenv("HALO_SWE_PATCH_WORKERS", raising=False)
     monkeypatch.setenv("HALO_SWE_PATCH_CPUS", "4")
+    monkeypatch.setenv("HALO_SWE_GUEST_CPUS", "8")
     online.bind_swe_grading(tmp_path)
     monkeypatch.delenv("HALO_SWE_PATCH_CPUS")
+    monkeypatch.delenv("HALO_SWE_GUEST_CPUS")
     online.bind_swe_grading(tmp_path)
     assert os.environ["HALO_SWE_PATCH_CPUS"] == "4"
+    assert os.environ["HALO_SWE_GUEST_CPUS"] == "8"
 
-    monkeypatch.setenv("HALO_SWE_PATCH_CPUS", "2")
-    with pytest.raises(ValueError, match="already uses another SWE patch CPU limit"):
+    monkeypatch.setenv("HALO_SWE_GUEST_CPUS", "4")
+    with pytest.raises(ValueError, match="already uses another SWE grading profile"):
         online.bind_swe_grading(tmp_path)
+
+    (tmp_path / "swe-grading.json").write_text('{"patch_cpus":4}')
+    monkeypatch.delenv("HALO_SWE_GUEST_CPUS")
+    online.bind_swe_grading(tmp_path)
+    assert os.environ["HALO_SWE_GUEST_CPUS"] == "4"
 
 
 def test_inconclusive_patch_retains_bounded_native_diagnostics_separately(tmp_path, monkeypatch):

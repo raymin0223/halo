@@ -13,7 +13,7 @@ from tempfile import TemporaryFile
 from threading import Lock
 
 from competition.gemma12b.mixed_rl.pool import ROOT
-from competition.gemma12b.mixed_rl.software_limits import PATCH_CPUS_ENV, patch_cpus
+from competition.gemma12b.mixed_rl.software_limits import GUEST_CPUS_ENV, PATCH_CPUS_ENV, guest_cpus, patch_cpus
 
 WORKER = Path(__file__).with_name("software_worker.sh")
 RUNTIME = ROOT / "private_record/.venv-openhands/bin/python"
@@ -113,6 +113,7 @@ def run_software(row, student, seed, episode_dir, *, guest=None):
                 "LC_ALL": "C.UTF-8",
                 "LITELLM_LOCAL_MODEL_COST_MAP": "True",
                 "DO_NOT_TRACK": "1",
+                GUEST_CPUS_ENV: str(guest_cpus()),
                 PATCH_CPUS_ENV: str(patch_cpus()),
             },
         )

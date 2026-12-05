@@ -9,13 +9,22 @@ from unittest.mock import patch
 
 PATCH_CPUS_ENV = "HALO_SWE_PATCH_CPUS"
 PATCH_WORKERS_ENV = "HALO_SWE_PATCH_WORKERS"
-GUEST_CPUS = 4
+GUEST_CPUS_ENV = "HALO_SWE_GUEST_CPUS"
+
+
+def guest_cpus():
+    value = os.environ.get(GUEST_CPUS_ENV, "4")
+    if value not in ("4", "8"):
+        raise ValueError(f"{GUEST_CPUS_ENV} must be 4 or 8")
+    return int(value)
 
 
 def patch_cpus():
     value = os.environ.get(PATCH_CPUS_ENV, "2")
     if value not in ("2", "4"):
         raise ValueError(f"{PATCH_CPUS_ENV} must be 2 or 4")
+    if guest_cpus() == 8 and value != "4":
+        raise ValueError(f"An 8-vCPU SWE guest requires {PATCH_CPUS_ENV}=4")
     return int(value)
 
 
@@ -24,7 +33,7 @@ def patch_memory_gib(cpus):
 
 
 def patch_workers(cpus):
-    maximum = GUEST_CPUS // cpus
+    maximum = guest_cpus() // cpus
     workers = int(os.environ.get(PATCH_WORKERS_ENV) or maximum)
     if not 1 <= workers <= maximum:
         raise ValueError(f"{PATCH_WORKERS_ENV} must be between 1 and {maximum} with {cpus} CPUs per patch")
