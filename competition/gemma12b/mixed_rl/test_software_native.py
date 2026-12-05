@@ -1,5 +1,7 @@
 """Regression checks for overlapping SWE-smith pytest file lists."""
 
+import json
+
 from competition.gemma12b.mixed_rl import software_evidence
 from competition.gemma12b.mixed_rl.software_native import unique_pytest_files
 from competition.gemma12b.mixed_rl.software_reward import digest
@@ -34,3 +36,30 @@ def test_native_call_evidence_for_uninitialized_local():
         "call_failures": {"required_sql": "UnboundLocalError", "offline_db": "ConnectionError"},
     }
     assert software_evidence.failures(receipt, "fixture") == {"required_sql"}
+
+
+def test_case_deadline_preserves_only_bound_native_diagnostics(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    folder = tmp_path / "native"
+    folder.mkdir()
+    destination = tmp_path / "logs-model-patch"
+    binding = {"dataset_revision": "fixture"}
+    patch = b"model patch"
+    limits = {"status": "deadline", "whole_case_timeout_seconds": 300}
+    marker = tmp_path / "run-limits.json"
+
+    (folder / "eval.sh").touch()
+    marker.write_text(json.dumps(limits))
+    software_evidence.preserve_case_deadline("run", folder, destination, binding, patch)
+    assert not destination.exists()
+
+    marker.write_text(json.dumps({**limits, "actual_container_limits": [{"NanoCpus": 2_000_000_000}]}))
+    software_evidence.preserve_case_deadline("run", folder, destination, binding, patch)
+    assert json.loads((destination / "native-receipt.json").read_text()) == {
+        "status": "timeout",
+        "source_timeout": 300,
+        "deadline": "whole_case",
+        "binding": binding,
+        "patch_sha256": digest(patch),
+    }
+    assert not (tmp_path / "model-patch.json").exists()

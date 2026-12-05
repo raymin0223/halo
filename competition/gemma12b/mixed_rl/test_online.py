@@ -18,7 +18,15 @@ import httpx
 import pytest
 
 from competition.gemma12b.agents.serving import ReplicaRoutes, route_students
-from competition.gemma12b.mixed_rl import online, oprd100, patches, software_batch, software_rollout, tool_rollout
+from competition.gemma12b.mixed_rl import (
+    online,
+    oprd100,
+    patches,
+    rewards,
+    software_batch,
+    software_rollout,
+    tool_rollout,
+)
 from competition.gemma12b.mixed_rl.pool import DOMAINS, draw
 from competition.gemma12b.mixed_rl.routing import RouteLabels
 from competition.gemma12b.mixed_rl.software_limits import PATCH_CPUS_ENV
@@ -33,7 +41,11 @@ def local_round(monkeypatch):
 
     def sample(task, student, seed):
         calls.append((task["id"], seed))
-        return {"patch": "test patch", "student_turns": [{"served_model": student[0]}]}
+        return {
+            "patch": "test patch",
+            "student_turns": [{"served_model": student[0]}],
+            "assistant_output_tokens": [1],
+        }
 
     def tool(task, student, seed, path):
         return sample(task, student, seed)
@@ -221,7 +233,8 @@ def test_each_issue_keeps_one_guest_through_native_grading(tmp_path, local_round
             del active[uid]
             closes.append(uid)
 
-    def grade(task, samples, *, guest_socket):
+    def grade(task, samples, *, guest_socket, round_folder):
+        assert round_folder == tmp_path
         uid = task["id"]
         grades.append((uid, guest_socket, active.get(uid), len(samples)))
         return [1, 1]
@@ -235,6 +248,47 @@ def test_each_issue_keeps_one_guest_through_native_grading(tmp_path, local_round
     collect(tmp_path, local_round, set())
     assert sorted(grades) == [(f"software-{i}", None, None, 2) for i in range(2)]
     assert len(closes) == 2 and not active
+
+
+def test_native_timeout_leaves_one_issue_ungraded_and_uses_same_round_for_final_grading(
+    tmp_path, local_round, monkeypatch, capsys
+):
+    manifest, tasks, _, _ = local_round
+    calls = []
+    proof = {"patch_sha256": "1234abcdef12", "source_timeout": 240}
+
+    def grade(task, samples, *, guest_socket=None, round_folder):
+        assert round_folder == tmp_path
+        calls.append((task["id"], guest_socket))
+        if task["id"] == "software-0":
+            raise patches.SWETestTimeout(task["id"], proof)
+        return [0.0, 1.0]
+
+    monkeypatch.setattr(patches, "grade_patches", grade)
+    monkeypatch.setattr(rewards, "replay_digest", lambda _: "test replay digest")
+    monkeypatch.setattr(rewards, "score", lambda *_: (0.0, 0.0))
+    collect(tmp_path, local_round, set())
+    captured = capsys.readouterr().out
+    assert "SWE test timed out and its group will be excluded" in captured
+    assert "will retry" not in captured
+
+    receipts = (json.loads(line) for line in (tmp_path / "receipts.jsonl").read_text().splitlines())
+    graded = rewards.grade_phase(manifest, tasks.values(), receipts, round_folder=tmp_path)
+    groups = {group["id"]: group for group in graded["groups"]}
+    timeout = groups["software-0"]
+    assert timeout["status"] == "invalid_group"
+    assert timeout["outcomes"] == [{"error": f"SWETestTimeout: {patches.SWETestTimeout('software-0', proof)}"}] * 2
+    assert groups["software-1"]["status"] == "update"
+    assert {o["advantage"] for o in groups["software-1"]["outcomes"]} == {-0.5, 0.5}
+    assert Counter(calls) == Counter(
+        [
+            ("software-0", "socket-software-0"),
+            ("software-1", "socket-software-1"),
+            ("software-0", None),
+            ("software-1", None),
+        ]
+    )
+    oprd100.ensure_grading_healthy(graded)
 
 
 def test_patch_cache_uses_warm_socket_only_for_missing_distinct_diffs(tmp_path, monkeypatch):

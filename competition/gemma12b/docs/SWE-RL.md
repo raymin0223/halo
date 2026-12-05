@@ -61,6 +61,8 @@ One CPU benchmark graded six identical sqlparse patches in a fresh guest per arm
 
 The 8-vCPU guest graded the same six patches in 168.68 seconds, including guest startup. Docker reported two running grading containers, each capped at four CPUs and 8 GiB of RAM. All six verdicts matched both prior runs. The separate large-guest calibration took 113.33 seconds. The timing comparison and receipts are in `private_record/phase1/jobs/mixed-swe-8vcpu-dual-pj2q73b1/`.
 
+In mixed RL, a bound native test timeout excludes the issue's full rollout group from the current update. The controller records the timeout for that patch and fixture in the round directory, so final grading can reuse the inconclusive outcome. A worker outage without a bound deadline follows the existing retry path. A timed-out issue can be drawn again in a later round.
+
 ## December 4 · Source-native grading control
 
 One SWE-smith PrettyTable formatting issue exercised the training test order in isolated, warm containers. The stock grader ran 11 F2P and 188 P2P tests. The original bug failed all 11 F2P tests. The ordered run stopped after the first required assertion in 23.45 seconds wall time versus 28.34 seconds for the full bug run. The reference fix passed all 199 required tests in both orders (26.95 seconds ordered, 26.59 seconds stock). Each run had 2 vCPUs, 4 GiB and a 256-process limit. This timing covers one issue with one grader. The five native runs, limits and individual test names are in `private_record/phase1/jobs/smith-prettytable-grader-20261204/PREFLIGHT.md`.

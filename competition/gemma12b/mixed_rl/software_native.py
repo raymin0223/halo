@@ -211,17 +211,16 @@ def run(iid, patch_path, output_path, *, control_run=False, select_required=Fals
                 is_gold=False,
             )
     except GradingDeadline:
-        if control_run:
-            software_evidence.preserve_control_deadline(
-                run_id,
-                RUN_EVALUATION_LOG_DIR / run_id / iid,
-                output_path.parent / ("logs-" + output_path.stem),
-                expected,
-                patch_path.read_bytes(),
-            )
+        software_evidence.preserve_case_deadline(
+            run_id,
+            RUN_EVALUATION_LOG_DIR / run_id / iid,
+            output_path.parent / ("logs-" + output_path.stem),
+            expected,
+            patch_path.read_bytes(),
+        )
         raise
     if status["status"] != "completed":
-        if control_run:
+        if control_run or status["status"] == "timeout":
             software_evidence.preserve(
                 RUN_EVALUATION_LOG_DIR / run_id / iid,
                 output_path.parent / ("logs-" + output_path.stem),

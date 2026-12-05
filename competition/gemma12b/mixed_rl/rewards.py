@@ -56,16 +56,16 @@ def score(task, evidence):
     return float(raw), float(raw) - penalty
 
 
-def software_batch(task, entries):
+def software_batch(task, entries, *, round_folder=None):
     from competition.gemma12b.mixed_rl.patches import grade_patches
 
     evidence = [entry["evidence"] for entry in entries]
     penalties = [output_length_penalty(e["assistant_output_tokens"]) for e in evidence]
-    rewards = grade_patches(task, [e["patch"] for e in evidence])
+    rewards = grade_patches(task, [e["patch"] for e in evidence], round_folder=round_folder)
     return [(r, r - penalty) for r, penalty in zip(rewards, penalties, strict=True)]
 
 
-def adjudicate(manifest, rows, receipts, workers=8):
+def adjudicate(manifest, rows, receipts, workers=8, *, round_folder=None):
     tasks = {t["id"]: t for t in rows}
     for group in manifest["groups"]:
         verify_group(manifest, group)
@@ -101,13 +101,15 @@ def adjudicate(manifest, rows, receipts, workers=8):
                 batch = batches[key[0]]
                 batch.append(line)
                 if len(batch) == len(g["rollouts"]):
-                    pending[pool.submit(software_batch, tasks[g["id"]], batch)] = [(key[0], e["index"]) for e in batch]
+                    future = pool.submit(software_batch, tasks[g["id"]], batch, round_folder=round_folder)
+                    pending[future] = [(key[0], e["index"]) for e in batch]
                     del batches[key[0]]
             else:
                 pending[pool.submit(score, tasks[g["id"]], line["evidence"])] = key
         for group, batch in batches.items():
             # A controller may already have receipts for some peers in a group.
-            pending[pool.submit(software_batch, tasks[batch[0]["id"]], batch)] = [(group, e["index"]) for e in batch]
+            future = pool.submit(software_batch, tasks[batch[0]["id"]], batch, round_folder=round_folder)
+            pending[future] = [(group, e["index"]) for e in batch]
         for future in as_completed(pending):
             keys = pending[future]
             many = isinstance(keys, list)
@@ -177,13 +179,13 @@ def plan_after_screen(manifest, graded):
     return plan
 
 
-def grade_phase(manifest, rows, receipts, workers=8):
+def grade_phase(manifest, rows, receipts, workers=8, *, round_folder=None):
     version = manifest["routing"]["version"]
     phase = manifest.get("phase")
     phases = {LEGACY_VERSION: (None,), SCREEN_VERSION: ("screen", "reroll"), VERSION: ("rollout",)}
     if phase not in phases.get(version, ()):
         raise ValueError("Unknown grading phase or protocol")
-    graded = adjudicate(manifest, rows, receipts, workers)
+    graded = adjudicate(manifest, rows, receipts, workers, round_folder=round_folder)
     if phase == "screen":
         return plan_after_screen(manifest, graded)
     if phase == "reroll":
@@ -213,7 +215,7 @@ if __name__ == "__main__":
     if args.actor_rows and manifest.get("phase") != "screen":
         raise ValueError("Only screening produces further rollout requests")
     _, rows = catalog(manifest["release"])
-    result = grade_phase(manifest, rows, lines(args.receipts), args.workers)
+    result = grade_phase(manifest, rows, lines(args.receipts), args.workers, round_folder=args.round.resolve().parent)
     if args.actor_rows:
         atomic(args.actor_rows, b"".join(canonical(r) + b"\n" for r in actor_rows(result, rows)))
     atomic(args.output, canonical(result))

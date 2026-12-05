@@ -81,7 +81,7 @@ def collect_one(
 
 def collect(folder, manifest, tasks, student, customer, controls, *, workers, spare=None, customer_max_tokens=None):
     # Independent domain queues keep slow guest preparation out of the other three GPU workloads.
-    from competition.gemma12b.mixed_rl.patches import grade_patches
+    from competition.gemma12b.mixed_rl.patches import SWETestTimeout, grade_patches
     from competition.gemma12b.mixed_rl.software_rollout import IssueGuest
 
     outputs = []
@@ -116,7 +116,7 @@ def collect(folder, manifest, tasks, student, customer, controls, *, workers, sp
         def warm_patch_cache(task, patches):
             guest = guests[task["id"]]
             try:
-                grade_patches(task, patches, guest_socket=guest.socket)
+                grade_patches(task, patches, guest_socket=guest.socket, round_folder=folder)
             finally:
                 guest.close()
 
@@ -229,6 +229,8 @@ def collect(folder, manifest, tasks, student, customer, controls, *, workers, sp
         for warm in warming:
             try:
                 warm.result()
+            except SWETestTimeout as exc:
+                print(f"SWE test timed out and its group will be excluded: {exc}", flush=True)
             except Exception as exc:
                 print(f"Native SWE cache warmup failed; the final grader will retry: {exc!r}", flush=True)
     if errors:

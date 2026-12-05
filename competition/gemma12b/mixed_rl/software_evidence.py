@@ -115,8 +115,8 @@ def preserve(folder, destination, report):
             shutil.copyfile(path, destination / name)
 
 
-def preserve_control_deadline(run_id, folder, dest, binding, patch_bytes):
-    """Bind a grader deadline to a real, resource-limited native control container."""
+def preserve_case_deadline(run_id, folder, dest, binding, patch_bytes):
+    """Record a deadline after a resource-limited native test container was prepared."""
     limits = json.loads(Path(run_id + "-limits.json").read_bytes())
     if limits.get("status") == "deadline" and limits.get("actual_container_limits") and (folder / "eval.sh").is_file():
         preserve(

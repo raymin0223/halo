@@ -338,6 +338,15 @@ def run(iid, model_patch, dest, calibrating=False):
     observer = software_evidence.PLUGIN.read_bytes()
     actual = {}
     original_cleanup = harness.cleanup_container
+    original_test = harness.exec_run_with_timeout
+    source_timeout = 290
+    timed_out = False
+
+    def run_test(container, command, timeout):
+        nonlocal timed_out
+        result = original_test(container, command, timeout)
+        timed_out = result[1] is True
+        return result
 
     def cleanup(client, container, *args, **kwargs):
         try:
@@ -372,28 +381,27 @@ def run(iid, model_patch, dest, calibrating=False):
         return container
 
     def execute(*unused):
-        return harness.run_instance(spec, pred, False, False, client, run_id, timeout=290)
+        return harness.run_instance(spec, pred, False, False, client, run_id, timeout=source_timeout)
 
     folder = Path("logs/run_evaluation") / run_id / "policy" / spec.instance_id
     try:
-        with patch.object(harness, "build_container", prebuilt), patch.object(harness, "cleanup_container", cleanup):
-            final = bounded_run(execute, pred, row, run_id, source_seconds=290)
+        with (
+            patch.object(harness, "build_container", prebuilt),
+            patch.object(harness, "cleanup_container", cleanup),
+            patch.object(harness, "exec_run_with_timeout", run_test),
+        ):
+            final = bounded_run(execute, pred, row, run_id, source_seconds=source_timeout)
     except GradingDeadline:
-        if calibrating:
-            software_evidence.preserve_control_deadline(
-                run_id, folder, dest.parent / ("logs-" + dest.stem), pin, model_patch.read_bytes()
-            )
+        software_evidence.preserve_case_deadline(run_id, folder, dest.parent / ("logs-" + dest.stem), pin, patch_data)
         raise
     if not final:
-        if calibrating:
-            output = folder / "test_output.txt"
-            timed_out = output.is_file() and output.read_bytes().endswith(b"Timeout error: 290 seconds exceeded.")
+        if calibrating or timed_out:
             software_evidence.preserve(
                 folder,
                 dest.parent / ("logs-" + dest.stem),
                 {
                     "status": "timeout" if timed_out else "no_native_report",
-                    "source_timeout": 290,
+                    "source_timeout": source_timeout,
                     "binding": pin,
                     "patch_sha256": digest(patch_text.encode()),
                 },
