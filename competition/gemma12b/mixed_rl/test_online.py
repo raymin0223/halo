@@ -239,6 +239,27 @@ def test_patch_cache_uses_warm_socket_only_for_missing_distinct_diffs(tmp_path, 
     assert calls == [("issue", 2, 2100, "warm")]
 
 
+def test_inconclusive_patch_retains_bounded_native_diagnostics_separately(tmp_path, monkeypatch):
+    task = {"id": "issue", "source": "swe_smith", "env": {"dataset_revision": "r"}}
+
+    def run(uid, spec, timeout, *, guest_socket):
+        receipt = Path(json.loads(spec.read_text())["receipt"])
+        logs = receipt.with_name("logs-" + receipt.stem)
+        logs.mkdir()
+        (logs / "native-receipt.json").write_bytes(b"{}")
+        (logs / "test_output.txt").write_bytes(b"x" * (2 * 1024**2 + 1))
+        return 1
+
+    monkeypatch.setattr(patches, "run_worker", run)
+    monkeypatch.setattr(patches, "BASE", tmp_path)
+    with pytest.raises(RuntimeError, match="incomplete"):
+        patches.grade_patches(task, ["unscorable"])
+    folder = next((tmp_path / "software/patch-cache").iterdir())
+    assert not list(folder.glob("*.json"))
+    (proof,) = (folder / "diagnostics").glob("*/*")
+    assert proof.name == "native-receipt.json" and proof.read_bytes() == b"{}"
+
+
 @pytest.mark.parametrize("spare_status", [0, 75])
 def test_patch_batch_borrows_one_guest_and_falls_back_when_busy(tmp_path, monkeypatch, spare_status):
     jobs = [{"patch": str(i)} for i in range(5)]

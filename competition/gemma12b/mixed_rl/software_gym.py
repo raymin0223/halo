@@ -346,7 +346,12 @@ def run(iid, model_patch, dest, calibrating=False):
         software_evidence.preserve(folder, dest.parent / ("logs-" + dest.stem), report)
     evidence = {"patch": patch_text, "patch_sha256": phash, "report": report}
     task = {"id": iid, "source": "swe_gym", "env": {"dataset_revision": pin["dataset_revision"]}}
-    raw = verdict(task, evidence)
+    try:
+        raw = verdict(task, evidence)
+    except ValueError:
+        if not calibrating:
+            software_evidence.preserve(folder, dest.parent / ("logs-" + dest.stem), report)
+        raise
     tmp = dest.with_name(dest.name + "." + uuid.uuid4().hex + ".tmp")
     tmp.write_text(json.dumps(evidence) + "\n")
     tmp.replace(dest)

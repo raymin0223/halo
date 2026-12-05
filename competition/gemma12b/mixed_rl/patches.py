@@ -69,6 +69,14 @@ def grade_batch(uid, work, jobs, guest_socket):
     return status or spare_status
 
 
+def retain_diagnostics(folder, receipt):
+    source = receipt.with_name("logs-" + receipt.stem)
+    for name in ("native-receipt.json", "test_output.txt", "run_instance.log"):
+        path = source / name
+        if path.is_file() and path.stat().st_size <= 2 * 1024**2:
+            atomic(folder / "diagnostics" / receipt.stem / name, path.read_bytes())
+
+
 def grade_patches(task, patches, *, guest_socket=None):
     """Return aligned raw rewards. An incomplete batch invalidates its on-policy group."""
     if not patches:
@@ -109,6 +117,8 @@ def grade_patches(task, patches, *, guest_socket=None):
                     patch = Path(job["patch"]).read_bytes().decode()
                     results[patch] = checked(task, patch, data)
                     atomic(folder / receipt.name, data)
+                else:
+                    retain_diagnostics(folder, receipt)
             if status or len(results) != len(set(patches)):
                 raise RuntimeError(f"Native SWE batch incomplete for {uid} (worker exit {status})")
     return [results[p] for p in patches]
