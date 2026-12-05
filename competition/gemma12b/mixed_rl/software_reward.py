@@ -90,6 +90,11 @@ def staged(iid):
 
 def native_inputs(iid):
     row, pin = staged(iid)
+    # This downloader bug changes pytest IDs at collection time. The upstream manifest
+    # lists each of eleven cases twice, with None on the broken checkout and a DICOM
+    # path on the repaired checkout. Require the concrete file variant for a pass.
+    if pin["fixture_sha256"] == "239f8292844b12ed51b4955a4e332013e94edc865327d8ebe0161d97aef3e710":
+        row = {**row, "FAIL_TO_PASS": [node for node in row["FAIL_TO_PASS"] if "[None-data" not in node]}
     spec = json.dumps(
         {"fail_to_pass": row["FAIL_TO_PASS"], "pass_to_pass": row["PASS_TO_PASS"], "order_verified": True}
     ).encode()
