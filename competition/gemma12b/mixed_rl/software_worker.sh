@@ -39,7 +39,7 @@ if [[ ${1:-} == --reuse-guest ]]; then
     scratch=$(mktemp -d "$guest_dir/grade-XXXXXXXX")
     trap 'rm -rf "$scratch"' EXIT
     shift 2
-    run_native "$scratch" "$socket" software_batch "$@"
+    run_native "$scratch" "$socket" software_batch --borrow-guest "$@"
     exit 0
 fi
 q=$vm/qemu-root

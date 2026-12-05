@@ -5,7 +5,6 @@ import json
 import os
 import signal
 import subprocess
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -48,27 +47,6 @@ def run_worker(uid, jobs, timeout, guest_socket=None):
             raise
 
 
-def run_jobs(uid, work, jobs, guest_socket):
-    work.mkdir(exist_ok=True)
-    spec = work / "jobs.jsonl"
-    spec.write_text("".join(json.dumps(job) + "\n" for job in jobs))
-    return run_worker(uid, spec, timeout=900 + 600 * len(jobs), guest_socket=guest_socket)
-
-
-def grade_batch(uid, work, jobs, guest_socket):
-    if len(jobs) < 4 or guest_socket is None:
-        return run_jobs(uid, work, jobs, guest_socket)
-    primary, secondary = jobs[::2], jobs[1::2]
-    with ThreadPoolExecutor(1) as pool:
-        extra = pool.submit(run_jobs, uid, work / "extra", secondary, None)
-        status = run_jobs(uid, work, primary, guest_socket)
-        spare_status = extra.result()
-    if spare_status == 75:
-        # The worker pool was occupied. These jobs can still use the original issue guest.
-        spare_status = run_jobs(uid, work / "retry", secondary, guest_socket)
-    return status or spare_status
-
-
 def retain_diagnostics(folder, receipt):
     source = receipt.with_name("logs-" + receipt.stem)
     for name in ("native-receipt.json", "test_output.txt", "run_instance.log"):
@@ -109,7 +87,9 @@ def grade_patches(task, patches, *, guest_socket=None):
             path.write_bytes(patch.encode())
             jobs.append({"patch": str(path), "receipt": str(work / (h + ".json"))})
         if jobs:
-            status = grade_batch(uid, work, jobs, guest_socket)
+            spec = work / "jobs.jsonl"
+            spec.write_text("".join(json.dumps(job) + "\n" for job in jobs))
+            status = run_worker(uid, spec, timeout=900 + 600 * len(jobs), guest_socket=guest_socket)
             for job in jobs:
                 receipt = Path(job["receipt"])
                 if receipt.is_file():

@@ -18,7 +18,7 @@ import httpx
 import pytest
 
 from competition.gemma12b.agents.serving import ReplicaRoutes, route_students
-from competition.gemma12b.mixed_rl import online, oprd100, patches, software_rollout, tool_rollout
+from competition.gemma12b.mixed_rl import online, oprd100, patches, software_batch, software_rollout, tool_rollout
 from competition.gemma12b.mixed_rl.pool import DOMAINS, draw
 from competition.gemma12b.mixed_rl.routing import RouteLabels
 
@@ -262,17 +262,25 @@ def test_inconclusive_patch_retains_bounded_native_diagnostics_separately(tmp_pa
 
 @pytest.mark.parametrize("spare_status", [0, 75])
 def test_patch_batch_borrows_one_guest_and_falls_back_when_busy(tmp_path, monkeypatch, spare_status):
-    jobs = [{"patch": str(i)} for i in range(5)]
+    jobs = []
+    for i in range(5):
+        path = tmp_path / str(i)
+        path.write_text(str(i))
+        jobs.append((path, tmp_path / f"{i}.json"))
     calls = []
 
-    def run(uid, spec, timeout, *, guest_socket):
-        items = [json.loads(line)["patch"] for line in spec.read_text().splitlines()]
-        calls.append((guest_socket, items))
-        return spare_status if guest_socket is None else 0
+    def local(uid, batch):
+        calls.append(("warm", [p.name for p, _ in batch]))
+        return 0
 
-    monkeypatch.setattr(patches, "run_worker", run)
-    assert patches.grade_batch("issue", tmp_path, jobs, "warm") == 0
-    assert (None, ["1", "3"]) in calls and ("warm", ["0", "2", "4"]) in calls
+    def extra(uid, batch):
+        calls.append(("extra", [p.name for p, _ in batch]))
+        return spare_status
+
+    monkeypatch.setattr(software_batch, "run_local", local)
+    monkeypatch.setattr(software_batch, "run_extra", extra)
+    assert software_batch.grade_batch("issue", jobs, True) == 0
+    assert ("extra", ["1", "3"]) in calls and ("warm", ["0", "2", "4"]) in calls
     assert (("warm", ["1", "3"]) in calls) == (spare_status == 75)
 
 
@@ -311,7 +319,7 @@ def test_socket_handoff_checks_issue_and_runs_the_native_batch_in_a_clean_cwd(tm
         args[-3] = "correct-issue"
         subprocess.run(args, env=env, check=True, capture_output=True)
         arguments, cwd, clean_env = json.loads(report.read_text())
-        assert arguments == ["-m", "competition.gemma12b.mixed_rl.software_batch", *args[-4:]]
+        assert arguments == ["-m", "competition.gemma12b.mixed_rl.software_batch", "--borrow-guest", *args[-4:]]
         assert clean_env["DOCKER_HOST"] == "unix://" + str(path) and clean_env["SMITH_TRAIN_PYTHON"] == str(runner)
         assert "UNRELATED_ROLLOUT_TOKEN" not in clean_env
         assert Path(cwd).parent == directory and not Path(cwd).exists()
