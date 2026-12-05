@@ -42,16 +42,20 @@ def guided_logits(
     *,
     strength: float,
     negative_scale: float,
+    guidance_direction: str = "logit-delta",
 ) -> torch.Tensor:
     """Identity forward with the paper's signed projection on a GRPO loss's logit gradient.
 
     Supply matching *final* teacher/reference logits at the IDs from student_support.
-    Reference logits can come from a frozen checkpoint or the detached current student.
+    Logit-delta guidance accepts frozen checkpoint or current student logits.
+    Reverse-KL guidance uses detached current student logits and renormalizes on the unique support.
     Leading dimensions may be a flat batch of selected assistant predictor positions.
     Both scales are absolute branch coefficients for the current optimizer step.
     """
     if not (math.isfinite(strength) and strength >= 0 and math.isfinite(negative_scale) and negative_scale >= 0):
         raise ValueError("OPRD branch strengths must be finite and nonnegative")
+    if guidance_direction not in ("logit-delta", "reverse-kl"):
+        raise ValueError(f"Unknown guidance direction: {guidance_direction}")
     if not logits.requires_grad or (strength == 0 and negative_scale == 0):
         return logits
     if (
@@ -67,7 +71,15 @@ def guided_logits(
         unique = top_ids != top_ids[..., :1]
         unique[..., 0] = True
         delta = teacher_top_logits.float() - reference_top_logits.float()
-        mean = delta.masked_fill(~unique, 0).sum(-1, keepdim=True) / unique.sum(-1, keepdim=True)
-        centered = (delta - mean).masked_fill(~unique, 0)
-        direction = centered / centered.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+        if guidance_direction == "reverse-kl":
+            probabilities = reference_top_logits.float().masked_fill(~unique, -torch.inf).softmax(-1)
+            # The softmax Jacobian cancels a shared offset. Remove one before computing
+            # the weighted mean so a constant teacher shift produces exactly zero.
+            delta = delta - delta[..., :1]
+            mean = (probabilities * delta).sum(-1, keepdim=True)
+            descent = probabilities * (delta - mean)
+        else:
+            mean = delta.masked_fill(~unique, 0).sum(-1, keepdim=True) / unique.sum(-1, keepdim=True)
+            descent = (delta - mean).masked_fill(~unique, 0)
+        direction = descent / descent.norm(dim=-1, keepdim=True).clamp_min(1e-8)
     return _ProjectVerifierGradient.apply(logits, top_ids, direction, strength, negative_scale)

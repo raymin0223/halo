@@ -108,7 +108,18 @@ def partition_replay(rows, workers, *, distribute_offloaded=False):
 
 
 def accumulate_rows(
-    student, teacher, reference, rows, *, total, strength, negative_scale, chunk_tokens, support_top_k, locks
+    student,
+    teacher,
+    reference,
+    rows,
+    *,
+    total,
+    strength,
+    negative_scale,
+    chunk_tokens,
+    support_top_k,
+    guidance_direction,
+    locks,
 ):
     device = student.get_input_embeddings().weight.device
     statistics = torch.zeros(3, device=device)
@@ -152,7 +163,15 @@ def accumulate_rows(
                     if reference is None
                     else selected_logits(reference, reference_hidden[chunk], support)
                 )
-                logits = guided_logits(logits, t, r, support, strength=strength, negative_scale=negative_scale)
+                logits = guided_logits(
+                    logits,
+                    t,
+                    r,
+                    support,
+                    strength=strength,
+                    negative_scale=negative_scale,
+                    guidance_direction=guidance_direction,
+                )
             new = sampled_logps(logits, sampled, row.top_k, row.top_p)
             ratio = (new - old[chunk]).exp()
             gain = torch.minimum(ratio * row.advantage, ratio.clamp(0.80, 1.28) * row.advantage)
@@ -185,6 +204,7 @@ def update_round(
     chunk_tokens=128,
     support_top_k=10,
     replicas=(),
+    guidance_direction="logit-delta",
 ):
     """Apply one update. With guidance enabled, a missing reference reuses the student logits."""
     if (
@@ -193,6 +213,8 @@ def update_round(
         or not all(math.isfinite(x) and x >= 0 for x in (strength, negative_scale))
     ):
         raise ValueError("Invalid OPRD chunk size or branch strength")
+    if guidance_direction == "reverse-kl" and reference is not None:
+        raise ValueError("Reverse-KL guidance requires the current student as its reference.")
     total = sum(len(r.token_ids) for r in rows)
     active = [row for row in rows if row.advantage]
     if not total or not active:
@@ -221,6 +243,7 @@ def update_round(
                 negative_scale=negative_scale,
                 chunk_tokens=chunk_tokens,
                 support_top_k=support_top_k,
+                guidance_direction=guidance_direction,
                 locks=locks,
             )
 
@@ -262,6 +285,11 @@ def run(args):
     if args.command == "revision":
         print(policy_revision(args.student))
         return
+    student_reference = args.reference_source == "student"
+    if args.guidance_direction == "reverse-kl" and not student_reference:
+        raise ValueError("--guidance-direction reverse-kl requires --reference-source student.")
+    if student_reference and args.reference is not None:
+        raise ValueError("Pass --reference only with --reference-source checkpoint.")
     manifest = json.loads(args.round.read_bytes())
     graded = json.loads(args.graded.read_bytes())
     if policy_revision(args.student) != manifest["policy"]:
@@ -277,9 +305,6 @@ def run(args):
     if not all(math.isfinite(x) and x >= 0 for x in (args.strength, args.negative_scale or 0)):
         raise ValueError("OPRD branch strengths must be finite and nonnegative")
     guided = bool(args.strength or args.negative_scale)
-    student_reference = args.reference_source == "student"
-    if student_reference and args.reference is not None:
-        raise ValueError("Pass --reference only with --reference-source checkpoint.")
     if guided:
         if args.teacher is None or (not student_reference and args.reference is None):
             raise ValueError("Guidance requires --teacher and, in checkpoint mode, --reference.")
@@ -343,6 +368,7 @@ def run(args):
         chunk_tokens=args.chunk_tokens,
         support_top_k=args.support_top_k,
         replicas=replicas,
+        guidance_direction=args.guidance_direction,
     )
     report = {
         **metrics,
@@ -358,6 +384,7 @@ def run(args):
         "teacher": str(args.teacher),
         "reference": str(args.reference) if args.reference is not None else None,
         "reference_source": args.reference_source,
+        "guidance_direction": args.guidance_direction,
         "lr": args.lr,
         "lambda_plus": args.strength,
         "lambda_minus": negative_scale,
@@ -397,6 +424,12 @@ if __name__ == "__main__":
         choices=("checkpoint", "student"),
         default="checkpoint",
         help="Subtract frozen reference logits or reuse the current student's detached logits.",
+    )
+    train.add_argument(
+        "--guidance-direction",
+        choices=("logit-delta", "reverse-kl"),
+        default="logit-delta",
+        help="Use the centered logit difference or the reverse-KL descent direction on the selected support.",
     )
     train.add_argument(
         "--devices", nargs=3, default=["cuda:0", "cuda:1", "cuda:2"], metavar=("STUDENT", "TEACHER", "REFERENCE")

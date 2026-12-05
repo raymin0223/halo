@@ -410,8 +410,8 @@ def round_servers(stack, checkpoint, policy, folder, manifest):
     return students, (customer, customer_url), rebalance
 
 
-def train(run_dir, until, *, reference_source="checkpoint"):
-    run_dir, recipe = oprd100.run_settings(run_dir, reference_source)
+def train(run_dir, until, *, reference_source="checkpoint", guidance_direction="logit-delta"):
+    run_dir, recipe = oprd100.run_settings(run_dir, reference_source, guidance_direction)
     runtime, env = training_env()
     release, rows = catalog()
     tasks = {t["id"]: t for t in rows}
@@ -466,6 +466,8 @@ def train(run_dir, until, *, reference_source="checkpoint"):
                 run_dir,
                 "--reference-source",
                 reference_source,
+                "--guidance-direction",
+                guidance_direction,
                 "update",
                 str(index),
             ],
@@ -479,10 +481,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-dir", type=Path)
     parser.add_argument("--reference-source", choices=oprd100.REFERENCE_SOURCES, default="checkpoint")
+    parser.add_argument("--guidance-direction", choices=oprd100.GUIDANCE_DIRECTIONS, default="logit-delta")
     parser.add_argument("--until-update", type=int, default=100, choices=range(1, 101))
     args = parser.parse_args()
-    target, _ = oprd100.run_settings(args.run_dir, args.reference_source)
+    target, _ = oprd100.run_settings(args.run_dir, args.reference_source, args.guidance_direction)
     target.mkdir(exist_ok=True, parents=True)
     with (target / ".online.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        train(target, args.until_update, reference_source=args.reference_source)
+        train(
+            target,
+            args.until_update,
+            reference_source=args.reference_source,
+            guidance_direction=args.guidance_direction,
+        )

@@ -34,6 +34,7 @@ def test_updater_uses_cross_model_reference_and_full_gradients(n):
 
     assert Path(value("--teacher")) == TEACHER
     assert Path(value("--reference")) == REFERENCE
+    assert value("--guidance-direction") == "logit-delta"
     assert value("--support-top-k") == "100"
     assert "--require-full-sampling" in cli
     assert "--full-loop-backprop" in cli
@@ -42,14 +43,24 @@ def test_updater_uses_cross_model_reference_and_full_gradients(n):
     assert float(value("--negative-scale")) == 0.0
 
 
-def test_detached_student_reference_selects_its_own_run_and_update(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize(
+    ("guidance_direction", "suffix", "recipe", "other_recipe"),
+    [
+        ("logit-delta", "-student-ref", oprd100.STUDENT_REFERENCE_RECIPE, oprd100.REVERSE_KL_RECIPE),
+        ("reverse-kl", "-student-ref-reverse-kl", oprd100.REVERSE_KL_RECIPE, oprd100.STUDENT_REFERENCE_RECIPE),
+    ],
+)
+def test_detached_student_reference_selects_its_own_run_and_update(
+    tmp_path, monkeypatch, capsys, guidance_direction, suffix, recipe, other_recipe
+):
     monkeypatch.setattr(oprd100, "RUN", tmp_path / "default")
-    args = Namespace(command="plan", run_dir=None, reference_source="student")
+    args = Namespace(command="plan", run_dir=None, reference_source="student", guidance_direction=guidance_direction)
     oprd100.run(args)
     plan = json.loads(capsys.readouterr().out)
     run_dir = Path(plan["run_dir"])
-    assert run_dir == tmp_path / "default-student-ref"
+    assert run_dir == tmp_path / f"default{suffix}"
     assert plan["reference_source"] == "student" and plan["teacher_reference"] is None
+    assert plan["guidance_direction"] == guidance_direction
     folder = run_dir / "rounds/round-0"
     folder.mkdir(parents=True)
     record = manifest(0)
@@ -58,19 +69,30 @@ def test_detached_student_reference_selects_its_own_run_and_update(tmp_path, mon
 
     def update(cli, **kwargs):
         assert cli[cli.index("--reference-source") + 1] == "student"
+        assert cli[cli.index("--guidance-direction") + 1] == guidance_direction
         assert "--reference" not in cli
         assert Path(cli[cli.index("--teacher") + 1]) == TEACHER
         publish(Path(cli[cli.index("--output") + 1]), 1, record)
 
     monkeypatch.setattr(oprd100.subprocess, "run", update)
-    oprd100.run(Namespace(command="update", round_index=0, run_dir=run_dir, reference_source="student"))
-    with oprd100.checkpoint_run(run_dir, STUDENT, oprd100.STUDENT_REFERENCE_RECIPE) as checkpoints:
+    args.command, args.round_index, args.run_dir = "update", 0, run_dir
+    oprd100.run(args)
+    with oprd100.checkpoint_run(run_dir, STUDENT, recipe) as checkpoints:
         assert checkpoints.update == 1
     with (
         pytest.raises(ValueError, match="different base or recipe"),
-        oprd100.checkpoint_run(run_dir, STUDENT, oprd100.RECIPE),
+        oprd100.checkpoint_run(run_dir, STUDENT, other_recipe),
     ):
-        pytest.fail("A different reference source opened this run.")
+        pytest.fail("A different guidance direction opened this run.")
+
+
+def test_reverse_kl_requires_student_reference(tmp_path):
+    args = Namespace(
+        command="draw", run_dir=tmp_path / "run", reference_source="checkpoint", guidance_direction="reverse-kl"
+    )
+    with pytest.raises(ValueError, match="requires --reference-source student"):
+        oprd100.run(args)
+    assert not args.run_dir.exists()
 
 
 def test_step20_evaluation_retries_without_repeating_the_optimizer(tmp_path, monkeypatch):

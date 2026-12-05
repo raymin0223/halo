@@ -56,3 +56,39 @@ class ProjectionTests(unittest.TestCase):
         self.assertEqual(actual[1:].count_nonzero(), 0)
         with self.assertRaises(ValueError):
             guided_logits(z, teacher, reference, ids, strength=-0.5, negative_scale=0.0)
+
+    def test_reverse_kl_projection_matches_autograd_on_unique_support(self):
+        student = torch.tensor([[2.0, 1.0, -1.0, -2.0]] * 3, requires_grad=True)
+        teacher = torch.tensor([[1.0, 3.0, 0.0, -3.0]] * 2 + [[6.0, 5.0, 3.0, 2.0]], requires_grad=True)
+        reference = student.detach().requires_grad_()
+        ids = student_support(student, torch.tensor([0, 3, 2]), topk=3)
+        self.assertEqual(ids.tolist(), [[0, 0, 1, 2], [3, 0, 1, 2], [2, 0, 1, 2]])
+        incoming = torch.tensor([[1.0, -1.0, 0.5, 0.25], [-1.0, 1.0, -0.5, 0.5], [1.0, -2.0, 3.0, -4.0]])
+        logits = guided_logits(
+            student,
+            teacher.gather(-1, ids),
+            reference.gather(-1, ids),
+            ids,
+            strength=0.5,
+            negative_scale=0.2,
+            guidance_direction="reverse-kl",
+        )
+        torch.testing.assert_close(logits, student.detach(), rtol=0, atol=0)
+        (logits * incoming).sum().backward()
+
+        expected = incoming.clone()
+        for row, (coordinates, strength) in enumerate((([0, 1, 2], 0.5), ([0, 1, 2, 3], 0.2))):
+            student_support_logits = student.detach()[row, coordinates].double().requires_grad_()
+            log_p = student_support_logits.log_softmax(dim=-1)
+            log_q = teacher.detach()[row, coordinates].double().log_softmax(dim=-1)
+            kl = (log_p.exp() * (log_p - log_q)).sum()
+            (grad,) = torch.autograd.grad(kl, student_support_logits)
+            direction = torch.nn.functional.normalize(-grad, dim=0).float()
+            alignment = incoming[row, coordinates] @ direction
+            self.assertEqual(alignment < 0, row == 0)
+            expected[row, coordinates] += strength * alignment * direction
+
+        torch.testing.assert_close(student.grad, expected)
+        torch.testing.assert_close(student.grad[2], incoming[2], rtol=0, atol=0)
+        self.assertIsNone(teacher.grad)
+        self.assertIsNone(reference.grad)

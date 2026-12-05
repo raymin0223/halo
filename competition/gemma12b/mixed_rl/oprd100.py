@@ -19,7 +19,9 @@ REFERENCE = MODELS / "gemma-4-12B-it"
 RUN = BASE / "inkling-oprd100-split-qkv"
 RECIPE = "inkling-oprd100-split-qkv-31bit-minus-12bit-v1"
 STUDENT_REFERENCE_RECIPE = "inkling-oprd100-split-qkv-31bit-minus-student-v1"
+REVERSE_KL_RECIPE = "inkling-oprd100-split-qkv-31bit-reverse-kl-v1"
 REFERENCE_SOURCES = ("checkpoint", "student")
+GUIDANCE_DIRECTIONS = ("logit-delta", "reverse-kl")
 UPDATES = 100
 ANNEAL = 45
 LR_WARMUP = 5
@@ -29,11 +31,17 @@ EVAL_UPDATE = 20
 EVAL_FOLDER = "eval-20-mean4"
 
 
-def run_settings(run_dir, reference_source):
+def run_settings(run_dir, reference_source, guidance_direction="logit-delta"):
+    if reference_source not in REFERENCE_SOURCES:
+        raise ValueError(f"Unknown reference source: {reference_source}")
+    if guidance_direction not in GUIDANCE_DIRECTIONS:
+        raise ValueError(f"Unknown guidance direction: {guidance_direction}")
+    if guidance_direction == "reverse-kl":
+        if reference_source != "student":
+            raise ValueError("Reverse-KL guidance requires --reference-source student.")
+        return (run_dir or RUN.with_name(f"{RUN.name}-student-ref-reverse-kl")).resolve(), REVERSE_KL_RECIPE
     if reference_source == "student":
         return (run_dir or RUN.with_name(f"{RUN.name}-student-ref")).resolve(), STUDENT_REFERENCE_RECIPE
-    if reference_source != "checkpoint":
-        raise ValueError(f"Unknown reference source: {reference_source}")
     return (run_dir or RUN).resolve(), RECIPE
 
 
@@ -71,7 +79,9 @@ def draw_next(checkpoints, run_dir):
     )
 
 
-def updater_command(folder, student, output, update, *, reference_source="checkpoint"):
+def updater_command(
+    folder, student, output, update, *, reference_source="checkpoint", guidance_direction="logit-delta"
+):
     rates = schedule(update)
     reference_args = (
         ["--reference-source", "student"] if reference_source == "student" else ["--reference", str(REFERENCE)]
@@ -86,6 +96,8 @@ def updater_command(folder, student, output, update, *, reference_source="checkp
         "--teacher",
         str(TEACHER),
         *reference_args,
+        "--guidance-direction",
+        guidance_direction,
         "--round",
         str(folder / "round.json"),
         "--receipts",
@@ -175,7 +187,8 @@ def ensure_grading_healthy(graded):
 
 def run(args):
     reference_source = getattr(args, "reference_source", "checkpoint")
-    run_dir, recipe = run_settings(args.run_dir, reference_source)
+    guidance_direction = getattr(args, "guidance_direction", "logit-delta")
+    run_dir, recipe = run_settings(args.run_dir, reference_source, guidance_direction)
     if args.command == "plan":
         print(
             json.dumps(
@@ -183,6 +196,7 @@ def run(args):
                     "student": str(STUDENT),
                     "teacher": str(TEACHER),
                     "reference_source": reference_source,
+                    "guidance_direction": guidance_direction,
                     "teacher_reference": str(REFERENCE) if reference_source == "checkpoint" else None,
                     "run_dir": str(run_dir),
                     "updates": UPDATES,
@@ -222,7 +236,12 @@ def run(args):
             if output is not None:
                 subprocess.run(
                     updater_command(
-                        folder, checkpoints.student, output, checkpoints.update + 1, reference_source=reference_source
+                        folder,
+                        checkpoints.student,
+                        output,
+                        checkpoints.update + 1,
+                        reference_source=reference_source,
+                        guidance_direction=guidance_direction,
                     ),
                     cwd=ROOT,
                     check=True,
@@ -236,6 +255,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-dir", type=Path)
     parser.add_argument("--reference-source", choices=REFERENCE_SOURCES, default="checkpoint")
+    parser.add_argument("--guidance-direction", choices=GUIDANCE_DIRECTIONS, default="logit-delta")
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("plan", "draw", "evaluate20"):
         commands.add_parser(name)

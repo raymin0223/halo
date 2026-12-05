@@ -80,6 +80,14 @@ python -m competition.gemma12b.mixed_rl.oprd100 --reference-source student plan
 private_record/phase1/agent-envs/tau2-venv/bin/python -u -m competition.gemma12b.mixed_rl.online --reference-source student
 ```
 
+Use `--reference-source student --guidance-direction reverse-kl` to set the projection direction to the exact reverse-KL descent on the selected support. Both policies are defined over the unique union of the sampled action and the student top 100. The descent vector is `p_student * (delta - sum(p_student * delta))`, where `delta = teacher_logits - student_logits`. The updater L2-normalizes this vector and uses the same signed GRPO gradient projection and schedule. It takes the probability weights from the student replay at the recorded loop depth, using the same teacher logits as logit-delta guidance.
+
+The reverse-KL recipe defaults to `private_record/phase1/mixed-rl/inkling-oprd100-split-qkv-student-ref-reverse-kl` and records the guidance direction in each optimizer checkpoint.
+
+```bash
+python -m competition.gemma12b.mixed_rl.oprd100 --reference-source student --guidance-direction reverse-kl plan
+```
+
 ## Run a round manually
 
 Run these commands from the repository root.
