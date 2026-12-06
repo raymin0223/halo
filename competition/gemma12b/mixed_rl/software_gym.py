@@ -10,12 +10,20 @@ import os
 import re
 import subprocess
 import sys
+import time
 import uuid
+from collections import Counter
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from unittest.mock import patch
 
-from competition.gemma12b.mixed_rl import software_evidence, software_syntax
+from competition.gemma12b.mixed_rl import software_evidence, software_offline_data, software_syntax
+from competition.gemma12b.mixed_rl.pool import atomic, canonical
+from competition.gemma12b.mixed_rl.software_limits import (
+    MODIN_PATCH_CPUS_SETUP,
+    NATIVE_TEST_SECONDS,
+    modin_patch_environment,
+)
 from competition.gemma12b.mixed_rl.software_reward import FIXTURE, ROOT, control_directory, digest, grading_binding
 
 POOL = ROOT / "private_record/phase1/mixed-rl/software"
@@ -23,10 +31,71 @@ HREV = "242429c188fcfd06aad13fce9a54d450470bf0ac"
 HARN = ROOT / "private_record/sources/swe_gym_harness" / ("SWE-Bench-Fork-" + HREV)
 CRANE = FIXTURE / "bin/crane"
 REGISTRY = re.compile(r"[a-zA-Z0-9_.-]+__[a-zA-Z0-9_.-]+-\d+")
+PANDAS_EDITABLE_CASE = ("pandas-dev__pandas-55933", "b2b27afc8a04b071661929d6247777ab8cd1bb84")
+PYDANTIC_OFFLINE_CASE = ("pydantic__pydantic-4911", "f55515820a407c5d31c45a7b0307925eecf21f34")
+MONAI_GRID_SAMPLE_CASE = ("Project-MONAI__MONAI-7000", "5a644e4edcc37e5c963e52fda6fab4c85b3ff02e")
+MONAI_RAND_AFFINE_CASE = ("Project-MONAI__MONAI-6774", "e2fa53b614f1257df6034f6a2e5de288e8d85ba8")
+MONAI_GRID_SAMPLE_SETUP = "stock-torch-default-cpu-dispatch-v1"
 MYPY_TYPEDDICT_CASE = ("python__mypy-13963", "40d04a5af0b658ae5ef6181c7f3d89a984fe3547")
 MYPY_TYPEDDICT_NODE = (
     "mypy/test/testcheck.py::TypeCheckSuite::check-typeddict.test::testCannotCreateTypedDictWithDecoratedFunction"
 )
+MONAI_NGC_NODE = "tests/ngc_bundle_download.py::TestNgcBundleDownload::test_ngc_download_bundle_1_monai_spleen_ct_segmentation"
+MONAI_RUNTIME_FAILURES = {
+    ("Project-MONAI__MONAI-3530", "9caa1d0a2d130cd7ac76d101770ab84f03a5f5eb"): (
+        "No invertible transforms have been applied",
+        "Applied OneOf transform is not invertible",
+    ),
+    ("Project-MONAI__MONAI-3678", "b4f8ff10ec94f81feb5967cac418d76b53b7adc2"): ("Unknown type: itkMatrixF44",),
+    ("Project-MONAI__MONAI-4218", "e093d0b1572f8b5b49265f856955cb63fcd39bad"): (
+        "The default implementation of __deepcopy__() for non-wrapper subclasses only works for subclass types "
+        "that implement new_empty()",
+    ),
+    ("Project-MONAI__MONAI-5433", "8b1f0c35326d162d30ebb72827ba06b65065bf3e"): ("Unknown type: itkMatrixF44",),
+    ("Project-MONAI__MONAI-6405", "79723cace5dbf3a7e9db55997e51629d08bed0ed"): (
+        "Error CropForeground getting the most recently applied invertible transform Pad",
+    ),
+}
+TYPED_LOCAL_FAILURES = {
+    ("dask__dask-7056", "b33466099cf6b9b200b6804d542efbc6bc904f30"): ("ComplexWarning", "numpy.ComplexWarning"),
+    ("dask__dask-10009", "216c7c9393d8df1014a911eceb797502999e8a51"): ("ComplexWarning", "numpy.ComplexWarning"),
+    ("dask__dask-10972", "9c20facdfb5f20e28f0e9259147283f8a7982728"): (
+        "UnicodeDecodeError",
+        "builtins.UnicodeDecodeError",
+    ),
+    ("facebookresearch__hydra-892", "7afee0976f7507c3c1b607ebd129d3408b608fa2"): (
+        "ConfigCompositionException",
+        "hydra.errors.ConfigCompositionException",
+    ),
+    ("facebookresearch__hydra-1731", "0ccf75f14db36bbedb8659102cc1b4b9bb32b8f2"): (
+        "ConfigCompositionException",
+        "hydra.errors.ConfigCompositionException",
+    ),
+    ("iterative__dvc-8251", "c73764156eeea688424bbee669b4279a8bb89b96"): (
+        "YAMLValidationError",
+        "dvc.utils.strictyaml.YAMLValidationError",
+    ),
+    ("iterative__dvc-8904", "d1c5fcc1b840ca42ab30f62342dbddf32eed1e15"): (
+        "EntryNotFound",
+        "dvc.parsing.EntryNotFound",
+    ),
+    ("pandas-dev__pandas-47794", "6db95e79297a4dcefff53ca151324949b0c956c3"): (
+        "OutOfBoundsDatetime",
+        "pandas._libs.tslibs.np_datetime.OutOfBoundsDatetime",
+    ),
+}
+RUNTIME_FAILURE_WITNESSES = {
+    ("facebookresearch__hydra-677", "5a35cd894234c736d505072f8b1e11147cf9ab02"): (
+        r"tests/test_hydra.py::test_cfg_with_package[flags2-mysql\n]",
+        "CalledProcessError",
+        "hydra_cli_package_option",
+    ),
+    ("iterative__dvc-10218", "fe008d974848b2241195d9e37afd1a6f2e323c59"): (
+        "tests/func/test_import_url.py::test_import_url_to_remote_absolute",
+        "FileNotFoundError",
+        "dvc_import_gitignore",
+    ),
+}
 
 
 def directory(iid):
@@ -38,6 +107,22 @@ def directory(iid):
 def file_hash(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def pull_image(ref, destination):
+    """Retry interrupted transfers of the same pinned image digest."""
+    for attempt in range(3):
+        command = [str(CRANE), "pull", ref, str(destination)]
+        result = subprocess.run(command, stderr=subprocess.PIPE, text=True, check=False, timeout=1800)
+        if result.returncode == 0:
+            return
+        transient = re.search(
+            r"stream error: .*INTERNAL_ERROR.*received from peer|unexpected EOF|connection reset", result.stderr, re.I
+        )
+        if attempt == 2 or not transient:
+            raise RuntimeError(f"OCI image pull failed for {ref}: {result.stderr.strip()}")
+        destination.unlink(missing_ok=True)
+        time.sleep(2**attempt)
 
 
 def prepare(iid):
@@ -63,7 +148,9 @@ def prepare(iid):
         fcntl.flock(lock, fcntl.LOCK_EX)
         ready = dest / "binding.json"
         if ready.exists():
-            source(iid)
+            _, pin = source(iid)
+            if software_offline_data.prepare_gym(dest, pin):
+                atomic(ready, (json.dumps(pin, indent=2) + "\n").encode())
             return
         path = ROOT / "private_record/sources" / env["source_file"]
         row = pq.read_table(path).slice(env["source_row"], 1).to_pylist()[0]
@@ -82,7 +169,7 @@ def prepare(iid):
         with NamedTemporaryFile(dir=dest, prefix="image-", suffix=".tar", delete=False) as tmp:
             tmp_path = Path(tmp.name)
         try:
-            subprocess.run([str(CRANE), "pull", ref, str(tmp_path)], check=True, timeout=1800)
+            pull_image(ref, tmp_path)
             tmp_path.replace(dest / "image.tar")
         finally:
             tmp_path.unlink(missing_ok=True)
@@ -101,9 +188,8 @@ def prepare(iid):
             "fixture_sha256": file_hash(dest / "fixture.json"),
             "positive_diff_sha256": digest(row["patch"].encode()),
         }
-        final = dest / "binding.tmp"
-        final.write_text(json.dumps(pin, indent=2) + "\n")
-        final.replace(ready)
+        software_offline_data.prepare_gym(dest, pin)
+        atomic(ready, (json.dumps(pin, indent=2) + "\n").encode())
 
 
 def source(iid):
@@ -112,7 +198,32 @@ def source(iid):
     pin = json.loads((dest / "binding.json").read_bytes())
     if pin["instance_id"] != iid or pin["harness_revision"] != HREV or digest(raw) != pin["fixture_sha256"]:
         raise ValueError("Invalid prepared Gym source")
-    return json.loads(raw), pin
+    row = json.loads(raw)
+    case = (iid, pin["base_commit"])
+    if case == PANDAS_EDITABLE_CASE:
+        pin["runtime_setup"] = "stock-meson-editable-extensions-v1"
+    elif case == PYDANTIC_OFFLINE_CASE:
+        pin["runtime_setup"] = "stock-pydantic-test-dependencies-v1"
+    elif case in (MONAI_GRID_SAMPLE_CASE, MONAI_RAND_AFFINE_CASE):
+        pin["runtime_setup"] = MONAI_GRID_SAMPLE_SETUP
+    elif row.get("repo", "").lower() == "modin-project/modin":
+        pin["runtime_setup"] = MODIN_PATCH_CPUS_SETUP
+    return row, pin
+
+
+def container_environment(image_env, pin, *, offline):
+    environment = {
+        "PYTEST_ADDOPTS": image_env.get("PYTEST_ADDOPTS", "")
+        + " -p software_pytest_evidence"
+        + (" -p software_pytest_offline" if offline else ""),
+        "PYTHONPATH": "/opt:" + image_env.get("PYTHONPATH", ""),
+        "HALO_SWE_GATE_SPEC": "/opt/halo-gym-spec.json",
+    }
+    if pin.get("runtime_setup") == MONAI_GRID_SAMPLE_SETUP:
+        environment["ATEN_CPU_CAPABILITY"] = "default"
+    if pin.get("runtime_setup") == MODIN_PATCH_CPUS_SETUP:
+        environment.update(modin_patch_environment(image_env))
+    return environment
 
 
 def tests(row, key):
@@ -147,6 +258,46 @@ def observed_mypy_internal_failure(text):
     )
 
 
+def observed_monai_runtime_failures(row, text):
+    """Find the pinned runtime failure in the required test's own pytest traceback."""
+    messages = MONAI_RUNTIME_FAILURES.get((row.get("instance_id"), row.get("base_commit")))
+    if messages is None:
+        return []
+    section = re.search(r"(?ms)^=+ FAILURES =+[ \t]*\r?\n(.*?)(?=^=+ |\Z)", text)
+    if section is None:
+        return []
+    blocks = re.split(r"(?m)^_+ (\S+) _+[ \t]*\r?$", section[1])
+    titles = Counter(blocks[1::2])
+    expected = re.compile(
+        r"(?m)^E[ \t]+RuntimeError: (?:" + "|".join(map(re.escape, messages)) + r")(?=[ \t\r\n.]|\Z)"
+    )
+    confirmed = {
+        title
+        for title, traceback in zip(blocks[1::2], blocks[2::2], strict=True)
+        if titles[title] == 1 and expected.search(traceback)
+    }
+    return [node for node in tests(row, "FAIL_TO_PASS") if node.partition("::")[2].replace("::", ".") in confirmed]
+
+
+def observed_monai_ngc_wrong_path(text):
+    """Confirm the bundle was verified under the prefix-free path before the failing load."""
+    title = re.escape(MONAI_NGC_NODE.partition("::")[2].replace("::", "."))
+    block = re.search(rf"(?ms)^_+ {title} _+[ \t]*\n(.*?)(?=^_+ \S+ _+[ \t]*$|^=+ |\Z)", text)
+    if block is None:
+        return False
+    failure = block[1]
+    missing = re.search(
+        r"(?m)^E[ \t]+FileNotFoundError: \[Errno 2\] No such file or directory: "
+        r"'(/tmp/tmp[\w-]+)/monai_spleen_ct_segmentation/models/model\.pt'$",
+        failure,
+    )
+    return (
+        missing is not None
+        and f" - INFO - Writing into directory: {missing[1]}/spleen_ct_segmentation." in failure
+        and " - INFO - Verified 'model.pt', md5: b418a2dc8672ce2fd98dc255036e7a3d." in failure
+    )
+
+
 def reuse_pandas_extensions(commands, row, model_patch):
     """Use the image's native extensions for Python-only edits to its exact pandas checkout."""
     install = "python -m pip install -ve . --no-build-isolation -Ceditable-verbose=true"
@@ -175,14 +326,45 @@ def reuse_pandas_extensions(commands, row, model_patch):
                 or re.fullmatch(rb"pandas/(core|tests)/[-./\w]+\.py|doc/[-./\w]+\.rst", match[1])
             ):
                 return commands
-    # If the stock image lacks a matching in-tree extension, fall back to its original build.
+    # The pinned Meson image stores its own editable extensions in the checkout's build tree.
+    extension_check = 'assert extension == root / "_libs"'
+    if (row.get("instance_id"), row["base_commit"]) == PANDAS_EDITABLE_CASE:
+        extension_check += (
+            ' or (extension.is_relative_to(root.parent / "build") and extension.parts[-2:] == ("pandas", "_libs"))'
+        )
     probe = (
         f'test "$(git rev-parse HEAD)" = {row["base_commit"]} && '
         "python -c 'from pathlib import Path; import pandas, pandas._libs.interval as ext; "
-        'root=Path("/testbed/pandas"); assert Path(pandas.__file__).resolve().parent == root; '
-        'assert Path(ext.__file__).resolve().parent == root / "_libs"\''
+        'root=Path("/testbed/pandas"); assert Path(pandas.__file__).resolve().parent == root, pandas.__file__; '
+        'extension=Path(ext.__file__).resolve().parent; '
+        f"{extension_check}, extension'"
     )
     return [s.replace(install, f"{{ {probe} || {{ {install}; }}; }}") for s in commands]
+
+
+def use_preinstalled_pydantic(commands, row):
+    if (row["instance_id"], row["base_commit"]) != PYDANTIC_OFFLINE_CASE:
+        return commands
+    install = 'export PATH="$HOME/.local/bin:$PATH"; pdm add pre-commit; make install;'
+    if commands.count(install) != 1:
+        raise ValueError("Unexpected setup command for the pinned Pydantic fixture")
+    check = (
+        f'test "$(git rev-parse HEAD)" = {row["base_commit"]} && '
+        "python -c 'from importlib.metadata import version; from importlib.util import find_spec; from pathlib import Path; "
+        "import pydantic_core, pytest; "
+        'assert Path(find_spec("pydantic").origin).resolve().parent == Path("/testbed/pydantic"); '
+        'assert version("pydantic-core") == "0.7.1"\''
+    )
+    return [f"{{ {check}; }} || exit 1" if command == install else command for command in commands]
+
+
+def use_historical_monai_torch(commands, row):
+    if (row.get("instance_id"), row.get("base_commit")) != software_offline_data.MONAI_TORCH_CASE:
+        return commands
+    first_activation = commands.index("conda activate testbed") + 1
+    wheel = "/opt/halo-offline-data/" + software_offline_data.MONAI_TORCH_WHEEL
+    install = f"python -m pip install --no-index --no-deps --force-reinstall '{wheel}' || exit 1"
+    return [*commands[:first_activation], install, *commands[first_activation:]]
 
 
 def verified_collection_syntax(observed, spec_hash, required_failures, patch_text):
@@ -243,6 +425,18 @@ def verdict(task, evidence):
     observed = report.get("actual_failures", {})
     failed = set(report["assertion_failures"]) | software_evidence.failures(observed, spec_hash)
     if (
+        (row.get("instance_id"), row.get("base_commit")) == PYDANTIC_OFFLINE_CASE
+        and observed.get("spec_sha256") == spec_hash
+        and software_evidence.typed_observer(observed.get("plugin_sha256"))
+        and observed.get("exitstatus") == 1
+    ):
+        failed.update(
+            node
+            for node in tests(row, "FAIL_TO_PASS")
+            if observed.get("call_failures", {}).get(node) == "ValidationError"
+            and observed.get("local_error_types", {}).get(node) == "pydantic_core._pydantic_core.ValidationError"
+        )
+    if (
         report.get("mypy_typeddict_internal_failure") is True
         and mypy_typeddict_case(row)
         and observed.get("spec_sha256") == spec_hash
@@ -252,6 +446,45 @@ def verdict(task, evidence):
     ):
         # The required test catches mypy's fatal internal assertion as SystemExit.
         failed.add(MYPY_TYPEDDICT_NODE)
+    if (
+        (row.get("instance_id"), row.get("base_commit")) in MONAI_RUNTIME_FAILURES
+        and observed.get("spec_sha256") == spec_hash
+        and software_evidence.typed_observer(observed.get("plugin_sha256"))
+        and observed.get("exitstatus") == 1
+    ):
+        failed.update(
+            node
+            for node in set(report.get("monai_runtime_failures", ())) & set(tests(row, "FAIL_TO_PASS"))
+            if observed.get("call_failures", {}).get(node) == "RuntimeError"
+            and observed.get("local_error_types", {}).get(node) == "builtins.RuntimeError"
+        )
+    if (
+        (row.get("instance_id"), row.get("base_commit")) == software_offline_data.MONAI_NGC_CASE
+        and "offline_data_sha256" in pin
+        and report.get("monai_ngc_wrong_path") is True
+        and observed.get("spec_sha256") == spec_hash
+        and software_evidence.typed_observer(observed.get("plugin_sha256"))
+        and observed.get("exitstatus") == 1
+        and observed.get("call_failures", {}).get(MONAI_NGC_NODE) == "FileNotFoundError"
+        and MONAI_NGC_NODE in tests(row, "FAIL_TO_PASS")
+    ):
+        failed.add(MONAI_NGC_NODE)
+    expected = TYPED_LOCAL_FAILURES.get((row.get("instance_id"), row.get("base_commit")))
+    if expected:
+        failed.update(
+            software_evidence.typed_failures(observed, spec_hash, expected).intersection(tests(row, "FAIL_TO_PASS"))
+        )
+    if expected_witness := RUNTIME_FAILURE_WITNESSES.get((row.get("instance_id"), row.get("base_commit"))):
+        node, exception_type, witness = expected_witness
+        if (
+            node in tests(row, "FAIL_TO_PASS")
+            and observed.get("spec_sha256") == spec_hash
+            and observed.get("plugin_sha256") in software_evidence.RUNTIME_WITNESS_PLUGIN_HASHES
+            and observed.get("exitstatus") == 1
+            and observed.get("call_failures", {}).get(node) == exception_type
+            and observed.get("runtime_failure_witnesses", {}).get(node) == witness
+        ):
+            failed.add(node)
     if native["resolved"] is False:
         required_failures = set().union(
             *(set(tests(row, g)).intersection(native["tests_status"][g]["failure"]) for g in groups)
@@ -276,9 +509,32 @@ def has_controls(iid):
     for name, score, expected in (("negative", 0.0, digest(b"")), ("positive", 1.0, pin["positive_diff_sha256"])):
         data = (dest / (name + ".json")).read_bytes()
         receipt = json.loads(data)
-        if digest(data) != record[name] or receipt["patch_sha256"] != expected or verdict(task, receipt) != score:
+        log = dest / f"logs-{name}/run_instance.log"
+        if (
+            digest(data) != record[name]
+            or receipt["patch_sha256"] != expected
+            or not software_evidence.completed_within_test_limit(receipt["report"], log)
+            or verdict(task, receipt) != score
+        ):
             return False
     return True
+
+
+def restore_verified_controls(task):
+    iid = task["id"]
+    fixture_dir = directory(iid)
+    folder = control_directory(fixture_dir)
+    if not (folder / "logs-negative/native-receipt.json").is_file():
+        return False
+    _, pin = source(iid)
+    pin = grading_binding(pin)
+    saved = software_evidence.recover_control_evidence(task, folder, fixture_dir / "positive.diff", pin, verdict)
+    if not saved:
+        return False
+    for name, data in saved.items():
+        atomic(folder / f"{name}.json", data)
+    atomic(folder / "controls.json", canonical({"binding": pin, **{name: digest(data) for name, data in saved.items()}}))
+    return has_controls(iid)
 
 
 def run(iid, model_patch, dest, calibrating=False):
@@ -311,6 +567,8 @@ def run(iid, model_patch, dest, calibrating=False):
     )
     patch_data = model_patch.read_bytes()
     commands = reuse_pandas_extensions(commands, row, patch_data)
+    commands = use_preinstalled_pydantic(commands, row)
+    commands = use_historical_monai_torch(commands, row)
     spec = TestSpec(
         instance_id=iid.lower(),
         repo=row["repo"].lower(),
@@ -331,6 +589,11 @@ def run(iid, model_patch, dest, calibrating=False):
     ]
     if len(images) != 1:
         raise ValueError("Expected exact stock Gym environment on the guest")
+    offline = None
+    if "offline_data_sha256" in pin:
+        offline = directory(iid) / "offline-data.tar"
+        if file_hash(offline) != pin["offline_data_sha256"]:
+            raise ValueError("Pinned Gym offline test data archive changed")
     run_id = "gym-" + uuid.uuid4().hex
     patch_text = patch_data.decode()
     pred = {"instance_id": spec.instance_id, "model_name_or_path": "policy", "model_patch": patch_text}
@@ -339,7 +602,6 @@ def run(iid, model_patch, dest, calibrating=False):
     actual = {}
     original_cleanup = harness.cleanup_container
     original_test = harness.exec_run_with_timeout
-    source_timeout = 290
     timed_out = False
 
     def run_test(container, command, timeout):
@@ -364,11 +626,7 @@ def run(iid, model_patch, dest, calibrating=False):
             user="root",
             name=spec.get_instance_container_name(run_id),
             network_mode="none",
-            environment={
-                "PYTEST_ADDOPTS": image_env.get("PYTEST_ADDOPTS", "") + " -p software_pytest_evidence",
-                "PYTHONPATH": "/opt:" + image_env.get("PYTHONPATH", ""),
-                "HALO_SWE_GATE_SPEC": "/opt/halo-gym-spec.json",
-            },
+            environment=container_environment(image_env, pin, offline=offline is not None),
         )
         assets = software_evidence.archive(
             [
@@ -378,10 +636,14 @@ def run(iid, model_patch, dest, calibrating=False):
         )
         if not container.put_archive("/opt", assets):
             raise RuntimeError("Failed to install the passively observing pytest plugin")
+        if offline:
+            with offline.open("rb") as data:
+                if not container.put_archive("/opt", data):
+                    raise RuntimeError("Failed to load pinned Gym offline test data")
         return container
 
     def execute(*unused):
-        return harness.run_instance(spec, pred, False, False, client, run_id, timeout=source_timeout)
+        return harness.run_instance(spec, pred, False, False, client, run_id, timeout=NATIVE_TEST_SECONDS)
 
     folder = Path("logs/run_evaluation") / run_id / "policy" / spec.instance_id
     try:
@@ -390,9 +652,11 @@ def run(iid, model_patch, dest, calibrating=False):
             patch.object(harness, "cleanup_container", cleanup),
             patch.object(harness, "exec_run_with_timeout", run_test),
         ):
-            final = bounded_run(execute, pred, row, run_id, source_seconds=source_timeout)
+            final = bounded_run(execute, pred, row, run_id)
     except GradingDeadline:
-        software_evidence.preserve_case_deadline(run_id, folder, dest.parent / ("logs-" + dest.stem), pin, patch_data)
+        software_evidence.preserve_case_deadline(
+            run_id, folder, dest.parent / ("logs-" + dest.stem), pin, patch_data, source_timed_out=timed_out
+        )
         raise
     if not final:
         if calibrating or timed_out:
@@ -401,7 +665,7 @@ def run(iid, model_patch, dest, calibrating=False):
                 dest.parent / ("logs-" + dest.stem),
                 {
                     "status": "timeout" if timed_out else "no_native_report",
-                    "source_timeout": source_timeout,
+                    "source_timeout": NATIVE_TEST_SECONDS,
                     "binding": pin,
                     "patch_sha256": digest(patch_text.encode()),
                 },
@@ -420,11 +684,16 @@ def run(iid, model_patch, dest, calibrating=False):
         "patch_sha256": phash,
         "native": final[1][spec.instance_id],
         "status": "completed",
+        "source_timeout": NATIVE_TEST_SECONDS,
         "assertion_failures": failed,
         "actual_failures": actual,
     }
     if mypy_typeddict_case(row) and observed_mypy_internal_failure(text):
         report["mypy_typeddict_internal_failure"] = True
+    if monai_failures := observed_monai_runtime_failures(row, text):
+        report["monai_runtime_failures"] = monai_failures
+    if (iid, row["base_commit"]) == software_offline_data.MONAI_NGC_CASE and observed_monai_ngc_wrong_path(text):
+        report["monai_ngc_wrong_path"] = True
     if calibrating:
         software_evidence.preserve(folder, dest.parent / ("logs-" + dest.stem), report)
     evidence = {"patch": patch_text, "patch_sha256": phash, "report": report}
@@ -441,13 +710,16 @@ def run(iid, model_patch, dest, calibrating=False):
     return raw
 
 
-def controls(iid):
+def controls(iid, *, gold_first=False):
     fixture_dir = directory(iid)
     dest = control_directory(fixture_dir)
     _, pin = source(iid)
     dest.mkdir(exist_ok=True)
     record = {"binding": grading_binding(pin)}
-    for name, patch_file, wanted in (("negative", "empty.diff", 0.0), ("positive", "positive.diff", 1.0)):
+    checks = (("negative", "empty.diff", 0.0), ("positive", "positive.diff", 1.0))
+    if gold_first:
+        checks = reversed(checks)
+    for name, patch_file, wanted in checks:
         receipt = dest / (name + ".json")
         if run(iid, fixture_dir / patch_file, receipt, calibrating=True) != wanted:
             raise ValueError("Unexpected control result")
@@ -455,6 +727,8 @@ def controls(iid):
     tmp = dest / ("controls-" + uuid.uuid4().hex + ".tmp")
     tmp.write_text(json.dumps(record) + "\n")
     tmp.replace(dest / "controls.json")
+    if not has_controls(iid):
+        raise ValueError("Controls did not validate after persistence")
 
 
 if __name__ == "__main__":
@@ -463,12 +737,13 @@ if __name__ == "__main__":
     parser.add_argument("receipt", type=Path, nargs="?")
     parser.add_argument("--instance", required=True)
     parser.add_argument("--controls", action="store_true")
+    parser.add_argument("--gold-first", action="store_true", help="Check the gold patch first during a fixture audit.")
     parser.add_argument("--prepare", action="store_true")
     args = parser.parse_args()
     if args.prepare:
         prepare(args.instance)
     elif args.controls:
-        controls(args.instance)
+        controls(args.instance, gold_first=args.gold_first)
     elif args.patch is not None and args.receipt is not None:
         print(run(args.instance, args.patch, args.receipt))  # noqa: T201
     else:

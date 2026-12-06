@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+import time
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -13,12 +14,64 @@ import pyarrow.parquet as pq
 import requests
 
 from competition.gemma12b.mixed_rl import software_fixtures, software_offline_data
+from competition.gemma12b.mixed_rl.pool import atomic
 from competition.gemma12b.mixed_rl.software_gym import CRANE, POOL
 from competition.gemma12b.mixed_rl.software_reward import ROOT, digest
 
 
 def cmd(args, **options):
     return subprocess.check_output(args, **options).decode().strip()
+
+
+def public_profile(origin):
+    """Share the public repository metadata across all of its issues."""
+    owner, repo = origin.split("/")
+    cache = POOL / "smith-profiles"
+    path = cache / owner / f"{repo}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if path.is_file():
+            payload = path.read_bytes()
+        else:
+            with (cache / ".fetch.lock").open("a") as network_lock:
+                fcntl.flock(network_lock, fcntl.LOCK_EX)
+                retry_at = cache / "retry-at"
+                for _ in range(3):
+                    if retry_at.is_file():
+                        time.sleep(max(0, float(retry_at.read_text()) - time.time()))
+                    lookup = requests.get("https://api.github.com/repos/" + origin, timeout=30)
+                    limited = lookup.status_code == 429 or (
+                        lookup.status_code == 403
+                        and (
+                            lookup.headers.get("X-RateLimit-Remaining") == "0"
+                            or "Retry-After" in lookup.headers
+                            or "rate limit" in lookup.text.lower()
+                        )
+                    )
+                    if not limited:
+                        break
+                    reset = lookup.headers.get("X-RateLimit-Reset", "")
+                    delay = lookup.headers.get("Retry-After", "")
+                    until = time.time() + (int(delay) if delay.isdecimal() else 60)
+                    if lookup.headers.get("X-RateLimit-Remaining") == "0" and reset.isdecimal():
+                        until = max(until, int(reset) + 1)
+                    atomic(retry_at, str(until).encode())
+                lookup.raise_for_status()
+                payload = lookup.content
+            if json.loads(payload).get("private") is not False:
+                raise ValueError("Only public source projects can be staged")
+            atomic(path, payload)
+    if json.loads(payload).get("private") is not False:
+        raise ValueError("Only public source projects can be staged")
+    return payload
+
+
+def prepare_runtime(directory, binding):
+    software_offline_data.prepare(directory, binding)
+    if binding["upstream_repo"].lower() == "life4/textdistance" and binding["public_image"].endswith(".c3aca916"):
+        # Use Hypothesis's upstream CI profile for reproducible compression examples.
+        binding["hypothesis_profile"] = "ci"
 
 
 def prepare(iid):
@@ -47,7 +100,7 @@ def prepare(iid):
         if binding_file.exists():
             pin = json.loads(binding_file.read_bytes())
             previous = pin.copy()
-            software_offline_data.prepare(dest, pin)
+            prepare_runtime(dest, pin)
             if pin != previous:
                 tmp = dest / "binding.tmp"
                 tmp.write_text(json.dumps(pin, indent=2) + "\n")
@@ -61,11 +114,8 @@ def prepare(iid):
         if not match:
             raise ValueError("Unsupported Smith repository address")
         origin = match[1] + "/" + match[2]
-        lookup = requests.get("https://api.github.com/repos/" + origin, timeout=30)
-        lookup.raise_for_status()
-        if lookup.json().get("private") is not False:
-            raise ValueError("Only public source projects can be staged")
-        (dest / "profile.json").write_bytes(lookup.content)
+        profile = public_profile(origin)
+        (dest / "profile.json").write_bytes(profile)
         repo = dest / "branches.git"
         git = ["git", "--git-dir=" + str(repo)]
         git_env = {
@@ -129,7 +179,7 @@ def prepare(iid):
             "agent_base_commit": head,
             "parent_commit": parent,
             "upstream_repo": origin,
-            "profile_sha256": digest(lookup.content),
+            "profile_sha256": digest(profile),
             "fixture_sha256": digest(raw),
             "positive_diff_sha256": digest(fix),
             "branch_bundle_sha256": digest(bundle.read_bytes()),
@@ -137,7 +187,7 @@ def prepare(iid):
         # The instance's stock image is reusable across this repo/commit family.
         (dest / "image.tar").unlink(missing_ok=True)
         (dest / "image.tar").symlink_to(image_dir / "image.tar")
-        software_offline_data.prepare(dest, pin)
+        prepare_runtime(dest, pin)
         tmp = dest / "binding.tmp"
         tmp.write_text(json.dumps(pin, indent=2) + "\n")
         tmp.replace(binding_file)

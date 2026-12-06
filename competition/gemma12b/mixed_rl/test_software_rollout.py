@@ -109,10 +109,12 @@ def test_fixture_timeout_requires_matching_fresh_control(tmp_path, monkeypatch):
     monkeypatch.setattr(software_gym, "directory", lambda _: tmp_path)
     path = tmp_path / "logs-negative/native-receipt.json"
     path.parent.mkdir()
-    record = {"status": "timeout", "source_timeout": 290, "binding": pin, "patch_sha256": digest(b"")}
+    record = {"status": "timeout", "source_timeout": 240, "binding": pin, "patch_sha256": digest(b"")}
     path.write_text(json.dumps(record))
     assert control_disposition(task, fresh_since=0)
     assert control_disposition(task) is None
     assert control_disposition(task, fresh_since=path.stat().st_mtime_ns + 1) is None
+    path.write_text(json.dumps({**record, "source_timeout": 290}))
+    assert control_disposition(task, fresh_since=0) is None
     path.write_text(json.dumps({**record, "binding": {**pin, "image_digest": "other"}}))
     assert control_disposition(task, fresh_since=0) is None

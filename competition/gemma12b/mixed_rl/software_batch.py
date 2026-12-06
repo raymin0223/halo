@@ -53,7 +53,8 @@ def run_extra(iid, jobs):
         spec = Path(temp) / "jobs.jsonl"
         spec.write_text("".join(json.dumps({"patch": str(p), "receipt": str(r)}) + "\n" for p, r in jobs))
         worker = Path(__file__).with_name("software_worker.sh")
-        return subprocess.run(["bash", str(worker), "--instance", iid, "--batch", str(spec)]).returncode
+        env = {**os.environ, "HALO_SWE_REQUIRE_WARM_GUEST": "1"}
+        return subprocess.run(["bash", str(worker), "--instance", iid, "--batch", str(spec)], env=env).returncode
 
 
 def grade_batch(iid, jobs, borrow_guest):
@@ -64,7 +65,7 @@ def grade_batch(iid, jobs, borrow_guest):
         status = run_local(iid, jobs[::2])
         spare_status = extra.result()
     if spare_status == 75:
-        # The eight machine-wide slots were occupied; finish on the warm guest.
+        # No spare slot or warm snapshot was available; finish on the existing guest.
         spare_status = run_local(iid, jobs[1::2])
     return status or spare_status
 

@@ -10,6 +10,8 @@ from unittest.mock import patch
 PATCH_CPUS_ENV = "HALO_SWE_PATCH_CPUS"
 PATCH_WORKERS_ENV = "HALO_SWE_PATCH_WORKERS"
 GUEST_CPUS_ENV = "HALO_SWE_GUEST_CPUS"
+NATIVE_TEST_SECONDS = 240
+MODIN_PATCH_CPUS_SETUP = "stock-modin-patch-cpus-v2"
 
 
 def guest_cpus():
@@ -28,6 +30,14 @@ def patch_cpus():
     return int(value)
 
 
+def modin_patch_environment(image_env):
+    """Give Ray the patch's CPU allocation and preserve the stock partition count."""
+    return {
+        "MODIN_CPUS": str(patch_cpus()),
+        "MODIN_NPARTITIONS": image_env.get("MODIN_NPARTITIONS", str(guest_cpus())),
+    }
+
+
 def patch_memory_gib(cpus):
     return cpus * 2
 
@@ -44,7 +54,7 @@ class GradingDeadline(BaseException):
     """Interrupt even native harnesses that catch Exception."""
 
 
-def bounded_run(grade, pred, row, run_id, *, source_seconds, wall_seconds=300, **kwargs):
+def bounded_run(grade, pred, row, run_id, *, wall_seconds=300, **kwargs):
     from docker.errors import DockerException  # noqa: PLC0415
     from docker.models.containers import ContainerCollection  # noqa: PLC0415
 
@@ -99,7 +109,7 @@ def bounded_run(grade, pred, row, run_id, *, source_seconds, wall_seconds=300, *
         record = {
             "status": status,
             "whole_case_timeout_seconds": wall_seconds,
-            "source_test_script_timeout_seconds": source_seconds,
+            "source_test_script_timeout_seconds": NATIVE_TEST_SECONDS,
             "actual_container_limits": configured,
         }
         Path(run_id + "-limits.json").write_text(json.dumps(record, indent=2) + "\n")

@@ -17,8 +17,15 @@ from pathlib import Path
 from unittest.mock import patch
 
 from competition.gemma12b.mixed_rl import software_evidence, software_offline_data, software_selection, software_syntax
-from competition.gemma12b.mixed_rl.software_limits import patch_cpus
+from competition.gemma12b.mixed_rl.software_limits import (
+    MODIN_PATCH_CPUS_SETUP,
+    NATIVE_TEST_SECONDS,
+    modin_patch_environment,
+    patch_cpus,
+)
 from competition.gemma12b.mixed_rl.software_reward import (
+    BIGCACHE_RESET_CASE,
+    BIGCACHE_RESET_TEST,
     FAMILY,
     FIXTURE,
     FIXTURE_ID,
@@ -33,7 +40,11 @@ from competition.gemma12b.mixed_rl.software_reward import (
     grade,
     has_controls,
     native_inputs,
+    smith_gate_spec,
 )
+
+GO_CONTROL_START = ">>>>> Begin isolated Go control"
+GO_CONTROL_END = ">>>>> End isolated Go control"
 
 
 def unique_pytest_files(get_test_cmd, prefix, instance, f2p_only=False):
@@ -47,6 +58,17 @@ def unique_pytest_files(get_test_cmd, prefix, instance, f2p_only=False):
         return command, paths
     unique = list(dict.fromkeys(paths))
     return prefix + " " + " ".join(map(str, unique)), unique
+
+
+def go_reset_control_command(get_test_cmd, instance, f2p_only=False):
+    """Observe the required test before another parallel test can abort its package."""
+    command, paths = get_test_cmd(instance, f2p_only=f2p_only)
+    if command != "go test -v ./..." or f2p_only:
+        raise ValueError("Expected BigCache's pinned full Go suite")
+    return (
+        f": '{GO_CONTROL_START}'; go test -v -run '^{BIGCACHE_RESET_TEST}$' ./queue; : '{GO_CONTROL_END}'; {command}",
+        paths,
+    )
 
 
 def run(iid, patch_path, output_path, *, control_run=False, select_required=False):
@@ -77,12 +99,14 @@ def run(iid, patch_path, output_path, *, control_run=False, select_required=Fals
             return io.BytesIO(metadata_bytes)
 
         urllib.request.urlopen = offline_profile
+    from docker.models.containers import Container, ContainerCollection
     from swebench.harness.constants import KEY_MODEL, KEY_PREDICTION, LOG_REPORT, RUN_EVALUATION_LOG_DIR
     from swesmith.harness import utils
     from swesmith.harness.eval import run_evaluation
+    from swesmith.harness.grading import read_test_output
+    from swesmith.profiles.golang import GoProfile
 
     import docker
-    from docker.models.containers import Container, ContainerCollection
 
     _, control, _ = fixture()
     row, expected = native_inputs(iid)
@@ -95,12 +119,16 @@ def run(iid, patch_path, output_path, *, control_run=False, select_required=Fals
 
     image_name = expected.get("public_image", control["public_image"])
     profile = registry.get_from_inst(row)
-    # Allow the training guest more wall time for profiles using the upstream 90-second default.
-    upstream_timeout = profile.timeout
-    profile.timeout = expected.get("grading_timeouts", {}).get(
-        "test", 240 if upstream_timeout == 90 else upstream_timeout
+    isolated_go_control = (
+        isinstance(profile, GoProfile) and (iid, expected.get("base_commit")) == BIGCACHE_RESET_CASE and not patch_text
     )
-    wall_seconds = expected.get("grading_timeouts", {}).get("case", 300)
+    test_command = (
+        partial(go_reset_control_command, profile.get_test_cmd)
+        if isolated_go_control
+        else partial(unique_pytest_files, profile.get_test_cmd, profile.test_cmd)
+    )
+    upstream_timeout = profile.timeout
+    profile.timeout = NATIVE_TEST_SECONDS
     if profile.image_name.split("/", 1)[-1] != image_name.split("/", 1)[-1] or profile._is_repo_private():
         raise ValueError("Registry profile does not match pinned public image")
     native_image = docker.from_env().images.get(image_name + ":i-was-a-digest")
@@ -110,22 +138,28 @@ def run(iid, patch_path, output_path, *, control_run=False, select_required=Fals
         raise ValueError("Private grading image changed")
     native_image.tag(profile.image_name, "latest")
     plugin = (ROOT / "competition/gemma12b/swe_rl_pytest_gate.py").read_bytes()
-    spec = json.dumps(
-        {"fail_to_pass": row["FAIL_TO_PASS"], "pass_to_pass": row["PASS_TO_PASS"], "order_verified": True}
-    ).encode()
+    spec = smith_gate_spec(row, expected)
     if digest(plugin) != expected["plugin_sha256"] or digest(spec) != expected["gate_spec_sha256"]:
         raise ValueError("Required-test gate differs from its controls")
     observer = software_evidence.PLUGIN.read_bytes()
+    files = [
+        ("swe_rl_pytest_gate.py", plugin),
+        ("halo-swe-gate-spec.json", spec),
+        ("software_pytest_evidence.py", observer),
+    ]
+    python_paths = ["/opt"]
+    for wheel, field, _, pinned in software_offline_data.smith_wheels(asset_dir(iid), expected):
+        if field in expected:
+            wheel_data = wheel.read_bytes()
+            if expected[field] != pinned or digest(wheel_data) != pinned:
+                raise ValueError(f"Hash mismatch for {wheel.name}")
+            files.append((wheel.name, wheel_data))
+            python_paths.append("/opt/" + wheel.name)
+    if select_required:
+        files.append(("software_pytest_required.py", software_selection.PLUGIN.read_bytes()))
+    files.append(("halo-prettytable.bundle", bundle_for(iid).read_bytes()))
     archive = io.BytesIO()
     with tarfile.open(fileobj=archive, mode="w") as tar:
-        files = [
-            ("swe_rl_pytest_gate.py", plugin),
-            ("halo-swe-gate-spec.json", spec),
-            ("software_pytest_evidence.py", observer),
-        ]
-        if select_required:
-            files.append(("software_pytest_required.py", software_selection.PLUGIN.read_bytes()))
-        files.append(("halo-prettytable.bundle", bundle_for(iid).read_bytes()))
         for name, body in files:
             item = tarfile.TarInfo(name)
             item.size = len(body)
@@ -145,11 +179,16 @@ def run(iid, patch_path, output_path, *, control_run=False, select_required=Fals
             "PYTEST_ADDOPTS": original_env.get("PYTEST_ADDOPTS", "")
             + " -p swe_rl_pytest_gate -p software_pytest_evidence"
             + (" -p software_pytest_offline" if offline else "")
-            + (" -p software_pytest_required" if select_required else ""),
-            "PYTHONPATH": "/opt:" + original_env.get("PYTHONPATH", ""),
+            + (" -p software_pytest_required" if select_required else "")
+            + (" --hypothesis-profile=ci" if expected.get("hypothesis_profile") == "ci" else ""),
+            "PYTHONPATH": ":".join([*python_paths, original_env.get("PYTHONPATH", "")]),
             "HALO_SWE_GATE_SPEC": "/opt/halo-swe-gate-spec.json",
             "HALO_SWE_GATE_REPORT": "/tmp/halo-swe-gate-result.json",
         }
+        if features := expected.get("numpy_disable_cpu_features"):
+            kwargs["environment"]["NPY_DISABLE_CPU_FEATURES"] = features
+        if expected.get("runtime_setup") == MODIN_PATCH_CPUS_SETUP:
+            kwargs["environment"].update(modin_patch_environment(original_env))
         container = original_create(collection, *args, **kwargs)
         if not container.put_archive("/opt", archive.getvalue()):
             raise RuntimeError("Failed to deploy required-test gate")
@@ -193,9 +232,7 @@ def run(iid, patch_path, output_path, *, control_run=False, select_required=Fals
     try:
         with (
             patch.object(registry, "get_from_inst", return_value=profile),
-            patch.object(
-                profile, "get_test_cmd", partial(unique_pytest_files, profile.get_test_cmd, profile.test_cmd)
-            ),
+            patch.object(profile, "get_test_cmd", test_command),
             patch.object(ContainerCollection, "create", create),
             patch.object(Container, "start", start),
             patch.object(utils, "cleanup_container", capture),
@@ -205,8 +242,6 @@ def run(iid, patch_path, output_path, *, control_run=False, select_required=Fals
                 pred,
                 row.copy(),
                 run_id,
-                source_seconds=profile.timeout,
-                wall_seconds=wall_seconds,
                 f2p_only=False,
                 is_gold=False,
             )
@@ -233,12 +268,24 @@ def run(iid, patch_path, output_path, *, control_run=False, select_required=Fals
                 },
             )
         raise RuntimeError(f"Native grading incomplete: {status['status']}")
-    native = json.loads((RUN_EVALUATION_LOG_DIR / run_id / row["instance_id"] / LOG_REPORT).read_bytes())
+    logs = RUN_EVALUATION_LOG_DIR / run_id / row["instance_id"]
+    native = json.loads((logs / LOG_REPORT).read_bytes())
     patch_hash = digest(patch_text.encode())
     report = {"binding": expected, "patch_sha256": patch_hash, "native": native, "gate": gate, "status": "completed"}
-    if not gate and native.get("resolved") is False:
-        log = RUN_EVALUATION_LOG_DIR / run_id / iid / "test_output.txt"
-        trace = software_syntax.bootstrap_trace(log)
+    if isinstance(profile, GoProfile):
+        output, found = read_test_output(logs / "test_output.txt")
+        required = set(row["FAIL_TO_PASS"]) | set(row["PASS_TO_PASS"])
+        report["go_tests"] = software_evidence.go_test_outcomes(output, required) if found else {}
+        if found and isolated_go_control:
+            start, end = f"+ : '{GO_CONTROL_START}'", f"+ : '{GO_CONTROL_END}'"
+            if output.count(start) == output.count(end) == 1:
+                isolated, separator, _ = output.split(start, 1)[1].partition(end)
+                observed = software_evidence.go_test_outcomes(isolated, {BIGCACHE_RESET_TEST})
+                if separator and observed.get(BIGCACHE_RESET_TEST) == "FAIL":
+                    report["go_tests"].update(observed)
+                    report["isolated_go_failure"] = BIGCACHE_RESET_TEST
+    elif not gate and native.get("resolved") is False:
+        trace = software_syntax.bootstrap_trace(logs / "test_output.txt")
         if trace:
             report["pytest_bootstrap_trace"] = trace
     report.update(upstream_timeout=upstream_timeout, source_timeout=profile.timeout, actual_failures=actual)

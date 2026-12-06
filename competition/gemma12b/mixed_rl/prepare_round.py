@@ -11,12 +11,26 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from competition.gemma12b.mixed_rl.pool import BASE, ROOT, atomic, canonical, catalog, digest, verify_group
-from competition.gemma12b.mixed_rl.software_limits import patch_cpus
+from competition.gemma12b.mixed_rl.software_limits import NATIVE_TEST_SECONDS, patch_cpus
 from competition.gemma12b.mixed_rl.software_reward import control_directory, grading_binding
 
 
 class FixtureUnscorable(RuntimeError):
     """Native control evidence makes this specific issue ineligible in the current round."""
+
+
+def record_timeout_exclusion_candidate(record):
+    if record["deadline"] != "source_test" or record["timeout_seconds"] != NATIVE_TEST_SECONDS:
+        return
+    path = BASE / "software/swe-timeout-exclusion-candidates.tsv"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        header = "instance_id\tsource\tgold_timeout_seconds\n"
+        lines = path.read_text().splitlines()[1:] if path.exists() else []
+        candidates = {line.split("\t", 1)[0]: line for line in lines}
+        candidates[record["id"]] = f'{record["id"]}\t{record["source"]}\t{NATIVE_TEST_SECONDS}'
+        atomic(path, (header + "".join(line + "\n" for line in sorted(candidates.values()))).encode())
 
 
 def archive_gold_timeout(task, pin, fixture_dir, receipt_path, raw):
@@ -56,6 +70,7 @@ def archive_gold_timeout(task, pin, fixture_dir, receipt_path, raw):
     }
     atomic(archived, raw)
     atomic(folder / "record.json", canonical(record))
+    record_timeout_exclusion_candidate(record)
     return record
 
 
@@ -132,20 +147,23 @@ def control_disposition(task, *, fresh_since=None):
                 ):
                     return f"{iid} native grader restored {file} after applying the gold patch"
         if fresh_since is not None and path.stat().st_mtime_ns >= fresh_since and record.get("status") == "timeout":
+            deadline = record.get("deadline", "source_test")
+            if deadline == "source_test" and record["source_timeout"] != NATIVE_TEST_SECONDS:
+                continue
             if label == "positive":
                 archive_gold_timeout(task, pin, fixture_dir, path, raw)
-            deadline = record.get("deadline", "source_test")
             return f"{iid} {label} control exceeded its {deadline} deadline ({record['source_timeout']} s)"
     return None
 
 
-def prepare(task):
+def prepare(task, *, warm_snapshot=True, gold_first=False):
     """Coalesce warmup and native controls across simultaneous attempts on the same issue."""
+    requested_at = time.time_ns()
     locks = BASE / "software/preparation-locks"
     locks.mkdir(parents=True, exist_ok=True)
     with (locks / digest(task["id"].encode())).open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        uid = _prepare(task)
+        uid = _prepare(task, warm_snapshot=warm_snapshot, gold_first=gold_first, requested_at=requested_at)
         if patch_cpus() == 2 and uid == "pandas-dev__pandas.95280573.func_pm_ctrl_shuffle__bvaujk44":
             from competition.gemma12b.mixed_rl import software_reward, software_selection
 
@@ -168,13 +186,13 @@ def prepare(task):
         return uid
 
 
-def _prepare(task):
+def _prepare(task, *, warm_snapshot=True, gold_first=False, requested_at=None):
     from competition.gemma12b.mixed_rl.software_reward import is_ready, restore_verified_controls
 
     uid = task["id"]
     if is_ready(task) or restore_verified_controls(task):
         return uid
-    if reason := control_disposition(task):
+    if reason := control_disposition(task, fresh_since=requested_at):
         raise FixtureUnscorable(reason)
     module = {"swe_gym": "software_gym", "swe_smith": "software_smith"}[task["source"]]
     command = [
@@ -190,21 +208,25 @@ def _prepare(task):
     if reason := control_disposition(task):
         raise FixtureUnscorable(reason)
     worker = ["bash", str(Path(__file__).with_name("software_worker.sh")), "--instance", uid]
-    try:
-        subprocess.run([*worker, "--warm-bounded"], check=True, cwd=ROOT, timeout=2100)
-    except subprocess.CalledProcessError as exc:
-        if exc.returncode != 75:
-            raise
-        print(f"Optional warm snapshot unavailable for {uid}. Running native controls.", flush=True)
+    if warm_snapshot:
+        try:
+            subprocess.run([*worker, "--warm-bounded"], check=True, cwd=ROOT, timeout=2100)
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode != 75:
+                raise
+            print(f"Optional warm snapshot unavailable for {uid}. Running native controls.", flush=True)
     started = time.time_ns()
+    controls = [*worker, "--controls"]
+    if gold_first and task["source"] == "swe_gym":
+        controls.append("--gold-first")
     try:
-        subprocess.run([*worker, "--controls"], check=True, cwd=ROOT, timeout=2100)
+        subprocess.run(controls, check=True, cwd=ROOT, timeout=2100)
     except subprocess.CalledProcessError:
         if reason := control_disposition(task, fresh_since=started):
             raise FixtureUnscorable(reason) from None
         raise
-    if not is_ready(task):
-        raise RuntimeError(f"Native controls missing after preparation: {uid}")
+    # Both native workers validate their saved controls before returning success.
+    # Use that verdict, which shares the observer version that produced the receipts.
     return uid
 
 

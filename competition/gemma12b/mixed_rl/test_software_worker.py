@@ -1,6 +1,7 @@
 """Exercise the shell launcher's shared CPU reservations without starting QEMU."""
 
 import fcntl
+import hashlib
 import json
 import os
 import subprocess
@@ -64,11 +65,16 @@ def check_guest_reservations(root):
         "HALO_SWE_TEST_QEMU_LOG": str(qemu_log),
     }
     base_env.pop("HALO_SWE_LAUNCH_COPY", None)
+    base_env.pop("HALO_SWE_SLOT_DIR", None)
 
-    def launch(guests, cpu_count, *, expect_success=True):
+    def launch(guests, cpu_count, *, expect_success=True, slot_dir=None, scratch=None):
         ready = root / f"socket-{time.monotonic_ns()}"
         command = ["bash", str(worker), "--instance", issue, "--actor-socket", str(ready)]
         env = {**base_env, "HALO_SWE_GUEST_CPUS": str(cpu_count)}
+        if slot_dir is not None:
+            env["HALO_SWE_SLOT_DIR"] = str(slot_dir)
+        if scratch is not None:
+            env["TMPDIR"] = str(scratch)
         if not expect_success:
             result = subprocess.run(command, env=env, capture_output=True, timeout=5, check=False)
             assert result.returncode == 75, result.stderr.decode()
@@ -110,12 +116,89 @@ def check_guest_reservations(root):
         launch(guests, 8, expect_success=False)
         launch(guests, 4)
         launch(guests, 4, expect_success=False)
+        local_slots = root / "host-slots"
+        scratch = root / "scratch"
+        scratch.mkdir()
+        _, socket_path = launch(guests, 4, slot_dir=local_slots, scratch=scratch)
+        assert (local_slots / "0.lock").is_file()
+        (overlay_dir,) = scratch.iterdir()
+        assert overlay_dir.is_dir()
+        assert Path(socket_path).parent.parent == Path("/tmp")
 
     lines = qemu_log.read_text().splitlines()
-    assert ["-smp 8 -m 24G" in line for line in lines] == [True, True, False, False]
-    assert ["-smp 4 -m 12G" in line for line in lines] == [False, False, True, True]
-    for args, port in zip(lines, (23960, 23964, 23960, 23962), strict=True):
+    assert f"file={overlay_dir / 'guest.qcow2'},format=qcow2" in lines[-1]
+    assert not overlay_dir.exists()
+    assert ["-smp 8 -m 24G" in line for line in lines] == [True, True, False, False, False]
+    assert ["-smp 4 -m 12G" in line for line in lines] == [False, False, True, True, True]
+    for args, port in zip(lines, (23960, 23964, 23960, 23962, 23960), strict=True):
         assert f"hostfwd=tcp:127.0.0.1:{port}-:22" in args
     for slot in range(8):
         with (slots / f"{slot}.lock").open("a+") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    control_env = {
+        **base_env,
+        "HALO_SWE_CONTROL_GUEST_MEMORY_GIB": "8",
+        "HALO_SWE_GUEST_CPUS": "4",
+        "HALO_SWE_PATCH_CPUS": "2",
+    }
+    command = ["bash", str(worker), "--instance", issue]
+    cold = subprocess.run(
+        [*command, "--batch", "jobs.jsonl"],
+        env={**control_env, "HALO_SWE_REQUIRE_WARM_GUEST": "1"},
+        capture_output=True,
+        timeout=5,
+        check=False,
+    )
+    assert cold.returncode == 75 and b"No warm SWE spare guest snapshot" in cold.stderr
+    assert qemu_log.read_text().splitlines() == lines
+    subprocess.run([*command, "--controls"], env=control_env, capture_output=True, check=True, timeout=5)
+    subprocess.run([*command, "--batch", "jobs.jsonl"], env=control_env, capture_output=True, check=True, timeout=5)
+    controls, batch = qemu_log.read_text().splitlines()[-2:]
+    assert "-smp 4 -m 8G" in controls
+    assert "-smp 4 -m 12G" in batch
+
+
+def test_warm_snapshot_is_shared_by_fixtures_with_the_same_image(tmp_path, monkeypatch):
+    worker = Path(__file__).with_name("software_worker.sh")
+    phase = tmp_path / "private_record/phase1"
+    vm = phase / "swe-vm"
+    software = phase / "mixed-rl/software"
+    vm.mkdir(parents=True)
+    for name in ("grading-overlay.qcow2", "noble-server-cloudimg-amd64.img", "worker.lock"):
+        (vm / name).touch()
+    image = software / "smith-images/project/image.tar"
+    image.parent.mkdir(parents=True)
+    image.write_bytes(b"image")
+    fixtures = {}
+    for iid in ("org__project.1234.first", "org__project.1234.second"):
+        fixture = software / "smith-fixtures" / iid
+        fixture.mkdir(parents=True)
+        (fixture / "binding.json").write_text('{"public_image":"org/project"}')
+        (fixture / "image.tar").symlink_to(image)
+        fixtures[iid] = fixture / "image.tar"
+
+    def precreate_snapshot(path):
+        identity = subprocess.check_output(
+            [
+                "stat",
+                "-Lc",
+                "%n %s %i %Y %y",
+                vm / "grading-overlay.qcow2",
+                vm / "noble-server-cloudimg-amd64.img",
+                path,
+            ]
+        )
+        snapshot = software / "worker-images" / hashlib.sha256(identity).hexdigest() / "guest.qcow2"
+        snapshot.parent.mkdir(parents=True, exist_ok=True)
+        snapshot.write_bytes(b"warm")
+
+    monkeypatch.setenv("HALO_SWE_CHECKOUT", str(tmp_path))
+    monkeypatch.setenv("HALO_SWE_SLOT_DIR", str(tmp_path / "worker-slots"))
+    monkeypatch.delenv("HALO_SWE_LAUNCH_COPY", raising=False)
+    first = next(iter(fixtures))
+    precreate_snapshot(fixtures[first])
+    subprocess.run(["bash", worker, "--instance", first, "--warm"], check=True, timeout=5)
+    precreate_snapshot(image)
+    for iid in fixtures:
+        subprocess.run(["bash", worker, "--instance", iid, "--warm"], check=True, timeout=5)

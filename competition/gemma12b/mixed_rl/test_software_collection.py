@@ -146,24 +146,32 @@ def test_unverified_collection_error_keeps_group_unscored():
     )
 
 
-def test_missing_original_class_at_unchanged_test_import(tmp_path, monkeypatch):
+@pytest.mark.parametrize("extra_collection_error", [False, True])
+def test_missing_original_name_at_unchanged_test_import(tmp_path, monkeypatch, extra_collection_error):
     monkeypatch.setattr(software_reward, "asset_dir", lambda _: tmp_path)
     checkout = tmp_path / "checkout"
     checkout.mkdir()
     git = ["git", "-C", str(checkout)]
     subprocess.run([*git, "init", "-q", "--separate-git-dir", str(tmp_path / "branches.git")], check=True)
-    (checkout / "source.py").write_text("class StableClass: pass\n")
-    (checkout / "test_official.py").write_text("from source import StableClass\n")
+    symbol = "MODE_FIXED" if extra_collection_error else "StableClass"
+    source = "MODE_FIXED = 1\n" if extra_collection_error else "class StableClass: pass\n"
+    (checkout / "source.py").write_text(source)
+    (checkout / "test_official.py").write_text(f"from source import {symbol}\n")
     subprocess.run([*git, "add", "."], check=True)
     subprocess.run(
         [*git, "-c", "user.name=Tester", "-c", "user.email=t@example.org", "commit", "-qm", "fixture"], check=True
     )
     base = subprocess.check_output([*git, "rev-parse", "HEAD"]).decode().strip()
     (checkout / "source.py").write_text("class OtherClass: pass\n")
+    if extra_collection_error:
+        (checkout / "test_scratch.py").write_text("from source import UNKNOWN_MODE\n")
+        subprocess.run([*git, "add", "-N", "test_scratch.py"], check=True)
     diff = subprocess.check_output([*git, "diff", "--full-index"]).decode()
     actual = observe(checkout)
     fault = actual["collection_missing_classes"]["test_official.py"]
-    assert fault["symbol"] == "StableClass"
+    assert fault["symbol"] == symbol
+    if extra_collection_error:
+        assert actual["collection_missing_classes"]["test_scratch.py"]["symbol"] == "UNKNOWN_MODE"
     actual["plugin_sha256"] = software_reward.digest(software_evidence.PLUGIN.read_bytes())
     native = {
         "resolved": False,

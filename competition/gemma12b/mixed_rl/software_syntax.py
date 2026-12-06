@@ -1,5 +1,6 @@
-"""Check syntax errors that prevent a calibrated SWE-smith required test file from starting."""
+"""Verify source errors that prevent a calibrated SWE-smith required test from starting."""
 
+import ast
 import hashlib
 import json
 import re
@@ -9,10 +10,15 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 PYTHON_PATH = r"(?:[A-Za-z_]\w*/)*[A-Za-z_]\w*\.py"
+OUTPUT_END = r"(?:\+ /opt/miniconda3/envs/testbed/bin/ninja\n)?\+ : '>>>>> End Test Output'\s*\Z"
 LOCATION = re.compile(
     rf'^E +File "/testbed/({PYTHON_PATH})", line ([1-9][0-9]*)\n'
-    r"E +([^\n]+)\nE +[~^]+\nE +(SyntaxError|IndentationError): ([^\n]+)\n"
-    r"(?:\+ /opt/miniconda3/envs/testbed/bin/ninja\n)?\+ : '>>>>> End Test Output'\s*\Z",
+    r"E +([^\n]+)\n(?:E +[~^]+\n)?E +(SyntaxError|IndentationError): ([^\n]+)\n" + OUTPUT_END,
+    re.MULTILINE,
+)
+BARE_NAME_LOCATION = re.compile(
+    rf"^({PYTHON_PATH}):([1-9][0-9]*): in <module>\n +(?P<name>[A-Za-z_]\w*)\n"
+    r"E +NameError: name '(?P=name)' is not defined\n" + OUTPUT_END,
     re.MULTILINE,
 )
 
@@ -22,7 +28,7 @@ def bootstrap_trace(path):
         return None
     text = path.read_bytes().decode("utf-8", errors="replace")
     _, marker, output = text.rpartition("\n+ pytest ")
-    if marker and len(output) <= 16 * 1024 and LOCATION.search(output):
+    if marker and len(output) <= 16 * 1024 and (LOCATION.search(output) or BARE_NAME_LOCATION.search(output)):
         return "pytest " + output
     return None
 
@@ -64,10 +70,11 @@ def verified(repo, pin, required, patch, trace):
     if not trace or len(trace) > 16 * 1024 or not trace.startswith("pytest "):
         return False
     source_error = LOCATION.search(trace)
+    bare_name = BARE_NAME_LOCATION.search(trace)
     conftest = re.search(
         r"^ImportError while loading conftest '/testbed/((?:[A-Za-z_]\w*/)*conftest\.py)'\.$", trace, re.MULTILINE
     )
-    if not source_error or not conftest:
+    if (not source_error and not bare_name) or not conftest:
         return False
     try:
         args = set(shlex.split(trace.splitlines()[0]))
@@ -79,7 +86,9 @@ def verified(repo, pin, required, patch, trace):
     )
     if not explicit and not default_discovery(repo, pin, required, patch, trace.splitlines()[0], conftest[1]):
         return False
-    return verified_source(repo, pin, patch, *source_error.groups())
+    if source_error:
+        return verified_source(repo, pin, patch, *source_error.groups())
+    return verified_bare_name(repo, pin, patch, *bare_name.groups())
 
 
 def reconstructed_python(repo, pin, patch, name, observed_blob):
@@ -141,3 +150,22 @@ def verified_source(repo, pin, patch, name, number, line, kind, reason, *, obser
     except ValueError:
         return False
     return False
+
+
+def verified_bare_name(repo, pin, patch, path, number, name):
+    sources = reconstructed_python(repo, pin, patch, path, None)
+    if sources is None:
+        return False
+
+    def bare_names(code):
+        return {
+            stmt.lineno
+            for stmt in ast.parse(code).body
+            if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Name) and stmt.value.id == name
+        }
+
+    try:
+        original, changed = sources
+        return not bare_names(original) and int(number) in bare_names(changed)
+    except (SyntaxError, ValueError):
+        return False

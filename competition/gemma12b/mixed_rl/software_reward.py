@@ -13,11 +13,45 @@ from pathlib import Path
 
 from competition.gemma12b.mixed_rl import software_evidence, software_syntax
 from competition.gemma12b.mixed_rl.pool import atomic, canonical, smith_inline_f2p_paths
-from competition.gemma12b.mixed_rl.software_limits import guest_cpus, patch_cpus, patch_memory_gib
+from competition.gemma12b.mixed_rl.software_limits import (
+    MODIN_PATCH_CPUS_SETUP,
+    guest_cpus,
+    patch_cpus,
+    patch_memory_gib,
+)
 
 ROOT = Path(__file__).resolve().parents[3]
 FIXTURE = ROOT / "private_record/phase1/jobs/smith-prettytable-grader-20261204"
 FIXTURE_ID = "prettytable__prettytable.ca90b055.combine_file__9f0r8icw"
+AUTOGRAD_AVX2_CASE = (
+    "HIPS__autograd.ac044f0d.func_pm_ctrl_shuffle__tzqxfjtr",
+    "306f3c2ec4cdf5a6d56175b5d0085f78c647919c",
+    "6069bbfe1502d363b9cb7351ed48d5fdb1b4de323a36036bad6197fb4c2b9858",
+    "sha256:de0dcf1bb69d2a85ada0a7abdf3ec224681b333f01c1beb0f692b31fe7f30e20",
+)
+DVC_HYDRA_CASE = ("iterative__dvc.1d6ea681.pr_8381", "58a21884fc879bc42b370179706af08372f7f1b6")
+MODIN_RAY_IMAGE = (
+    "jyangballin/swesmith.x86_64.modin-project_1776_modin.8c7799fd",
+    "sha256:7ffcac5edafb4ccd8e043f3ca1e8c769ca8df2e15afd98fb4c3283b22ee357a4",
+)
+PDFMINER_JBIG2_CASE = (
+    "pdfminer__pdfminer.six.1a8bd2f7.func_pm_class_rm_funcs__3q0lmbf6",
+    "18eb12a12e48a4c9a6069e90c8c08e71766a224d",
+)
+PDFMINER_JBIG2_NODE = "tests/test_tools_pdf2txt.py::TestDumpImages::test_jbig2_image_export"
+PARSIMONIOUS_EQUALITY_CASE = (
+    "erikrose__parsimonious.0d3f5f93.func_basic__uh8ks3yr",
+    "c9fa1400d9ad29efe25f579421d1a28361debfa2",
+)
+PARSIMONIOUS_EQUALITY_NODE = "parsimonious/tests/test_grammar.py::GrammarTests::test_equal"
+TENACITY_NATIVE_ORDER_CASE = ("jd__tenacity.0d40e76f.func_basic__ogh8drsw", "021307e701a481fac78f1d36dc079b64d64309aa")
+ARROW_NATIVE_ORDER_CASE = ("arrow-py__arrow.1d70d009.func_basic__elo5yxxz", "72c63c1766533a0d221e374d637362bbd058fbe9")
+RISTRETTO_TREE_CASE = (
+    "hypermodeinc__ristretto.da570116.func_pm_flip_operators__32i608eh",
+    "29ef7d0d28bd5cf086fa0b5a004120bf705eb170",
+)
+BIGCACHE_RESET_CASE = ("allegro__bigcache.5aa251c4.lm_modify__p4apr6nq", "236e16eabd3409f4a5419643a6a00140e3ff348d")
+BIGCACHE_RESET_TEST = "TestReset"
 
 
 def digest(data):
@@ -109,6 +143,23 @@ def staged(iid):
     return row, pin
 
 
+def smith_gate_spec(row, pin):
+    """Bind the required tests and native order for fixtures with order-dependent tests."""
+    # Arrow validates all locale subclasses before the custom-locale test creates another one.
+    native_order = (pin.get("instance_id"), pin.get("base_commit")) in (
+        TENACITY_NATIVE_ORDER_CASE,
+        ARROW_NATIVE_ORDER_CASE,
+    )
+    spec = {
+        "fail_to_pass": row["FAIL_TO_PASS"],
+        "pass_to_pass": row["PASS_TO_PASS"],
+        "order_verified": not native_order,
+    }
+    if (pin.get("instance_id"), pin.get("base_commit"), pin.get("fixture_sha256"), pin.get("image_id")) == AUTOGRAD_AVX2_CASE:
+        spec["observe_autograd_xdist"] = True
+    return json.dumps(spec).encode()
+
+
 def native_inputs(iid):
     row, pin = staged(iid)
     # This downloader bug changes pytest IDs at collection time. The upstream manifest
@@ -116,14 +167,12 @@ def native_inputs(iid):
     # path on the repaired checkout. Require the concrete file variant for a pass.
     if pin["fixture_sha256"] == "239f8292844b12ed51b4955a4e332013e94edc865327d8ebe0161d97aef3e710":
         row = {**row, "FAIL_TO_PASS": [node for node in row["FAIL_TO_PASS"] if "[None-data" not in node]}
-    spec = json.dumps(
-        {"fail_to_pass": row["FAIL_TO_PASS"], "pass_to_pass": row["PASS_TO_PASS"], "order_verified": True}
-    ).encode()
-    # This pinned Faker suite exceeded 240 seconds after passing 1,753 tests in a training guest.
-    if iid == "joke2k__faker.8b401a7d.func_pm_remove_cond__b3tw1s4y" and pin.get("fixture_sha256") == (
-        "dafbc98c8416e9aab7afc4b5c71979dbcb469470939d6d01d8f91290adcf8225"
-    ):
-        pin = {**pin, "grading_timeouts": {"test": 360, "case": 420}}
+    if (iid, pin.get("base_commit"), pin["fixture_sha256"], pin.get("image_id")) == AUTOGRAD_AVX2_CASE:
+        # Use NumPy's baseline tanh path under the emulated CPU.
+        pin = {**pin, "numpy_disable_cpu_features": "AVX2"}
+    if (pin.get("public_image"), pin.get("image_id")) == MODIN_RAY_IMAGE:
+        pin = {**pin, "runtime_setup": MODIN_PATCH_CPUS_SETUP}
+    spec = smith_gate_spec(row, pin)
     base = legacy_binding()
     return row, grading_binding(
         {**base, "image_id": fixture()[1]["loaded_daemon_image_id"], **pin, "gate_spec_sha256": digest(spec)}
@@ -171,37 +220,32 @@ def has_controls(iid):
         if digest(data) != receipt[label + "_sha256"]:
             return False
         evidence = json.loads(data)
-        if evidence["patch_sha256"] != patch_hash or adjudicate(task, evidence) != score:
+        log = path.parent / f"logs-{label}/run_instance.log"
+        if (
+            evidence["patch_sha256"] != patch_hash
+            or not software_evidence.completed_within_test_limit(evidence["report"], log)
+            or adjudicate(task, evidence) != score
+        ):
             return False
     return True
 
 
 def restore_verified_controls(task):
-    """Recover both calibration receipts from completed source-native runs on the exact fixture."""
+    """Recover both calibration receipts from completed source-native runs."""
+    if task["source"] == "swe_gym":
+        from competition.gemma12b.mixed_rl import software_gym
+
+        return software_gym.restore_verified_controls(task)
     if task["source"] != "swe_smith":
         return False
     fixture_dir = asset_dir(task["id"])
     folder = control_directory(fixture_dir)
-    paths = {k: folder / f"logs-{k}/native-receipt.json" for k in ("negative", "positive")}
-    if not all(path.is_file() for path in paths.values()):
+    if not (folder / "logs-negative/native-receipt.json").is_file():
         return False
     _, pin = native_inputs(task["id"])
-    saved = {}
-    for label, score in (("negative", 0.0), ("positive", 1.0)):
-        patch = b"" if label == "negative" else (fixture_dir / "positive.diff").read_bytes()
-        report = json.loads(paths[label].read_bytes())
-        if report.get("status") != "completed" or report.get("binding") != pin:
-            return False
-        evidence = {"patch": patch.decode(), "patch_sha256": digest(patch), "report": report}
-        if label == "positive" and digest(patch) != pin["positive_diff_sha256"]:
-            return False
-        try:
-            result = adjudicate(task, evidence)
-        except (KeyError, ValueError):
-            return False
-        if result != score:
-            return False
-        saved[label] = canonical(evidence)
+    saved = software_evidence.recover_control_evidence(task, folder, fixture_dir / "positive.diff", pin, adjudicate)
+    if not saved:
+        return False
     for label, data in saved.items():
         atomic(folder / (label + ".json"), data)
     atomic(
@@ -260,7 +304,7 @@ def gold_skips(iid, binding):
     return observed_skips(gold)
 
 
-def matched_control_failure(iid, pin, required, report):
+def matched_control_failure(iid, pin, required, report, candidate_patch=""):
     def typed(record):
         actual = record.get("actual_failures", {})
         if (
@@ -294,37 +338,47 @@ def matched_control_failure(iid, pin, required, report):
     nodes &= set(gold["native"]["tests_status"]["FAIL_TO_PASS"]["success"])
     observed = gold["gate"].get("observed", {})
     phases_passed = {"setup": "passed", "call": "passed", "teardown": "passed"}
-    return any(k in base and candidate.get(k) == base[k] and observed.get(k) == phases_passed for k in nodes)
+    if any(k in base and candidate.get(k) == base[k] and observed.get(k) == phases_passed for k in nodes):
+        return True
+    node = PARSIMONIOUS_EQUALITY_NODE
+    return (
+        (iid, pin.get("base_commit")) == PARSIMONIOUS_EQUALITY_CASE
+        and node in nodes
+        and observed.get(node) == phases_passed
+        and base.get(node) == "builtins.AssertionError"
+        and candidate.get(node) == "builtins.RecursionError"
+        and report["actual_failures"]["call_failures"].get(node) == "RecursionError"
+        and "\ndiff --git a/parsimonious/expressions.py b/parsimonious/expressions.py\n" in "\n" + candidate_patch
+    )
 
 
-def removed_class_import_failure(repo, base, node, failure, patch):
+def removed_import_name(repo, pin, node, failure, patch):
     """Match an unchanged official test and its edited module to the pinned preimage."""
     source, symbol = failure["source"], failure["symbol"]
-    if not re.fullmatch(r"(?:[A-Za-z_]\w*/)*[A-Za-z_]\w*\.py", source) or not symbol.isidentifier():
+    if not symbol.isidentifier() or not re.fullmatch(r"[a-f0-9]{40}", failure["test_blob"]):
         return False
-    if not all(re.fullmatch(r"[a-f0-9]{40}", failure[k]) for k in ("source_blob", "test_blob")):
+    test = subprocess.run(
+        ["git", "--git-dir=" + str(repo), "rev-parse", "--verify", pin["base_commit"] + ":" + node],
+        capture_output=True,
+        timeout=15,
+    )
+    if test.returncode or test.stdout.decode().strip() != failure["test_blob"]:
         return False
-    git = ["git", "--git-dir=" + str(repo)]
-    old = subprocess.run([*git, "ls-tree", base, "--", source, node], capture_output=True, timeout=15)
-    if old.returncode:
-        return False
-    blobs = {}
-    for line in old.stdout.decode().splitlines():
-        match = re.fullmatch(r"100644 blob ([a-f0-9]{40})\t(.+)", line)
-        if match:
-            blobs[match[2]] = match[1]
-    if source not in blobs or blobs.get(node) != failure["test_blob"] or blobs[source] == failure["source_blob"]:
-        return False
-    header = f"diff --git a/{source} b/{source}\nindex {blobs[source]}..{failure['source_blob']} 100644\n"
-    if "\n" + header not in "\n" + patch:
-        return False
-    before = subprocess.check_output([*git, "cat-file", "blob", blobs[source]], timeout=15)
-    if len(before) > 2 * 1024**2:
-        return False
-    try:
-        return any(isinstance(stmt, ast.ClassDef) and stmt.name == symbol for stmt in ast.parse(before).body)
-    except (SyntaxError, ValueError):
-        return False
+    return removed_module_attribute(
+        repo, pin, patch, {"source": source, "symbol": symbol, "blob": failure["source_blob"]}
+    )
+
+
+def declared_module_names(code):
+    names = set()
+    for stmt in ast.parse(code).body:
+        if isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            names.add(stmt.name)
+        elif isinstance(stmt, ast.Assign):
+            names.update(target.id for target in stmt.targets if isinstance(target, ast.Name))
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+            names.add(stmt.target.id)
+    return names
 
 
 def removed_module_attribute(repo, pin, patch, failure):
@@ -335,14 +389,7 @@ def removed_module_attribute(repo, pin, patch, failure):
     if sources is None:
         return False
     try:
-        before, after = (
-            {
-                stmt.name
-                for stmt in ast.parse(code).body
-                if isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
-            }
-            for code in sources
-        )
+        before, after = (declared_module_names(code) for code in sources)
     except (SyntaxError, ValueError):
         return False
     return symbol in before - after
@@ -380,6 +427,26 @@ def candidate_collection_failure(iid, evidence):
         return False
     if trio_warnings and actual["plugin_sha256"] not in software_evidence.TRIO_COLLECTION_PLUGIN_HASHES:
         return False
+    repo = asset_dir(iid) / "branches.git"
+    if not repo.is_dir():
+        return False
+    if imports:
+        if actual["plugin_sha256"] not in (
+            software_evidence.IMPORT_PLUGIN_SHA256,
+            *software_evidence.SYNTAX_PLUGIN_HASHES,
+        ):
+            return False
+        failed_files = {
+            k.split("::", 1)[0]
+            for group in ("FAIL_TO_PASS", "PASS_TO_PASS")
+            for k in report["native"]["tests_status"][group]["failure"]
+        }
+        return any(
+            node in failed_files
+            and re.fullmatch(r"(?:[A-Za-z0-9_-]+/)*(?:test_[A-Za-z0-9_-]+|[A-Za-z0-9_-]+_test)\.py", node)
+            and removed_import_name(repo, pin, node, failure, evidence["patch"])
+            for node, failure in imports.items()
+        )
     common = syntax or missing
     if common:
         # A single broken import can interrupt every test file that loads the changed module.
@@ -388,17 +455,14 @@ def candidate_collection_failure(iid, evidence):
             return False
         files = common.keys()
     else:
-        candidates = errors or imports or type_errors or trio_warnings
+        candidates = errors or type_errors or trio_warnings
         if len(candidates) != 1:
             return False
         node, detail = next(iter(candidates.items()))
         if not re.fullmatch(r"(?:[A-Za-z0-9_-]+/)*(?:test_[A-Za-z0-9_-]+|[A-Za-z0-9_-]+_test)\.py", node):
             return False
         files = (node,)
-    repo = asset_dir(iid) / "branches.git"
-    if not repo.is_dir():
-        return False
-    if imports or common:
+    if common:
         if actual["plugin_sha256"] not in (
             software_evidence.IMPORT_PLUGIN_SHA256,
             *software_evidence.SYNTAX_PLUGIN_HASHES,
@@ -411,21 +475,19 @@ def candidate_collection_failure(iid, evidence):
             return False
         if missing:
             return removed_module_attribute(repo, pin, evidence["patch"], detail)
-        if syntax:
-            if actual["plugin_sha256"] not in software_evidence.SYNTAX_PLUGIN_HASHES:
-                return False
-            return software_syntax.verified_source(
-                repo,
-                pin,
-                evidence["patch"],
-                detail["source"],
-                detail["line"],
-                "",
-                detail["kind"],
-                detail["reason"],
-                observed_blob=detail["blob"],
-            )
-        return removed_class_import_failure(repo, pin["base_commit"], node, detail, evidence["patch"])
+        if actual["plugin_sha256"] not in software_evidence.SYNTAX_PLUGIN_HASHES:
+            return False
+        return software_syntax.verified_source(
+            repo,
+            pin,
+            evidence["patch"],
+            detail["source"],
+            detail["line"],
+            "",
+            detail["kind"],
+            detail["reason"],
+            observed_blob=detail["blob"],
+        )
     blob = detail
     if not re.fullmatch(r"[a-f0-9]{40}", blob):
         return False
@@ -475,7 +537,8 @@ def adjudicate(task, evidence, *, calibrated_candidate=False):
             report.get("pytest_bootstrap_trace"),
         ):
             return 0.0
-    if gate.get("spec_sha256") != expectation["gate_spec_sha256"] or not native.get("patch_exists"):
+    go_tests = report.get("go_tests")
+    if not native.get("patch_exists") or (go_tests is None and gate.get("spec_sha256") != expectation["gate_spec_sha256"]):
         raise ValueError("Missing required native evidence")
     required = {name: set(row[name]) for name in ("FAIL_TO_PASS", "PASS_TO_PASS")}
     if native.get("resolved") is True:
@@ -485,9 +548,34 @@ def adjudicate(task, evidence, *, calibrated_candidate=False):
             missing = ids - passed
             if missing and name == "PASS_TO_PASS":
                 missing -= observed_skips(report) & gold_skips(task["id"], expectation)
-            if missing or passed - ids or result["failure"]:
+            if missing or passed - ids or result["failure"] or (
+                go_tests is not None and any(go_tests.get(node) != "PASS" for node in ids)
+            ):
                 raise ValueError("Incomplete successful native report")
         return 1.0
+    if go_tests is not None:
+        explicit = {
+            node
+            for group, ids in required.items()
+            for node in ids.intersection(native["tests_status"][group]["failure"])
+            if go_tests.get(node) == "FAIL"
+        }
+        complete = go_tests.keys() == (required["FAIL_TO_PASS"] | required["PASS_TO_PASS"])
+        # This empty control fails TestTree before a later test crashes its Go package.
+        tree_control = (
+            (task["id"], expectation.get("base_commit")) == RISTRETTO_TREE_CASE
+            and not evidence["patch"]
+            and "TestTree" in explicit & required["FAIL_TO_PASS"]
+        )
+        reset_control = (
+            (task["id"], expectation.get("base_commit")) == BIGCACHE_RESET_CASE
+            and not evidence["patch"]
+            and report.get("isolated_go_failure") == BIGCACHE_RESET_TEST
+            and BIGCACHE_RESET_TEST in explicit & required["FAIL_TO_PASS"]
+        )
+        if native.get("resolved") is False and explicit and (complete or tree_control or reset_control):
+            return 0.0
+        raise ValueError("No explicit required Go test failure")
     failed = gate.get("first_failure")
     if (
         native.get("resolved") is False
@@ -499,13 +587,31 @@ def adjudicate(task, evidence, *, calibrated_candidate=False):
         and gate["observed"].get(failed) == {"setup": "passed", "call": "failed", "teardown": "passed"}
     ):
         return 0.0
-    actual = software_evidence.failures(report.get("actual_failures"), expectation["gate_spec_sha256"])
+    observed = report.get("actual_failures", {})
+    spec_hash = expectation["gate_spec_sha256"]
+    actual = software_evidence.failures(observed, spec_hash)
+    if (task["id"], expectation.get("base_commit")) == DVC_HYDRA_CASE:
+        actual.update(
+            software_evidence.typed_failures(
+                observed, spec_hash, ("OverrideParseException", "hydra.errors.OverrideParseException")
+            )
+            & required["FAIL_TO_PASS"]
+        )
+    if (
+        calibrated_candidate
+        and (task["id"], expectation.get("base_commit")) == PDFMINER_JBIG2_CASE
+        and PDFMINER_JBIG2_NODE in required["FAIL_TO_PASS"]
+        and "\ndiff --git a/pdfminer/jbig2.py b/pdfminer/jbig2.py\n" in "\n" + evidence["patch"]
+    ):
+        actual.update(
+            software_evidence.typed_failures(observed, spec_hash, ("error", "struct.error")) & {PDFMINER_JBIG2_NODE}
+        )
     if native.get("resolved") is False and any(
         actual.intersection(required[key], native["tests_status"][key]["failure"]) for key in required
     ):
         return 0.0
     if native.get("resolved") is False and matched_control_failure(
-        task["id"], expectation, required["FAIL_TO_PASS"], report
+        task["id"], expectation, required["FAIL_TO_PASS"], report, evidence["patch"] if calibrated_candidate else ""
     ):
         return 0.0
     if calibrated_candidate and candidate_collection_failure(task["id"], evidence):

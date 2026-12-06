@@ -28,11 +28,15 @@ run_native() (
     local cwd=$1 socket=$2 module=$3
     shift 3
     local py=$root/private_record/.venv-swe/bin/python
+    local control_memory=
+    if [[ ${controls:-false} == true ]]; then control_memory=${guest_ram%G}; fi
     cd "$cwd"
     env -i PATH="$fixture/bin:/usr/local/bin:/usr/bin:/bin" LC_ALL=C.UTF-8 USER=osi_lab \
         PYTHONPATH="$root:$fixture/SWE-smith-9b74ac08118a85c39c356802f7961893af73e07f" PYTHONDONTWRITEBYTECODE=1 \
         SMITH_TRAIN_PYTHON="$py" DOCKER_HOST="unix://$socket" HALO_SWE_PATCH_CPUS="${HALO_SWE_PATCH_CPUS-2}" \
         HALO_SWE_PATCH_WORKERS="${HALO_SWE_PATCH_WORKERS-}" HALO_SWE_GUEST_CPUS="$guest_cpus" \
+        HALO_SWE_SLOT_DIR="${HALO_SWE_SLOT_DIR-}" \
+        HALO_SWE_CONTROL_GUEST_MEMORY_GIB="$control_memory" \
         "$py" -m "competition.gemma12b.mixed_rl.$module" "$@"
 )
 if [[ ${1:-} == --reuse-guest ]]; then
@@ -66,6 +70,7 @@ image_tag=jyangballin/swesmith.x86_64.prettytable_1776_prettytable.ca90b055:i-wa
 args=("$@")
 for ((i=0; i<${#args[@]}; i++)); do
     if [[ ${args[i]} == --batch ]]; then batch=true; fi
+    if [[ ${args[i]} == --controls ]]; then controls=true; fi
     if [[ ${args[i]} == --warm || ${args[i]} == --warm-bounded ]]; then warm=true; fi
     if [[ ${args[i]} == --warm-bounded ]]; then bounded_cache=true; fi
     if [[ ${args[i]} == --actor-socket ]]; then actor_ready=${args[i+1]}; fi
@@ -91,7 +96,14 @@ for ((i=0; i<${#args[@]}; i++)); do
         fi
     fi
 done
-slot_root=$root/private_record/phase1/mixed-rl/software/worker-slots
+if [[ ${controls:-false} == true && $guest_cpus == 4 && ${HALO_SWE_PATCH_CPUS:-2} == 2 ]]; then
+    case ${HALO_SWE_CONTROL_GUEST_MEMORY_GIB:-12} in
+        8) guest_ram=8G ;;
+        12) ;;
+        *) echo 'HALO_SWE_CONTROL_GUEST_MEMORY_GIB must be 8 or 12' >&2; exit 2 ;;
+    esac
+fi
+slot_root=${HALO_SWE_SLOT_DIR:-$root/private_record/phase1/mixed-rl/software/worker-slots}
 mkdir -p "$slot_root"
 exec 4>"$slot_root/allocation.lock"
 flock -x 4
@@ -122,14 +134,25 @@ exec 4>&-
 # The backing image is shared with the existing SWE evaluator, whose writes use this lock exclusively.
 exec 8<>"$vm/worker.lock"
 flock -s -n 8 || { echo 'Shared SWE backing image is in use by a writer' >&2; exit 75; }
-# Cache only guest snapshots taken immediately after loading an untouched official image.
-identity=$(stat -Lc '%n %s %i %Y %y' "$vm/grading-overlay.qcow2" "$vm/noble-server-cloudimg-amd64.img" "$image_tar" | sha256sum | cut -d' ' -f1)
-cache="$root/private_record/phase1/mixed-rl/software/worker-images/$identity"
+# Reuse untouched snapshots for fixtures that point to the same official image.
+cache_root="$root/private_record/phase1/mixed-rl/software/worker-images"
+image_path=$(readlink -f -- "$image_tar")
+snapshot_identity() {
+    stat -Lc '%n %s %i %Y %y' "$vm/grading-overlay.qcow2" "$vm/noble-server-cloudimg-amd64.img" "$1" | sha256sum | cut -d' ' -f1
+}
+cache="$cache_root/$(snapshot_identity "$image_path")"
+if [[ $image_path != "$image_tar" && ! -s "$cache/guest.qcow2" ]]; then
+    legacy_cache="$cache_root/$(snapshot_identity "$image_tar")"
+    if [[ -s "$legacy_cache/guest.qcow2" ]]; then cache=$legacy_cache; fi
+fi
 mkdir -p "$cache"
 backing="$vm/grading-overlay.qcow2"
+if [[ ${HALO_SWE_REQUIRE_WARM_GUEST:-0} == 1 && ! -s "$cache/guest.qcow2" ]]; then
+    echo 'No warm SWE spare guest snapshot available' >&2
+    exit 75
+fi
 # Automatic warm snapshots share a 128 GiB disk budget. Full caches fall back to cold guests.
 cache_limit_kib=$((128 * 1024 * 1024))
-cache_root=$(dirname "$cache")
 cache_used_kib() { du -sk "$cache_root" | cut -f1; }
 if [[ ${warm:-false} == true ]]; then
     exec 7>"$cache/prepare.lock"
@@ -141,6 +164,7 @@ elif [[ -s "$cache/guest.qcow2" ]]; then
 fi
 port=$((23960 + slot))
 work=$(mktemp -d /tmp/halo-swe-XXXXXXXX)
+disk_work=
 guest_is_live() {
     [[ -r /proc/$1/cmdline ]] && tr '\0' '\n' <"/proc/$1/cmdline" | grep -Fxq "halo-mixed-$slot"
 }
@@ -154,17 +178,20 @@ cleanup() {
             if guest_is_live "$pid"; then kill -KILL "$pid" 2>/dev/null || true; fi
         fi
     fi
-    rm -rf "$work"
+    rm -rf -- "$work" "$disk_work"
 }
 trap cleanup EXIT
 trap 'exit 143' TERM
+# Keep guest disk writes off the default /tmp tmpfs and sockets at their short, fixed path.
+disk_work=$(mktemp -d -p "${TMPDIR:-/var/tmp}" halo-swe-disk-XXXXXXXX)
+overlay=$disk_work/guest.qcow2
 export QEMU_MODULE_DIR="$q/usr/lib/x86_64-linux-gnu/qemu"
 export LD_LIBRARY_PATH="$q/usr/lib/x86_64-linux-gnu"
-"$q/usr/bin/qemu-img" create -q -f qcow2 -F qcow2 -b "$backing" "$work/guest.qcow2"
+"$q/usr/bin/qemu-img" create -q -f qcow2 -F qcow2 -b "$backing" "$overlay"
 without_launcher_locks "$q/usr/bin/qemu-system-x86_64" -name "halo-mixed-$slot" -machine q35 -accel tcg,thread=multi \
     -cpu max -smp "$guest_cpus" -m "$guest_ram" -nodefaults -display none -monitor none -daemonize -pidfile "$work/qemu.pid" \
     -L "$q/usr/share/qemu" -bios "$q/usr/share/seabios/bios-256k.bin" -serial "file:$work/serial.log" \
-    -drive "if=none,id=guest,file=$work/guest.qcow2,format=qcow2" -device virtio-blk-pci,drive=guest,bootindex=1 \
+    -drive "if=none,id=guest,file=$overlay,format=qcow2" -device virtio-blk-pci,drive=guest,bootindex=1 \
     -drive "if=none,id=seed,file=$vm/cloud-seed.iso,readonly=on,format=raw" -device virtio-blk-pci,drive=seed \
     -drive "if=none,id=image,file=$image_tar,readonly=on,format=raw" -device virtio-blk-pci,drive=image,serial=haloimage \
     -netdev "user,id=nat,restrict=on,hostfwd=tcp:127.0.0.1:$port-:22" -device virtio-net-pci,netdev=nat,romfile=
@@ -182,14 +209,14 @@ if [[ ${warm:-false} == true ]]; then
     ssh "${ssh_opts[@]}" evaluator@127.0.0.1 'sudo -n sync; sudo -n systemctl poweroff --no-block'
     for _ in {1..120}; do [[ ! -e "$work/qemu.pid" ]] && break; sleep 1; done
     if [[ -e "$work/qemu.pid" ]]; then echo 'Guest shutdown incomplete; refusing to cache' >&2; exit 75; fi
-    LD_LIBRARY_PATH="$q/usr/lib/x86_64-linux-gnu" "$q/usr/bin/qemu-img" check -q "$work/guest.qcow2"
+    LD_LIBRARY_PATH="$q/usr/lib/x86_64-linux-gnu" "$q/usr/bin/qemu-img" check -q "$overlay"
     exec 6>"$cache_root/publication.lock"
     flock 6
     if [[ ${bounded_cache:-false} == true ]]; then
-        snapshot_kib=$(du -sk "$work/guest.qcow2" | cut -f1)
+        snapshot_kib=$(du -sk "$overlay" | cut -f1)
         if (( $(cache_used_kib) + snapshot_kib > cache_limit_kib )); then exit 0; fi
     fi
-    cp --sparse=always "$work/guest.qcow2" "$cache/guest.tmp"
+    cp --sparse=always "$overlay" "$cache/guest.tmp"
     mv "$cache/guest.tmp" "$cache/guest.qcow2"
     exit 0
 fi

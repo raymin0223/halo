@@ -7,6 +7,7 @@ import pytest
 
 from competition.gemma12b.mixed_rl.software_limits import (
     GUEST_CPUS_ENV,
+    NATIVE_TEST_SECONDS,
     PATCH_CPUS_ENV,
     PATCH_WORKERS_ENV,
     GradingDeadline,
@@ -18,7 +19,7 @@ from competition.gemma12b.mixed_rl.software_limits import (
 
 
 @pytest.mark.parametrize(("cpu_setting", "guest_setting", "cpus"), [(None, "4", 2), ("4", "4", 4), ("4", "8", 4)])
-def test_extended_deadline_keeps_container_limits(tmp_path, monkeypatch, cpu_setting, guest_setting, cpus):
+def test_case_watchdog_keeps_common_test_deadline_and_container_limits(tmp_path, monkeypatch, cpu_setting, guest_setting, cpus):
     docker = pytest.importorskip("docker.models.containers")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv(GUEST_CPUS_ENV, guest_setting)
@@ -56,10 +57,11 @@ def test_extended_deadline_keeps_container_limits(tmp_path, monkeypatch, cpu_set
         signal.raise_signal(signal.SIGALRM)
 
     with pytest.raises(GradingDeadline):
-        bounded_run(grade, {}, {}, "case", source_seconds=360, wall_seconds=420)
+        bounded_run(grade, {}, {}, "case")
     receipt = json.loads((tmp_path / "case-limits.json").read_bytes())
     assert receipt["status"] == "deadline"
-    assert (receipt["source_test_script_timeout_seconds"], receipt["whole_case_timeout_seconds"]) == (360, 420)
+    assert receipt["source_test_script_timeout_seconds"] == NATIVE_TEST_SECONDS == 240
+    assert receipt["whole_case_timeout_seconds"] == 300
     assert receipt["actual_container_limits"] == [
         {
             "NanoCpus": cpus * 10**9,

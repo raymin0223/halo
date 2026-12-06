@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from competition.gemma12b.mixed_rl.pool import BASE, ROOT, atomic, canonical, digest
 from competition.gemma12b.mixed_rl.software_gym import directory as gym_directory
 from competition.gemma12b.mixed_rl.software_gym import source as gym_source
-from competition.gemma12b.mixed_rl.software_limits import guest_cpus, patch_cpus
+from competition.gemma12b.mixed_rl.software_limits import NATIVE_TEST_SECONDS, guest_cpus, patch_cpus
 from competition.gemma12b.mixed_rl.software_reward import (
     asset_dir,
     control_directory,
@@ -24,13 +24,21 @@ WORKER = Path(__file__).with_name("software_worker.sh")
 
 
 class SWETestTimeout(RuntimeError):
-    """A bound native test deadline invalidated the issue for this round."""
+    """A bound native deadline left a patch ungraded for this round."""
 
     def __init__(self, uid, proof):
         deadline = proof.get("deadline", "source_test")
         super().__init__(
             f"{uid} patch {proof['patch_sha256'][:12]} exceeded its {deadline} deadline ({proof['source_timeout']} s)"
         )
+
+
+class IncompleteSWEBatch(RuntimeError):
+    """A normal batch exit left some patches without a verifiable outcome."""
+
+    def __init__(self, message, outcomes):
+        super().__init__(message)
+        self.outcomes = outcomes
 
 
 def timeout_proof(task, path, patch_hashes):
@@ -106,12 +114,12 @@ def retain_worker_log(folder, spec, jobs):
             atomic(folder / "diagnostics" / "batches" / f"{key}.log", stream.read())
 
 
-def grade_patches(task, patches, *, guest_socket=None, round_folder=None):
-    """Return aligned raw rewards. An incomplete batch invalidates its on-policy group."""
+def grade_patches(task, patches, *, guest_socket=None, round_folder=None, allow_timeouts=False):
+    """Return aligned raw rewards, optionally using None for proven patch timeouts."""
     if not patches:
         return []
     uid = task["id"]
-    identity = [uid, task["env"]["dataset_revision"]]
+    identity = [uid, task["env"]["dataset_revision"], NATIVE_TEST_SECONDS]
     cpus = patch_cpus()
     if cpus != 2:
         identity.append(cpus)
@@ -120,17 +128,27 @@ def grade_patches(task, patches, *, guest_socket=None, round_folder=None):
         identity.append(guest)
     key = digest(canonical(identity))
     folder = BASE / "software/patch-cache" / key
-    timeout_path = round_folder / "swe-timeouts" / f"{key}.json" if round_folder is not None else None
+    timeout_dir = round_folder / "swe-timeouts" / key if round_folder is not None else None
     folder.mkdir(parents=True, exist_ok=True)
     results = {}
     with (folder / "worker.lock").open("a") as lock, TemporaryDirectory() as temp:
         fcntl.flock(lock, fcntl.LOCK_EX)
         distinct = {patch: digest(patch.encode()) for patch in dict.fromkeys(patches)}
-        if timeout_path is not None and (proof := timeout_proof(task, timeout_path, set(distinct.values()))):
-            raise SWETestTimeout(uid, proof)
+        timeouts = {}
+        if timeout_dir is not None:
+            # Earlier warmups stored one proof per issue.
+            if proof := timeout_proof(task, timeout_dir.with_suffix(".json"), set(distinct.values())):
+                timeouts[proof["patch_sha256"]] = proof
+            for h in distinct.values():
+                if h not in timeouts and (proof := timeout_proof(task, timeout_dir / f"{h}.json", {h})):
+                    timeouts[h] = proof
+        if timeouts and not allow_timeouts:
+            raise SWETestTimeout(uid, next(iter(timeouts.values())))
         work = Path(temp)
         jobs = []
         for patch, h in distinct.items():
+            if h in timeouts:
+                continue
             cached = folder / (h + ".json")
             source = cached
             if not patch and not cached.is_file():
@@ -143,8 +161,19 @@ def grade_patches(task, patches, *, guest_socket=None, round_folder=None):
                     if source != cached:
                         atomic(cached, data)
                     continue
-                except (ValueError, KeyError):
+                except (ValueError, KeyError, TypeError):
                     pass
+            diagnostic = folder / "diagnostics" / h / "native-receipt.json"
+            if diagnostic.is_file():
+                try:
+                    report = json.loads(diagnostic.read_bytes())
+                    receipt = canonical({"patch": patch, "patch_sha256": h, "report": report})
+                    results[patch] = checked(task, patch, receipt)
+                except (ValueError, KeyError, TypeError):
+                    pass
+                else:
+                    atomic(cached, receipt)
+                    continue
             path = work / (h + ".diff")
             path.write_bytes(patch.encode())
             jobs.append({"patch": str(path), "receipt": str(work / (h + ".json"))})
@@ -156,24 +185,41 @@ def grade_patches(task, patches, *, guest_socket=None, round_folder=None):
             except subprocess.TimeoutExpired:
                 retain_worker_log(folder, spec, jobs)
                 raise
-            timed_out = None
+            batch_timeouts = {}
             for job in jobs:
                 receipt = Path(job["receipt"])
                 if receipt.is_file():
-                    data = receipt.read_bytes()
                     patch = Path(job["patch"]).read_bytes().decode()
-                    results[patch] = checked(task, patch, data)
+                    data = receipt.read_bytes()
+                    try:
+                        results[patch] = checked(task, patch, data)
+                    except (KeyError, TypeError, ValueError):
+                        retain_diagnostics(folder, receipt)
+                        continue
                     atomic(folder / receipt.name, data)
                 else:
                     retain_diagnostics(folder, receipt)
                     native = receipt.with_name("logs-" + receipt.stem) / "native-receipt.json"
-                    timed_out = timed_out or timeout_proof(task, native, {receipt.stem})
-            if timed_out is not None:
-                if timeout_path is not None:
-                    atomic(timeout_path, canonical(timed_out))
+                    if proof := timeout_proof(task, native, {receipt.stem}):
+                        batch_timeouts[receipt.stem] = proof
+                        if timeout_dir is not None:
+                            atomic(timeout_dir / receipt.name, canonical(proof))
+            timeouts.update(batch_timeouts)
+            # The batch worker exits 1 when a native run has an unresolved receipt.
+            expected_exit = status == 0 or (status == 1 and batch_timeouts)
+            incomplete = not expected_exit or len(results) + len(timeouts) != len(distinct)
+            if incomplete or batch_timeouts:
                 retain_worker_log(folder, spec, jobs)
-                raise SWETestTimeout(uid, timed_out)
-            if status or len(results) != len(distinct):
-                retain_worker_log(folder, spec, jobs)
-                raise RuntimeError(f"Native SWE batch incomplete for {uid} (worker exit {status})")
-    return [results[p] for p in patches]
+            if incomplete:
+                message = f"Native SWE batch incomplete for {uid} (worker exit {status})"
+                if status in (0, 1) and len(results) + len(timeouts) < len(distinct):
+                    outcomes = {
+                        i: None if distinct[p] in timeouts else results[p]
+                        for i, p in enumerate(patches)
+                        if p in results or distinct[p] in timeouts
+                    }
+                    raise IncompleteSWEBatch(message, outcomes)
+                raise RuntimeError(message)
+            if batch_timeouts and not allow_timeouts:
+                raise SWETestTimeout(uid, next(iter(batch_timeouts.values())))
+    return [None if distinct[p] in timeouts else results[p] for p in patches]

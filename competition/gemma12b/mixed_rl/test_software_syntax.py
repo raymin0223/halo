@@ -43,6 +43,46 @@ def test_patch_and_native_line_agree(case):
     assert software_syntax.verified(*case)
 
 
+def test_indentation_error_without_caret_is_bound_to_the_candidate(case):
+    repo, pin, required, _, _ = case
+    module = repo.parent / "package/core.py"
+    module.write_text("setting = 1\n    setting = 2\n")
+    patch = subprocess.check_output(["git", "-C", str(repo.parent), "diff", "--full-index"]).decode()
+    log = repo.parent / "test_output.txt"
+    log.write_text(
+        "+ : '>>>>> Start Test Output'\n+ pytest -v package/tests/test_main.py\n"
+        "ImportError while loading conftest '/testbed/package/conftest.py'.\n"
+        'E     File "/testbed/package/core.py", line 2\n'
+        "E           setting = 2\nE   IndentationError: unexpected indent\n"
+        "+ : '>>>>> End Test Output'\n"
+    )
+    trace = software_syntax.bootstrap_trace(log)
+    assert software_syntax.verified(repo, pin, required, patch, trace)
+    assert not software_syntax.verified(repo, pin, required, patch, trace.replace("setting = 2", "setting = 3"))
+
+
+def test_bootstrap_name_error_requires_a_new_bare_name_at_the_reported_module_line(case):
+    repo, pin, required, _, _ = case
+    module = repo.parent / "package/core.py"
+    git = ["git", "-C", str(repo.parent)]
+    module.write_text("setting = 1\nmissing_name\n")
+    patch = subprocess.check_output([*git, "diff", "--full-index"]).decode()
+    log = repo.parent / "test_output.txt"
+    log.write_text(
+        "+ : '>>>>> Start Test Output'\n+ pytest -v package/tests/test_main.py\n"
+        "ImportError while loading conftest '/testbed/package/conftest.py'.\n"
+        "package/core.py:2: in <module>\n    missing_name\nE   NameError: name 'missing_name' is not defined\n"
+        "+ : '>>>>> End Test Output'\n"
+    )
+    trace = software_syntax.bootstrap_trace(log)
+    assert software_syntax.verified(repo, pin, required, patch, trace)
+    assert not software_syntax.verified(repo, pin, required, patch, trace.replace(":2:", ":3:"))
+    assert not software_syntax.verified(repo, pin, required, patch, trace.replace("<module>", "fixture"))
+    module.write_text("setting = 1\nmissing_name()\n")
+    call_patch = subprocess.check_output([*git, "diff", "--full-index"]).decode()
+    assert not software_syntax.verified(repo, pin, required, call_patch, trace)
+
+
 @pytest.mark.parametrize(
     ("old", "new"),
     [
