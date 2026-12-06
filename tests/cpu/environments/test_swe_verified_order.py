@@ -4,6 +4,8 @@ import importlib
 import json
 from pathlib import Path
 
+import pytest
+
 
 def test_dispatch_by_runtime_preserves_records_and_uses_repository_fallback(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "competition/gemma12b"))
@@ -26,3 +28,7 @@ def test_dispatch_by_runtime_preserves_records_and_uses_repository_fallback(tmp_
     queued = order(dataset, logs)
     assert dataset.read_bytes() == original
     assert [json.loads(row) for row in queued.read_bytes().splitlines()] == [rows[i] for i in (2, 1, 3, 0)]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

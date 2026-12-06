@@ -166,3 +166,7 @@ def test_one_targeted_native_timeout_retry(tmp_path, monkeypatch, low_result):
     )
     assert attempts[-1]["instance_ids"] == ["late"]
     assert not swe.native_timeout(logs / "valid/report.json")
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

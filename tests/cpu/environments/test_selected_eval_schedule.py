@@ -127,3 +127,7 @@ def test_interrupt_kills_child_process_group_and_journals_attempt(tmp_path, runn
     assert (tmp_path / "servers.released").is_file()
     with pytest.raises(ProcessLookupError):
         os.kill(row["pid"], 0)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

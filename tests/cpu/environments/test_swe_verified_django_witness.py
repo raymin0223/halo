@@ -41,3 +41,7 @@ def test_native_prefix_and_failed_phase(monkeypatch, mode, expected_count, early
     assert started == finished == plan[:expected_count]
     assert result.shouldStop is early
     assert proof["first_failure"] == (name if early else None)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -89,3 +89,7 @@ def test_required_selection(tmp_path, failing, order_verified, missing, executed
             "call": "failed" if n == failing or (failing == "connection" and n == "f2p_b") else "passed",
             "teardown": "passed",
         }
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

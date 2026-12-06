@@ -6,6 +6,7 @@ assembled from fragments so these pins do not match themselves."""
 import ast
 import functools
 import pathlib
+import re
 import textwrap
 
 import pytest
@@ -183,8 +184,11 @@ def test_every_cpu_test_file_ends_in_its_pytest_main_entry():
 
 
 def test_no_test_file_reimplements_pytest_collection():
+    runner_pattern = re.compile(rf"\b{re.escape(BANNED_RUNNER)}\b")
     offenders = sorted(
-        str(path.relative_to(REPO_ROOT)) for path in _test_files() if BANNED_RUNNER in path.read_text(encoding="utf-8")
+        str(path.relative_to(REPO_ROOT))
+        for path in _test_files()
+        if runner_pattern.search(path.read_text(encoding="utf-8"))
     )
     assert not offenders, (
         f"{BANNED_RUNNER} is retired: a hand-listed runner hides tests it forgets to register, and its "
