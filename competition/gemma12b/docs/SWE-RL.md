@@ -45,7 +45,7 @@ The grading worker can load `-p swe_rl_pytest_gate` in a supported source-native
 | --- | --- |
 | Training CPU grader | **8 concurrent patches**. Process completed patches while other rollouts from the same frozen policy are still generating. Keep the guest and pinned images warm across attempts. |
 | OpenHands workspace | Existing limits are 2 vCPUs, 3 GiB, 256 processes, 120 seconds per shell call, four hours per episode and 50 iterations. |
-| Proposed training test budget | Start with a 300-second warm wall limit per final patch, shared across F2P and P2P. Honor any shorter deadline in the source-native profile. Time cold fixture preparation and queue wait separately. Retry inconclusive timeouts once in a fresh lower-contention worker with up to 1,800 seconds and the source profile's own deadline. A timeout alone carries no correctness verdict. |
+| Training test budget | SWE-smith and SWE-Gym use a 240-second native test-script deadline per patch, shared across F2P and P2P. Measure VM preparation, image loading and queue wait separately. Rechecks use the same test deadline. |
 | Proposed training grader isolation | Start at 2 vCPUs, 4 GiB and 256 processes per test container. On the shared 16-vCPU/64-GiB guest, eight graders and at most eight live 3-GiB rollout workspaces leave 8 GiB of nominal memory headroom. Measure contention during the first round. |
 | Paired SWE-bench Verified evaluation | Eight grading workers on NHN. The original 1,800-second native test deadline applies. Raw scores retain the fixed 48-issue pass@1 protocol. |
 
@@ -55,19 +55,27 @@ Measure the first complete 8×8 round. Record time from last rollout to last ver
 
 The mixed E4B controller uses four-vCPU, 12-GiB issue guests. Its default runs up to two 2-CPU, 4-GiB patch containers per guest. To run one 4-CPU, 8-GiB patch container per guest, start the mixed controller with `--swe-patch-cpus 4`. The chosen allocation is recorded with the run and restored on resume. The 4-CPU allocation uses its own empty and gold controls and patch cache, and runs the native required test suite. Model generation, actor limits, and per-case deadlines follow the existing task protocols.
 
+The worker writes disposable guest disks under `TMPDIR` or `/var/tmp` by default. Set `TMPDIR` to local disk scratch with room for the concurrent guest overlays.
+
+Set `HALO_SWE_CONTROL_GUEST_MEMORY_GIB=8` to run sequential controls in an 8-GiB guest with four vCPUs and a 2-CPU, 4-GiB patch container. Native control receipts record the guest memory.
+
 Set `--swe-guest-cpus 8 --swe-patch-cpus 4` to run two 4-CPU, 8-GiB patch containers concurrently in an 8-vCPU, 24-GiB guest. Each such guest reserves two four-vCPU worker slots. Four large guests fit within the NHN container's 32-CPU budget. Large guests have their own calibration receipts and patch cache.
 
 One CPU benchmark graded six identical sqlparse patches in a fresh guest per arm. Two concurrent 2-CPU containers finished in 166.27 seconds and one 4-CPU container at a time finished in 251.77 seconds. All six verdicts agreed, including the passing gold patch. These wall times include guest startup. The separate first calibration for the 4-CPU profile took 114.71 seconds and passed both controls. The comparison and its receipts are in `private_record/phase1/jobs/mixed-swe-per-patch-4cpu-diaw47gv/`.
 
 The 8-vCPU guest graded the same six patches in 168.68 seconds, including guest startup. Docker reported two running grading containers, each capped at four CPUs and 8 GiB of RAM. All six verdicts matched both prior runs. The separate large-guest calibration took 113.33 seconds. The timing comparison and receipts are in `private_record/phase1/jobs/mixed-swe-8vcpu-dual-pj2q73b1/`.
 
-In mixed RL, a bound native test timeout excludes the issue's full rollout group from the current update. The controller records the timeout for that patch and fixture in the round directory, so final grading can reuse the inconclusive outcome. A worker outage without a bound deadline follows the existing retry path. A candidate patch timeout alone leaves the issue eligible for a later draw.
+In mixed RL, a bound native timeout leaves the affected rollout ungraded. The controller records each timed-out patch and fixture in the round directory so final grading can reuse that outcome. When the remaining rollouts for the issue include both raw 0 and raw 1, the updater centers advantages over their rewards and replays only their assistant tokens. A worker outage without a bound deadline follows the existing retry path. A candidate patch timeout alone leaves the issue eligible for a later draw.
 
 ### Reviewed gold-control timeouts
 
-The active mixed-RL catalog and the fresh E4B recipe use release `ea62bf6b6787fb0c1403db1ea11c6bfe81a9c72e167f278b41c4b89645efa2bf`. It excludes two RoaringBitmap and two Astroid SWE-smith issues whose pinned gold controls exceeded the 240-second test deadline. The Software pool contains 2,549 issues, comprising 1,909 SWE-smith and 640 SWE-Gym tasks. The prior catalog, historical rounds, and the remaining difficulty labels are preserved in their recorded releases. [Reviewed ledger](../mixed_rl/swe_gold_timeouts.json)
+Release `ea62bf6b6787fb0c1403db1ea11c6bfe81a9c72e167f278b41c4b89645efa2bf` excluded two RoaringBitmap and two Astroid SWE-smith issues whose pinned gold controls hit the 240-second test deadline. Release `b1fa6c159d1e64bf963e13dd28988282f1e333963e41f935348999039157215d` also excluded Faker `b3tw1s4y`, whose gold control passed after 250.40 seconds under its fixture-specific deadline. The Software pool after that exclusion contains 2,548 issues, comprising 1,908 SWE-smith and 640 SWE-Gym tasks. The release manifest links the retained Faker receipt and native timer log. [Reviewed timeout ledger](../mixed_rl/swe_gold_timeouts.json)
 
 Future verified gold-control timeouts are archived with their original receipt under `private_record/phase1/mixed-rl/software/gold-timeouts/`. Review the fixture, gold patch, and resource-bound receipt before adding it to the exclusion ledger. Run `python -m competition.gemma12b.mixed_rl.pool filter-gold-timeouts ACTIVE_RELEASE competition/gemma12b/mixed_rl/swe_gold_timeouts.json --activate` to apply reviewed exclusions to the active source release.
+
+The VM audit lists gold patches that reach the 240-second native deadline or have already been observed running beyond 240 seconds in `private_record/phase1/mixed-rl/software/swe-timeout-exclusion-candidates.tsv`. The timeout column records the original deadline for timed-out runs and is empty for a patch that finished after the cutoff. The 11 historical Gym observations are recorded in `private_record/phase1/mixed-rl/software/gold-preflight-gym-240s-recheck/prior-results.jsonl`. Repeated runs update the same issue entry.
+
+Two SWE-Gym fixtures passed calibration after setup fixes in the 4-vCPU guest with two CPUs per patch. Pydantic `4911` runs the native suite with the stock image's pinned test dependencies. Its empty patch scored 0 in 38.65 seconds and its gold patch scored 1 in 38.75 seconds. Pandas `55933` reuses the stock editable installation's Meson extensions from the pinned checkout. Its empty patch scored 0 in 104.76 seconds and its gold patch scored 1 in 98.41 seconds. Both fixtures ran the required native tests.
 
 ## December 4 · Source-native grading control
 

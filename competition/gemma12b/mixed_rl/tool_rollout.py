@@ -58,29 +58,28 @@ APP_API = {
 }
 
 
-def student_chat(client, student, messages, tools, seed, *, max_tokens=MAX_OUTPUT_TOKENS):
+def student_chat(client, student, messages, tools, seed, *, max_tokens=MAX_OUTPUT_TOKENS, count_prompt_cache=False):
     """Return the assistant's public message, finish reason and the untouched engine token evidence."""
     alias, url = student
     if urlsplit(url).scheme != "http" or urlsplit(url).hostname not in {"127.0.0.1", "localhost", "::1"}:
         raise ValueError("The rollout student must be a local HTTP endpoint")
-    response = client.post(
-        url.rstrip("/") + "/chat/completions",
-        json={
-            "model": alias,
-            "messages": messages,
-            "tools": tools,
-            "temperature": 1.0,
-            "top_p": 1.0,
-            "top_k": -1,
-            "seed": seed,
-            "max_tokens": max_tokens,
-            "chat_template_kwargs": {"enable_thinking": True},
-            "logprobs": True,
-            "top_logprobs": 0,
-            "return_token_ids": True,
-            "return_tokens_as_token_ids": True,
-        },
-    )
+    payload = {
+        "model": alias,
+        "messages": messages,
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "top_k": -1,
+        "seed": seed,
+        "max_tokens": max_tokens,
+        "chat_template_kwargs": {"enable_thinking": True},
+        "logprobs": True,
+        "top_logprobs": 0,
+        "return_token_ids": True,
+        "return_tokens_as_token_ids": True,
+    }
+    if tools:
+        payload["tools"] = tools
+    response = client.post(url.rstrip("/") + "/chat/completions", json=payload)
     if response.status_code == 400:
         error = response.json().get("error", {})
         if (
@@ -93,6 +92,13 @@ def student_chat(client, student, messages, tools, seed, *, max_tokens=MAX_OUTPU
     if data["model"] != alias:
         raise ValueError("Unexpected student checkpoint or depth")
     native = capture_student_turn(data, top_k=-1, top_p=1.0, logprobs_mode="processed_logprobs")
+    if count_prompt_cache:
+        usage = data["usage"]
+        details = usage.get("prompt_tokens_details") or {}
+        cached = details.get("cached_tokens") or usage.get("prompt_cache_hit_tokens") or 0
+        if type(cached) is not int or cached < 0:
+            raise ValueError("Invalid cached prompt token count")
+        native["cached_prompt_tokens"] = min(cached, len(native["prompt_token_ids"]))
     choice = data["choices"][0]
     if choice["finish_reason"] not in {"stop", "tool_calls", "length"}:
         raise RuntimeError(f"Student generation failed: {choice['finish_reason']}")
@@ -104,7 +110,7 @@ def student_chat(client, student, messages, tools, seed, *, max_tokens=MAX_OUTPU
     return message, choice["finish_reason"], native
 
 
-def run_tool_domain(row, student, seed, episode_dir: Path):
+def run_tool_domain(row, student, seed, episode_dir: Path, *, citation_total_tokens=None):
     """Generate one complete on-policy trajectory; the native grader consumes the returned evidence."""
     path = Path(episode_dir).resolve()
     citation = None
@@ -148,16 +154,20 @@ def run_tool_domain(row, student, seed, episode_dir: Path):
         client = stack.enter_context(httpx.Client(timeout=3600, trust_env=False))
         messages = [{"role": "system", "content": system}, {"role": "user", "content": row["prompt"]}]
         turns, answer, generated = [], "", 0
+        count_total = citation is not None and citation_total_tokens is not None
+        total_tokens = 0
         stop = "turn_limit"
         for step in range(limit):
             turn_seed = int.from_bytes(hashlib.sha256(f"{seed}/{step}".encode()).digest()[:4], "big")
             budget = MAX_OUTPUT_TOKENS
-            if citation is not None:
+            if citation is not None and not count_total:
                 budget = min(CITATION_CALL_TOKENS, CITATION_EPISODE_TOKENS - generated)
                 if budget <= 0:
                     stop = "episode_token_limit"
                     break
-            reply = student_chat(client, student, messages, tools, turn_seed, max_tokens=budget)
+            reply = student_chat(
+                client, student, messages, tools, turn_seed, max_tokens=budget, count_prompt_cache=count_total
+            )
             if reply is None:
                 if not turns:
                     raise ValueError("Initial prompt exceeds the serving context")
@@ -165,7 +175,14 @@ def run_tool_domain(row, student, seed, episode_dir: Path):
                 break
             message, finish, native = reply
             turns.append(native)
-            generated += len(native["token_ids"])
+            output_tokens = len(native["token_ids"])
+            generated += output_tokens
+            if count_total:
+                total_tokens += len(native["prompt_token_ids"]) - native["cached_prompt_tokens"] + output_tokens
+                # AgentHop accounts for the full reply before processing its tool calls.
+                if total_tokens > citation_total_tokens:
+                    stop = "episode_token_limit"
+                    break
             if finish == "length":
                 stop = "call_token_limit"
                 break
@@ -218,4 +235,5 @@ def run_tool_domain(row, student, seed, episode_dir: Path):
         "assistant_output_tokens": [len(turn["token_ids"]) for turn in turns],
         "student_turns": turns,
         **({"section_reads": citation.section_reads, "stop_reason": stop} if citation is not None else {}),
+        **({"citation_total_tokens": citation_total_tokens, "total_tokens_used": total_tokens} if count_total else {}),
     }

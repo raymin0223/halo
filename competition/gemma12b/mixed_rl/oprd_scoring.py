@@ -8,6 +8,7 @@ from tokenizers import Tokenizer
 from torch import nn
 from torch.nn import functional as F
 
+from competition.gemma12b.looped.modeling_looped_e4b import LoopedGemma4E4BForConditionalGeneration
 from competition.gemma12b.mixed_rl.oprd_attention import BACKEND, enable_replay_attention
 from halo.model_loading.model_preparation import auto_load_model
 from halo.models.head_transform import HeadTransform
@@ -31,7 +32,7 @@ def verify_vocabularies(student_path, teacher_path, reference_path=None):
     return len(student)
 
 
-def load_gemma(path, device, *, frozen):
+def load_gemma(path, device, *, frozen, last_pass_backprop=False):
     """Load a local dense Gemma 4 composite, retaining its original output transform and loop implementation."""
     config = json.loads((Path(path) / "config.json").read_bytes())
     attention = (
@@ -39,9 +40,14 @@ def load_gemma(path, device, *, frozen):
         if config.get("audio_config") is not None
         else "sdpa"
     )
+    model_class = None
+    if last_pass_backprop and config.get("architectures") == [LoopedGemma4E4BForConditionalGeneration.__name__]:
+        # Older converted E4B checkpoints bundle their original forward implementation.
+        model_class = LoopedGemma4E4BForConditionalGeneration
     model = auto_load_model(
         str(path),
-        trust_remote_code=True,
+        trust_remote_code=model_class is None,
+        model_class=model_class,
         local_files_only=True,
         dtype=torch.bfloat16,
         attn_implementation=attention,
@@ -62,9 +68,26 @@ def load_gemma(path, device, *, frozen):
     return model
 
 
-def prepare_student(student, *, full_loop_backprop):
-    if full_loop_backprop:
+def validate_student(config):
+    variant = getattr(config, "loop_variant", None)
+    if variant == "inkling" or (
+        variant == "dory"
+        and getattr(config, "model_type", None) == "gemma4"
+        and getattr(config, "loop_boundary", None) == "anchor_gated"
+    ):
+        return
+    raise ValueError("Loop depth requires an Inkling student or an anchor-gated Dory E4B student")
+
+
+def prepare_student(student, *, full_loop_backprop, last_pass_backprop=False):
+    validate_student(student.config)
+    if full_loop_backprop or last_pass_backprop:
         student.requires_grad_(True)
+    if last_pass_backprop:
+        if not hasattr(student, "set_loop_backprop_passes"):
+            raise ValueError("Student does not support last-pass backpropagation")
+        student.set_loop_backprop_passes(1)
+    elif full_loop_backprop:
         if hasattr(student, "set_loop_backprop_passes"):
             student.set_loop_backprop_passes(0)
         elif student.config.loop_backprop_passes != 0:
@@ -77,12 +100,9 @@ def active_hidden(model, inputs, positions, *, depth=None):
     device = model.get_input_embeddings().weight.device
     kwargs = {k: v.to(device, non_blocking=True) for k, v in inputs.items()}
     if depth is not None:
-        if (
-            getattr(model.config, "loop_variant", None) != "inkling"
-            or type(depth) is not int
-            or depth not in (1, 2, 3)
-        ):
-            raise ValueError("Score each student group with its assigned Inkling depth (1, 2 or 3)")
+        validate_student(model.config)
+        if type(depth) is not int or depth not in (1, 2, 3):
+            raise ValueError("Score each student group with its assigned depth (1, 2 or 3)")
         kwargs["loop_num_passes"] = depth
     ids = kwargs.get("input_ids")
     if (

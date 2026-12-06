@@ -4,13 +4,15 @@ import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from tau2.data_model.message import AssistantMessage, ToolCall, UserMessage
+from tau2.data_model.simulation import SimulationRun
 
 from competition.gemma12b.agents.support import MAX_TOKENS
 from competition.gemma12b.mixed_rl import support_limits
-from competition.gemma12b.mixed_rl.pool import BASE, lines
-from competition.gemma12b.mixed_rl.support import grade, orchestrator, start_support
+from competition.gemma12b.mixed_rl.pool import BASE, canonical, lines
+from competition.gemma12b.mixed_rl.support import grade, orchestrator, simulation_evidence, start_support
 
 
 def simulation(task, messages):
@@ -60,6 +62,50 @@ class SupportControls(unittest.TestCase):
         row = next(r for r in rows if r["subdomain"] == "telecom" and "ACTION" not in r["private"]["basis"])
         task, _ = start_support(row)
         self.assertEqual(grade(row, simulation(task, [])), 0)
+
+    def test_blank_student_reply_ends_and_grades_the_native_trajectory(self):
+        row = next(r for r in lines(BASE / "support/tasks.jsonl") if r["id"] == "areal:airline_144")
+        url = "http://localhost:8000/v1"
+        episode = orchestrator(row, ("policy", url), ("customer", url), seed=42)
+        question = "Could you help with my reservation?"
+        empty = AssistantMessage(role="assistant", content="  ")
+
+        def customer_reply(_, state):
+            return UserMessage(role="user", content=question), state
+
+        with (
+            patch("tau2.user.user_simulator.UserSimulator.generate_next_message", side_effect=customer_reply),
+            patch("tau2.agent.llm_agent.generate", return_value=empty) as student,
+        ):
+            result = episode.run()
+        student.assert_called_once()
+        self.assertEqual(result.termination_reason.value, "agent_stop")
+        self.assertIsInstance(result.messages[-1], UserMessage)
+        self.assertEqual(result.messages[-1].content, question)
+        self.assertEqual(grade(row, simulation_evidence(result)), 0.0)
+
+    def test_receipt_preserves_native_tool_errors_after_canonicalization(self):
+        row = next(
+            r for r in lines(BASE / "support/tasks.jsonl") if r["subdomain"] == "airline" and r["private"]["actions"]
+        )
+        task, env = start_support(row)
+        action = task.evaluation_criteria.actions[0]
+        call = ToolCall(
+            id="invalid", name=action.name, requestor=action.requestor, arguments={"z_invalid": 1, "a_invalid": 2}
+        )
+        actor = AssistantMessage if action.requestor == "assistant" else UserMessage
+        reply = env.get_response(call)
+        self.assertTrue(reply.error)
+        history = [actor(role=action.requestor, tool_calls=[call]), reply]
+        payload = simulation(task, history)
+        with self.assertRaisesRegex(ValueError, "Tool call:"):
+            grade(row, json.loads(canonical(payload)))
+
+        evidence = json.loads(canonical(simulation_evidence(SimulationRun.model_validate(payload["simulation"]))))
+        self.assertEqual(grade(row, evidence), 0.0)
+        evidence["tool_arguments_json"][0] = '{"z_invalid": 2, "a_invalid": 2}'
+        with self.assertRaisesRegex(ValueError, "Ordered tool arguments differ"):
+            grade(row, evidence)
 
     def test_customer_limit_reuse_binds_policy_seed_and_cap(self):
         manifest = {"policy": "policy", "release": "release", "step": 1}

@@ -13,6 +13,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from competition.gemma12b.agents import support as frozen
+from competition.gemma12b.mixed_rl.pool import canonical
 from competition.gemma12b.mixed_rl.support_assets import SNAPSHOT_DIGESTS
 from competition.gemma12b.mixed_rl.support_limits import check_customer_message
 
@@ -21,7 +22,8 @@ os.environ.setdefault("TAU2_DATA_DIR", str(frozen.UPSTREAM / "data"))
 os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 os.environ.setdefault("PYTHON_DOTENV_DISABLED", "1")
 
-from tau2.data_model.simulation import SimulationRun
+from tau2.data_model.message import AssistantMessage, UserMessage
+from tau2.data_model.simulation import SimulationRun, TerminationReason
 from tau2.data_model.tasks import Task
 from tau2.evaluator.evaluator_action import ActionEvaluator
 from tau2.evaluator.evaluator_communicate import CommunicateEvaluator
@@ -93,6 +95,25 @@ def orchestrator(row, student, customer, seed, *, customer_max_tokens=None):
     from tau2.orchestrator.orchestrator import Orchestrator
     from tau2.user.user_simulator import UserSimulator
 
+    class EmptyStudentReply(Exception):
+        """A completed student call supplied neither visible text nor a tool call."""
+
+    class TrainingStudent(LLMAgent):
+        def generate_next_message(self, message, state):
+            response, state = super().generate_next_message(message, state)
+            if not (response.has_text_content() or response.is_tool_call()):
+                raise EmptyStudentReply
+            return response, state
+
+    class TrainingOrchestrator(Orchestrator):
+        def step(self):
+            try:
+                super().step()
+            except EmptyStudentReply:
+                # The student made no further action. Grade the trajectory up to this call.
+                self.done = True
+                self.termination_reason = TerminationReason.AGENT_STOP
+
     class ConfirmationUser(UserSimulator):
         def generate_next_message(self, message, state):
             response, state = super().generate_next_message(message, state)
@@ -110,7 +131,7 @@ def orchestrator(row, student, customer, seed, *, customer_max_tokens=None):
     task, env = native_task(raw), environment(raw)
     shared = {"api_key": "local", "max_tokens": frozen.MAX_TOKENS, "num_retries": 0}
     thinking = {"chat_template_kwargs": {"enable_thinking": True}}
-    student_agent = LLMAgent(
+    student_agent = TrainingStudent(
         tools=env.get_tools(),
         domain_policy=env.get_policy(),
         llm=f"openai/{student[0]}",
@@ -134,7 +155,7 @@ def orchestrator(row, student, customer, seed, *, customer_max_tokens=None):
             "extra_body": thinking,
         },
     )
-    return Orchestrator(
+    return TrainingOrchestrator(
         domain=row["subdomain"],
         agent=student_agent,
         user=user,
@@ -146,6 +167,20 @@ def orchestrator(row, student, customer, seed, *, customer_max_tokens=None):
         solo_mode=False,
         validate_communication=False,
     )
+
+
+def _tool_calls(messages):
+    for message in messages:
+        if isinstance(message, (AssistantMessage, UserMessage)):
+            yield from message.tool_calls or ()
+
+
+def simulation_evidence(simulation):
+    # The receipt canonicalizes dict keys. Native tool errors can quote the original argument order.
+    return {
+        "simulation": simulation.model_dump(mode="json", exclude={"messages": {"__all__": {"raw_data"}}}),
+        "tool_arguments_json": [json.dumps(call.arguments) for call in _tool_calls(simulation.messages)],
+    }
 
 
 def run_support(row, student, customer, seed, *, logprobs_mode, customer_max_tokens=None):
@@ -191,7 +226,7 @@ def run_support(row, student, customer, seed, *, logprobs_mode, customer_max_tok
         args["extra_body"].update(return_token_ids=True, return_tokens_as_token_ids=True)
         simulation = episode.run()
     return {
-        "simulation": simulation.model_dump(mode="json", exclude={"messages": {"__all__": {"raw_data"}}}),
+        **simulation_evidence(simulation),
         "student_turns": turns,
         "assistant_output_tokens": [len(turn["token_ids"]) for turn in turns],
     }
@@ -258,6 +293,12 @@ def grade(row, evidence):
     simulation = SimulationRun.model_validate(evidence["simulation"])
     if simulation.task_id != row["source_id"]:
         raise ValueError("Simulation belongs to another task")
+    if "tool_arguments_json" in evidence:
+        for call, encoded in zip(_tool_calls(simulation.messages), evidence["tool_arguments_json"], strict=True):
+            original = json.loads(encoded)
+            if canonical(original) != canonical(call.arguments):
+                raise ValueError("Ordered tool arguments differ from the recorded call")
+            call.arguments = original
     reason = simulation.termination_reason.value
     if reason in {"agent_error", "user_error"}:
         raise ValueError("Customer or model backend error")

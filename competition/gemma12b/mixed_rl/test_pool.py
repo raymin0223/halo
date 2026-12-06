@@ -305,7 +305,10 @@ class SamplingTests(unittest.TestCase):
         self.assertEqual(sum(c["selected"] for c in depth_summary(adjudicate(manifest, rows, receipts)).values()), 4)
         missing = copy.deepcopy(receipts)
         del missing[0]["evidence"]["assistant_output_tokens"]
-        self.assertEqual(results(missing)["status"], "invalid_group")
+        partial = results(missing)
+        self.assertEqual(partial["status"], "update")
+        self.assertIn("error", partial["outcomes"][0])
+        self.assertEqual(partial["outcomes"][1]["advantage"], 1 - 1 / 7)
         with patch(
             "competition.gemma12b.mixed_rl.research.score",
             side_effect=lambda _, answer, _section_reads: 0.5 if answer == "A" else 0.0,

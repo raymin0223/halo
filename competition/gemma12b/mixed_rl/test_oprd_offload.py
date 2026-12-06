@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from transformers import Gemma4UnifiedConfig, Gemma4UnifiedTextConfig
+from transformers import Gemma4TextConfig, Gemma4UnifiedConfig, Gemma4UnifiedTextConfig
 
 from competition.gemma12b.looped.modeling_looped_gemma import LoopedGemmaForConditionalGeneration
 from competition.gemma12b.mixed_rl.oprd_attention import BACKEND
@@ -181,6 +181,31 @@ def test_e4b_residency_requires_measured_geometry_and_headroom(replay_gpu):
     set_free_memory(132)
     text.num_kv_shared_layers = 0
     assert not can_keep_long_replay_on_gpu(student, 49_152, 3, chunk_tokens=128)
+
+
+@pytest.mark.parametrize(("full_head_dim", "admitted"), [(512, True), (384, False)])
+def test_e4b_residency_uses_checkpoint_layer_head_dimensions(replay_gpu, full_head_dim, admitted):
+    student, _, _, set_free_memory = replay_gpu
+    text = Gemma4TextConfig(
+        num_hidden_layers=42,
+        hidden_size=2560,
+        intermediate_size=10240,
+        num_kv_shared_layers=18,
+        hidden_size_per_layer_input=256,
+        num_attention_heads=8,
+        num_key_value_heads=2,
+        head_dim=256,
+        sliding_window=512,
+        use_double_wide_mlp=False,
+        vocab_size=262_144,
+        layer_types=(["sliding_attention"] * 5 + ["full_attention"]) * 7,
+    )
+    text.per_layer_config = {i: {"head_dim": full_head_dim} for i in range(5, 42, 6)}
+    text._attn_implementation = BACKEND
+    student.config.model_type = "gemma4"
+    student.config.get_text_config = lambda: text
+    set_free_memory(132)
+    assert can_keep_long_replay_on_gpu(student, 49_152, 3, chunk_tokens=128) is admitted
 
 
 def test_long_residency_rejects_unmeasured_configurations(replay_gpu, monkeypatch):

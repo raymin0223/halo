@@ -7,7 +7,7 @@ import subprocess
 import sys
 from collections import Counter
 from concurrent.futures import CancelledError, Future
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -19,6 +19,7 @@ import pytest
 
 from competition.gemma12b.agents.serving import ReplicaRoutes, route_students
 from competition.gemma12b.mixed_rl import (
+    math_science,
     online,
     oprd100,
     patches,
@@ -27,7 +28,8 @@ from competition.gemma12b.mixed_rl import (
     software_rollout,
     tool_rollout,
 )
-from competition.gemma12b.mixed_rl.pool import DOMAINS, draw
+from competition.gemma12b.mixed_rl.pool import DOMAINS, MATH_SCIENCE_DOMAIN, NON_SWE_DOMAINS, draw
+from competition.gemma12b.mixed_rl.research import CITATION_MODE
 from competition.gemma12b.mixed_rl.routing import RouteLabels
 from competition.gemma12b.mixed_rl.software_limits import PATCH_CPUS_ENV
 
@@ -91,6 +93,175 @@ def collect(folder, local_round, unavailable):
     )
 
 
+@pytest.mark.parametrize("model_variant", oprd100.E4B_STUDENT_MODELS)
+def test_e4b_training_uses_the_full_customer_output_budget(tmp_path, local_round, monkeypatch, model_variant):
+    manifest, tasks, _, _ = local_round
+    round_dir = tmp_path / "rounds" / "round-0"
+    round_dir.mkdir(parents=True)
+    (round_dir / "round.json").write_text(json.dumps(manifest))
+    state = SimpleNamespace(update=0, next_round=0, student=tmp_path / "student")
+    monkeypatch.setattr(online, "checkpoint_run", lambda *_: nullcontext(state))
+    monkeypatch.setattr(online, "training_env", lambda: (None, {}))
+    monkeypatch.setattr(online, "catalog", lambda key: (key, list(tasks.values())))
+    monkeypatch.setattr(online, "prepare", lambda _: None)
+
+    def check_draw(*args, student_model, problems_per_round, exclude_zero_of_eight):
+        assert student_model == model_variant
+        assert problems_per_round == 16
+        assert exclude_zero_of_eight
+
+    monkeypatch.setattr(oprd100, "draw_next", check_draw)
+
+    def check_budget(*args, customer_max_tokens):
+        assert customer_max_tokens == 32_768
+        raise CancelledError
+
+    monkeypatch.setattr(online, "round_servers", check_budget)
+    with pytest.raises(CancelledError):
+        online.train(tmp_path, until=1, student_model=model_variant, problems_per_round=16, exclude_zero_of_eight=True)
+
+
+@pytest.mark.parametrize(("completed", "until"), [(41, 42), (100, 100)])
+def test_online_retries_due_evaluations_before_drawing_or_returning(tmp_path, monkeypatch, completed, until):
+    state = SimpleNamespace(update=completed, next_round=completed, student=tmp_path)
+    monkeypatch.setattr(online, "checkpoint_run", lambda *_: nullcontext(state))
+    monkeypatch.setattr(online, "training_env", lambda: (None, {}))
+    attempts = []
+    expected = [(tmp_path, step, {"student_model": "e4b"}) for step in range(20, completed + 1, 20)]
+    monkeypatch.setattr(oprd100, "evaluate_milestone", lambda path, step, **kw: attempts.append((path, step, kw)))
+
+    def draw(*args, **kwargs):
+        assert attempts == expected and completed < until
+        raise CancelledError
+
+    monkeypatch.setattr(oprd100, "draw_next", draw)
+    if completed < until:
+        with pytest.raises(CancelledError):
+            online.train(tmp_path, until=until, student_model="e4b")
+    else:
+        online.train(tmp_path, until=until, student_model="e4b")
+    assert attempts == expected
+
+
+def test_no_swe_online_round_collects_only_four_domains_and_routes_the_updater(tmp_path, monkeypatch):
+    rows = [{"id": f"{domain}-{i}", "domain": domain} for domain in NON_SWE_DOMAINS for i in range(8)]
+    labels = RouteLabels.from_levels(rows, dict.fromkeys((r["id"] for r in rows), "medium"))
+    manifest = draw("release", rows, "policy", 0, each=8, difficulty=labels, no_swe=True)
+    folder = tmp_path / "rounds/round-0"
+    folder.mkdir(parents=True)
+    (folder / "round.json").write_text(json.dumps(manifest))
+    state = SimpleNamespace(update=0, next_round=0, student=tmp_path / "student")
+    monkeypatch.setattr(online, "checkpoint_run", lambda *_, **__: nullcontext(state))
+    monkeypatch.setattr(online, "training_env", lambda: (sys.executable, {}))
+    monkeypatch.setattr(online, "catalog", lambda key: (key, rows))
+    monkeypatch.setattr(online, "bind_swe_grading", lambda *_: pytest.fail("Unexpected SWE resource binding"))
+    monkeypatch.setattr(online, "prepare", lambda *_: pytest.fail("Unexpected SWE fixture preparation"))
+    monkeypatch.setattr(online, "round_servers", lambda *_, **__: (None, None, None))
+
+    def plan(*_, no_swe, **kwargs):
+        assert no_swe and kwargs["student_model"] == "e4b-dory"
+
+    def collect_round(output, _, tasks, student, customer, controls, *, workers, **kwargs):
+        assert not controls
+        assert workers == {"support": 24, "research": 16, "app": 16, MATH_SCIENCE_DOMAIN: 24}
+        (output / "receipts.jsonl").touch()
+
+    def subprocess_run(args, **kwargs):
+        if args[2] == "competition.gemma12b.mixed_rl.rewards":
+            assert Path(args[4]).is_file()
+            return
+        assert args[2] == "competition.gemma12b.mixed_rl.oprd100"
+        assert "--no-swe" in args and "--last-pass-backprop" in args
+        assert args[-2:] == ["update", "0"]
+        raise StopIteration("update invoked")
+
+    monkeypatch.setattr(oprd100, "draw_next", plan)
+    monkeypatch.setattr(online, "collect", collect_round)
+    monkeypatch.setattr(online.subprocess, "run", subprocess_run)
+    with pytest.raises(StopIteration, match="update invoked"):
+        online.train(tmp_path, 1, student_model="e4b-dory", no_swe=True, last_pass_backprop=True)
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_online_uses_one_citation_budget_per_round(tmp_path, local_round, monkeypatch, resume):
+    manifest, tasks, _, _ = local_round
+    group = next(g for g in manifest["groups"] if g["domain"] == "research")
+    tasks[group["id"]]["metadata"] = {"reward_mode": CITATION_MODE}
+    budgets = []
+    sample = tool_rollout.run_tool_domain
+
+    def tool(task, *args, **kwargs):
+        evidence = sample(task, *args)
+        if task["id"] == group["id"]:
+            budgets.append(kwargs["citation_total_tokens"])
+            if kwargs["citation_total_tokens"] is not None:
+                evidence["citation_total_tokens"] = kwargs["citation_total_tokens"]
+        return evidence
+
+    monkeypatch.setattr(tool_rollout, "run_tool_domain", tool)
+    if resume:
+        student = local_round[3][group["loop_num_passes"]]
+        online.collect_one(
+            tmp_path,
+            manifest,
+            group,
+            group["rollouts"][0],
+            tasks[group["id"]],
+            student,
+            ("customer", "local"),
+            citation_total_tokens=None,
+        )
+    collect(tmp_path, local_round, [])
+    assert budgets == [None if resume else 200_000] * 2
+
+
+def test_five_domain_round_collects_and_grades_math_science(tmp_path, local_round, monkeypatch):
+    _, _, _, students = local_round
+    domains = (*DOMAINS, MATH_SCIENCE_DOMAIN)
+    rows = [{"id": f"{domain}-{i}", "domain": domain} for domain in domains for i in range(7)]
+    for row in rows:
+        if row["domain"] == MATH_SCIENCE_DOMAIN:
+            row.update(metadata={"reward_mode": "exact_integer"}, private={"gold_answer": "12"})
+    levels = RouteLabels.from_levels(rows, dict.fromkeys((row["id"] for row in rows), "medium"))
+    manifest = draw("release", rows, "policy", 4, each=8, difficulty=levels)
+    correct_seeds = {
+        group["id"]: group["rollouts"][0]["seed"]
+        for group in manifest["groups"]
+        if group["domain"] == MATH_SCIENCE_DOMAIN
+    }
+
+    def sample(task, student, seed, _):
+        return {
+            "finish_reason": "stop",
+            "final_answer": "12" if seed == correct_seeds[task["id"]] else "13",
+            "student_turns": [{"served_model": student[0]}],
+            "assistant_output_tokens": [1],
+        }
+
+    monkeypatch.setattr(math_science, "run_math_science", sample)
+    native_score = rewards.score
+    monkeypatch.setattr(
+        rewards,
+        "score",
+        lambda task, evidence: native_score(task, evidence) if task["id"] in correct_seeds else (0, 0),
+    )
+    online.collect(
+        tmp_path,
+        manifest,
+        {row["id"]: row for row in rows},
+        students,
+        ("customer", "local"),
+        {},
+        workers=dict.fromkeys(domains, 1),
+    )
+    receipts = [json.loads(line) for line in (tmp_path / "receipts.jsonl").read_text().splitlines()]
+    assert len(receipts) == 256
+    graded = rewards.grade_phase(manifest, rows, receipts)
+    groups = [group for group in graded["groups"] if group["domain"] == MATH_SCIENCE_DOMAIN]
+    assert len(groups) == 7
+    assert all(group["status"] == "update" and sum(o["raw"] for o in group["outcomes"]) == 1 for group in groups)
+
+
 def test_one_missing_fixture_preserves_graded_identity_for_every_attempt(tmp_path, local_round):
     manifest, _, calls, _ = local_round
     collect(tmp_path, local_round, {"software-0"})
@@ -128,7 +299,7 @@ def test_failed_controls_release_rollout_capacity_before_receipts_are_written(tm
 
 def test_all_software_down_blocks_round_and_resume_reuses_successes(tmp_path, local_round):
     manifest, _, calls, _ = local_round
-    with pytest.raises(RuntimeError, match="No complete software group"):
+    with pytest.raises(RuntimeError, match="No software group with enough receipts"):
         collect(tmp_path, local_round, {"software-0", "software-1"})
     assert not (tmp_path / "receipts.jsonl").exists()
     assert len(calls) == 12
@@ -137,6 +308,26 @@ def test_all_software_down_blocks_round_and_resume_reuses_successes(tmp_path, lo
     # A resume also uses cached completed software episodes before consulting fixture readiness.
     collect(tmp_path, local_round, {"software-0", "software-1"})
     assert len(calls) == 16
+
+
+def test_collection_publishes_receipts_when_every_app_group_is_partial(tmp_path, local_round, monkeypatch):
+    _, tasks, calls, student = local_round
+    labels = RouteLabels.from_levels(tasks.values(), dict.fromkeys(tasks, "medium"))
+    manifest = draw("release", list(tasks.values()), "policy", 0, each=2, generations=4, difficulty=labels)
+    original = online.collect_one
+
+    def episode(folder, manifest, group, attempt, *args, **kwargs):
+        if group["domain"] == "app" and attempt["index"] in (1, 3):
+            raise RuntimeError("episode worker interrupted")
+        return original(folder, manifest, group, attempt, *args, **kwargs)
+
+    monkeypatch.setattr(online, "collect_one", episode)
+    collect(tmp_path, (manifest, tasks, calls, student), set())
+    receipts = [json.loads(line) for line in (tmp_path / "receipts.jsonl").read_text().splitlines()]
+    assert len(receipts) == 32
+    assert {(r["id"], r["index"]) for r in receipts if "infrastructure_error" in r} == {
+        (f"app-{i}", j) for i in range(2) for j in (1, 3)
+    }
 
 
 def test_bound_native_control_exclusions_do_not_force_new_problem_draws(tmp_path, local_round, monkeypatch):
@@ -198,6 +389,9 @@ def test_cached_outage_is_archived_and_same_receipts_are_regraded(tmp_path, monk
     with pytest.raises(oprd100.GraderUnavailable):
         oprd100.run(args)
     assert not grade.exists() and len(list(run.glob("graded.outage-*.json"))) == 1
+    (outage,) = (json.loads(line) for line in (tmp_path / "grading-errors.jsonl").read_text().splitlines())
+    assert outage["event"] == "grader_unavailable"
+    assert Path(outage["archived_grade"]).is_file() and outage["step"] == 0
     assert not commands and not (tmp_path / "checkpoints/pending.json").exists()
 
     # The controller regenerates the missing grade from the existing receipts on restart.
@@ -218,6 +412,74 @@ def test_cached_outage_is_archived_and_same_receipts_are_regraded(tmp_path, monk
         "competition.gemma12b.mixed_rl.rewards",
         "competition.gemma12b.mixed_rl.oprd100",
     ]
+
+
+def test_grading_cli_journals_errors_and_preserves_them_on_regrade(tmp_path, local_round, monkeypatch):
+    _, tasks, _, _ = local_round
+    labels = RouteLabels.from_levels(tasks.values(), dict.fromkeys(tasks, "medium"))
+    manifest = draw("release", list(tasks.values()), "policy", 0, each=1, generations=5, difficulty=labels)
+    group = next(g for g in manifest["groups"] if g["domain"] == "research")
+    manifest["groups"] = [group]
+    folder = tmp_path / "rounds/round-0"
+    folder.mkdir(parents=True)
+    manifest_path, receipts_path, grade = (folder / name for name in ("round.json", "receipts.jsonl", "graded.json"))
+    manifest_path.write_text(json.dumps(manifest))
+    records = [
+        {
+            **{k: manifest[k] for k in ("policy", "release", "step")},
+            **{k: group[k] for k in ("group", "id", "loop_num_passes")},
+            **identity,
+            "evidence": {"index": identity["index"], "private_payload": "do not copy the rollout payload"},
+        }
+        for identity in group["rollouts"][:4]
+    ]
+    records[3]["infrastructure_error"] = "RuntimeError: upstream call unavailable"
+    receipt_bytes = "\n".join(json.dumps(r) for r in records)
+    receipts_path.write_text(receipt_bytes)
+    monkeypatch.setattr(sys, "argv", ["rewards", str(manifest_path), str(receipts_path), str(grade)])
+    monkeypatch.setattr(rewards, "catalog", lambda key: (key, list(tasks.values())))
+
+    def broken_score(_, evidence):
+        if evidence["index"] == 2:
+            raise RuntimeError("verifier could not parse its report")
+        reward = evidence["index"]
+        return reward, reward
+
+    monkeypatch.setattr(rewards, "score", broken_score)
+    rewards.main()
+    journal = tmp_path / "grading-errors.jsonl"
+    first = journal.read_text()
+    entries = [json.loads(line) for line in first.splitlines()]
+    by_index = {row["index"]: row for row in entries}
+    assert len(entries) == 3
+    assert set(by_index) == {2, 3, 4}
+    assert "private_payload" not in first
+    assert by_index[2]["error"] == "RuntimeError: verifier could not parse its report"
+    assert by_index[2]["traceback"][-1]["function"] == "broken_score"
+    assert by_index[2]["seed"] == records[2]["seed"]
+    assert by_index[3]["collection_error"] == records[3]["infrastructure_error"]
+    assert by_index[4]["error"] == "missing_receipt"
+    assert {entry["receipts"] for entry in by_index.values()} == {str(receipts_path)}
+    assert {entry["id"] for entry in by_index.values()} == {group["id"]}
+    assert len({entry["attempt"] for entry in by_index.values()}) == 1
+
+    monkeypatch.setattr(rewards, "score", lambda _, evidence: (float(evidence["index"] > 0),) * 2)
+    rewards.main()
+    history = journal.read_text()
+    assert history.startswith(first)
+    assert {json.loads(line)["index"] for line in history[len(first) :].splitlines()} == {3, 4}
+    assert receipts_path.read_text() == receipt_bytes
+    (graded,) = json.loads(grade.read_bytes())["groups"]
+    assert graded["status"] == "update"
+    assert graded["outcomes"][2]["raw"] == 1
+
+    before_failure = grade.read_bytes()
+    manifest_path.write_text("not JSON")
+    with pytest.raises(json.JSONDecodeError):
+        rewards.main()
+    failure = json.loads(journal.read_text().splitlines()[-1])
+    assert failure["event"] == "grader_failed" and failure["manifest"] == str(manifest_path)
+    assert grade.read_bytes() == before_failure
 
 
 def test_each_issue_keeps_one_guest_through_native_grading(tmp_path, local_round, monkeypatch):
@@ -257,10 +519,13 @@ def test_native_timeout_leaves_one_issue_ungraded_and_uses_same_round_for_final_
     calls = []
     proof = {"patch_sha256": "1234abcdef12", "source_timeout": 240}
 
-    def grade(task, samples, *, guest_socket=None, round_folder):
+    def grade(task, samples, *, guest_socket=None, round_folder, allow_timeouts=False):
         assert round_folder == tmp_path
+        assert allow_timeouts == (guest_socket is None)
         calls.append((task["id"], guest_socket))
         if task["id"] == "software-0":
+            if allow_timeouts:
+                return [None, None]
             raise patches.SWETestTimeout(task["id"], proof)
         return [0.0, 1.0]
 
@@ -269,7 +534,7 @@ def test_native_timeout_leaves_one_issue_ungraded_and_uses_same_round_for_final_
     monkeypatch.setattr(rewards, "score", lambda *_: (0.0, 0.0))
     collect(tmp_path, local_round, set())
     captured = capsys.readouterr().out
-    assert "SWE test timed out and its group will be excluded" in captured
+    assert "SWE test timed out; affected patches will remain ungraded" in captured
     assert "will retry" not in captured
 
     receipts = (json.loads(line) for line in (tmp_path / "receipts.jsonl").read_text().splitlines())
@@ -277,7 +542,7 @@ def test_native_timeout_leaves_one_issue_ungraded_and_uses_same_round_for_final_
     groups = {group["id"]: group for group in graded["groups"]}
     timeout = groups["software-0"]
     assert timeout["status"] == "invalid_group"
-    assert timeout["outcomes"] == [{"error": f"SWETestTimeout: {patches.SWETestTimeout('software-0', proof)}"}] * 2
+    assert timeout["outcomes"] == [{"error": "swe_test_timeout"}] * 2
     assert groups["software-1"]["status"] == "update"
     assert {o["advantage"] for o in groups["software-1"]["outcomes"]} == {-0.5, 0.5}
     assert Counter(calls) == Counter(
@@ -452,7 +717,14 @@ def test_socket_handoff_checks_issue_and_runs_the_native_batch_in_a_clean_cwd(tm
         "import json, os, sys\n"
         f"with open({str(report)!r}, 'w') as f: json.dump([sys.orig_argv[1:], os.getcwd(), dict(os.environ)], f)\n"
     )
-    env = {**os.environ, "HALO_SWE_CHECKOUT": str(tmp_path), PATCH_CPUS_ENV: "4", "UNRELATED_ROLLOUT_TOKEN": "dummy"}
+    slot_dir = str(tmp_path / "worker-slots")
+    env = {
+        **os.environ,
+        "HALO_SWE_CHECKOUT": str(tmp_path),
+        PATCH_CPUS_ENV: "4",
+        "HALO_SWE_SLOT_DIR": slot_dir,
+        "UNRELATED_ROLLOUT_TOKEN": "dummy",
+    }
     with TemporaryDirectory(dir="/tmp", prefix="halo-swe-") as name, socket.socket(socket.AF_UNIX) as sock:
         # tempfile can include underscores but production mktemp generates only alnum.
         directory = Path(name)
@@ -477,6 +749,7 @@ def test_socket_handoff_checks_issue_and_runs_the_native_batch_in_a_clean_cwd(tm
         assert arguments == ["-m", "competition.gemma12b.mixed_rl.software_batch", "--borrow-guest", *args[-4:]]
         assert clean_env["DOCKER_HOST"] == "unix://" + str(path) and clean_env["SMITH_TRAIN_PYTHON"] == str(runner)
         assert clean_env[PATCH_CPUS_ENV] == "4"
+        assert clean_env["HALO_SWE_SLOT_DIR"] == slot_dir
         assert "UNRELATED_ROLLOUT_TOKEN" not in clean_env
         assert Path(cwd).parent == directory and not Path(cwd).exists()
 
@@ -517,6 +790,42 @@ def serving_round(local_round):
     _, tasks, *_ = local_round
     labels = RouteLabels.from_levels(tasks.values(), dict.fromkeys(tasks, "medium"))
     return draw("release", list(tasks.values()), "policy", 0, each=2, generations=8, difficulty=labels)
+
+
+def test_expanded_software_workers_admit_only_two_rollouts_per_issue(
+    tmp_path, local_round, serving_round, monkeypatch
+):
+    _, tasks, _, students = local_round
+    executor = online.ThreadPoolExecutor
+    actor = software_rollout.run_software
+    initial = Counter()
+    start = Event()
+
+    class RecordingExecutor(executor):
+        def submit(self, fn, *args, **kwargs):
+            if not start.is_set() and args and isinstance(args[0], dict) and args[0].get("domain") == "software":
+                initial[args[0]["id"]] += 1
+            return super().submit(fn, *args, **kwargs)
+
+    def wait_to_run(*args, **kwargs):
+        assert start.wait(timeout=5)
+        return actor(*args, **kwargs)
+
+    monkeypatch.setattr(online, "ThreadPoolExecutor", RecordingExecutor)
+    monkeypatch.setattr(software_rollout, "run_software", wait_to_run)
+    online.collect(
+        tmp_path,
+        serving_round,
+        tasks,
+        students,
+        ("customer", "local"),
+        {},
+        workers={**dict.fromkeys(DOMAINS, 1), "software": 12},
+        spare=lambda *_: start.set(),
+    )
+    assert initial == {"software-0": 2, "software-1": 2}
+    receipts = [json.loads(line) for line in (tmp_path / "receipts.jsonl").read_text().splitlines()]
+    assert Counter(r["id"] for r in receipts) == dict.fromkeys(tasks, 8)
 
 
 @pytest.fixture

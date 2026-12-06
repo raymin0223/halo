@@ -16,6 +16,8 @@ from tempfile import NamedTemporaryFile
 ROOT = Path(__file__).resolve().parents[3]
 BASE = ROOT / "private_record/phase1/mixed-rl"
 DOMAINS = ("software", "support", "research", "app")
+MATH_SCIENCE_DOMAIN = "math_science"
+NON_SWE_DOMAINS = (*DOMAINS[1:], MATH_SCIENCE_DOMAIN)
 
 
 def digest(data):
@@ -508,7 +510,12 @@ def group_digest(manifest, group):
     identity = [
         manifest[k] for k in ("release", "policy", "step", "seed", "each", "generations", "verified_only", "routing")
     ]
-    return digest(canonical([identity, group["id"], group["domain"], group["difficulty"], group["loop_num_passes"]]))
+    if "domain_counts" in manifest:
+        identity.append(manifest["domain_counts"])
+    fields = [identity, group["id"], group["domain"], group["difficulty"], group["loop_num_passes"]]
+    if "scores_sha256" in manifest["routing"]:
+        fields.extend((group["q"], group["routing_score"]))
+    return digest(canonical(fields))
 
 
 def verify_group(manifest, group):
@@ -534,11 +541,56 @@ def rollout_seeds(group, generations):
     return [{"index": i, "seed": int(digest(canonical([group, i]))[:8], 16)} for i in range(generations)]
 
 
-def draw(key, rows, policy, step, seed=42, each=4, generations=8, verified_only=False, *, difficulty=None):
-    from competition.gemma12b.mixed_rl.routing import VERSION, RouteLabels, assign_depths
+def sample_swe_epoch(rng, members, count, state):
+    """Use the remaining eligible issues before filling a batch from a new epoch."""
+    number = state["number"]
+    used = set(state["used_ids"])
+    remaining = [iid for iid in members if iid not in used]
+    if len(remaining) >= count:
+        selected = rng.sample(remaining, count)
+        used.update(selected)
+    else:
+        tail = rng.sample(remaining, len(remaining))
+        tail_ids = set(tail)
+        head = rng.sample([iid for iid in members if iid not in tail_ids], count - len(tail))
+        number += 1
+        selected = tail + head
+        used = set(head)
+    return selected, {"number": number, "used_ids": sorted(used)}
+
+
+def draw(
+    key,
+    rows,
+    policy,
+    step,
+    seed=42,
+    each=4,
+    generations=8,
+    verified_only=False,
+    *,
+    difficulty=None,
+    previous_routing=None,
+    routing_scores=None,
+    exclude_zero_of_eight=False,
+    swe_epoch=None,
+    no_swe=False,
+):
+    """Draw equal domain quotas and assign depth before generation."""
+    from competition.gemma12b.mixed_rl.routing import (
+        DORY_ROUTING,
+        VERSION,
+        RouteLabels,
+        assign_depths,
+        e4b_depth_counts,
+    )
 
     if not policy.strip() or step < 0 or each <= 0 or generations <= 0:
         raise ValueError("Invalid round parameters")
+    if exclude_zero_of_eight and routing_scores is None:
+        raise ValueError("Excluding low recorded scores requires an E4B routing score snapshot")
+    if no_swe and (verified_only or swe_epoch is not None or each != 8):
+        raise ValueError("The no-SWE draw requires eight problems per domain and no SWE options")
     if verified_only:
         from competition.gemma12b.mixed_rl.software_reward import is_ready
     if difficulty is None:
@@ -554,20 +606,48 @@ def draw(key, rows, policy, step, seed=42, each=4, generations=8, verified_only=
         "phase": "rollout",
         "routing": {"version": VERSION, "labels_sha256": difficulty.sha256},
     }
+    quotas = dict.fromkeys(NON_SWE_DOMAINS if no_swe else DOMAINS, each)
+    if no_swe or any(row["domain"] == MATH_SCIENCE_DOMAIN for row in rows):
+        if each not in (4, 8):
+            raise ValueError("The five-domain draw requires 16 or 32 groups")
+        domains = NON_SWE_DOMAINS if no_swe else (*DOMAINS, MATH_SCIENCE_DOMAIN)
+        groups_per_round = each * len(DOMAINS)
+        base, extras = divmod(groups_per_round, len(domains))
+        quotas = dict.fromkeys(domains, base)
+        for offset in range(extras):
+            quotas[domains[(step * extras + offset) % len(domains)]] += 1
+        manifest["domain_counts"] = quotas
+        if previous_routing is None:
+            manifest["routing"]["depth_counts"] = e4b_depth_counts(groups_per_round)
+    if previous_routing is not None and "depth_counts" in previous_routing:
+        manifest["routing"]["depth_counts"] = previous_routing["depth_counts"]
+    excluded = frozenset()
+    if routing_scores is not None:
+        manifest["routing"].update(
+            strategy=DORY_ROUTING, scores_sha256=routing_scores.sha256, exclude_zero_of_eight=exclude_zero_of_eight
+        )
+        if exclude_zero_of_eight:
+            excluded = routing_scores.excluded
     groups = []
-    for domain in DOMAINS:
+    for domain, count in quotas.items():
         members = sorted(
             r["id"]
             for r in rows
-            if r["domain"] == domain and (not verified_only or domain != "software" or is_ready(r))
+            if r["domain"] == domain
+            and r["id"] not in excluded
+            and (not verified_only or domain != "software" or is_ready(r))
         )
-        if len(members) < each:
-            raise ValueError(f"{domain}: only {len(members)} eligible tasks for {each} draws")
+        if len(members) < count:
+            raise ValueError(f"{domain}: only {len(members)} eligible tasks for {count} draws")
         rng = random.Random(digest(canonical([key, step, seed, domain])))
-        groups.extend({"id": uid, "domain": domain} for uid in rng.sample(members, each))
+        if domain == "software" and swe_epoch is not None:
+            selected, manifest["routing"]["swe_epoch"] = sample_swe_epoch(rng, members, count, swe_epoch)
+        else:
+            selected = rng.sample(members, count)
+        groups.extend({"id": uid, "domain": domain} for uid in selected)
     for group in groups:
         group["difficulty"] = difficulty.levels[group["id"]]
-    assign_depths(groups, manifest)
+    assign_depths(groups, manifest, scores=routing_scores.scores if routing_scores is not None else None)
     for group in groups:
         group["group"] = group_digest(manifest, group)
         group["rollouts"] = rollout_seeds(group["group"], generations)

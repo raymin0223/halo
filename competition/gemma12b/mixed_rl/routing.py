@@ -10,6 +10,7 @@ LEVELS = {"easy": 1, "medium": 2, "hard": 3}
 LEGACY_VERSION = "difficulty-quota-6-2-2-v1"
 SCREEN_VERSION = "post-screen-6-2-2-v2"
 VERSION = "preassigned-2-deep-2-middle-v3"
+DORY_ROUTING = "dory-midrank-0.3-v1"
 
 
 def measurement_level(measurement):
@@ -121,12 +122,39 @@ def route_survivors(groups, manifest):
     return {g["group"]: depth for g, depth in zip(ranked, depths, strict=True)}
 
 
-def assign_depths(groups, manifest):
-    """Rank the frozen draw before generation, breaking equal difficulty with the round seed."""
+def e4b_depth_counts(groups_per_round):
+    deep = 3 * groups_per_round // 16
+    return {"1": groups_per_round - 2 * deep, "2": deep, "3": deep}
+
+
+def assign_depths(groups, manifest, *, scores=None):
+    """Rank the frozen draw by legacy labels or Dory's seeded midpoint rule."""
 
     def rank(group):
         tie = digest(canonical([manifest["seed"], manifest["step"], group["id"]]))
         return -LEVELS[group["difficulty"]], tie
 
-    for i, group in enumerate(sorted(groups, key=rank)):
-        group["loop_num_passes"] = 3 if i < 2 else 2 if i < 4 else 1
+    if scores is None:
+        ranked = sorted(groups, key=rank)
+    else:
+        from competition.gemma12b.mixed_rl.routing_scores import midpoint_quantiles  # noqa: PLC0415
+
+        quantiles = midpoint_quantiles({g["id"]: scores[g["id"]] for g in groups})
+        for group in groups:
+            uid = group["id"]
+            seed = digest(canonical([manifest["seed"], manifest["step"], uid, DORY_ROUTING]))
+            uniform = int(seed[:13], 16) / 16**13
+            group["q"] = quantiles[uid]
+            group["routing_score"] = 0.3 * group["q"] + 0.7 * uniform
+        ranked = sorted(groups, key=lambda g: (g["routing_score"], g["id"]))
+
+    counts = manifest["routing"].get("depth_counts")
+    if counts is not None and (
+        counts.keys() != {"1", "2", "3"}
+        or any(type(count) is not int or count < 0 for count in counts.values())
+        or sum(counts.values()) != len(groups)
+    ):
+        raise ValueError("The depth counts must account for every drawn group")
+    deep, middle = (counts["3"], counts["2"]) if counts is not None else (2, 2)
+    for i, group in enumerate(ranked):
+        group["loop_num_passes"] = 3 if i < deep else 2 if i < deep + middle else 1

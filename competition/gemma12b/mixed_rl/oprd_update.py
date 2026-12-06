@@ -540,6 +540,18 @@ def update_round(
     }
 
 
+def load_optimizer(student, lr, weight_decay, saved_state=None):
+    named = dict(student.named_parameters())
+    optimizer = AdamWBF16(
+        [{"params": list(named.values()), "param_names": list(named)}], lr=lr, weight_decay=weight_decay
+    )
+    if saved_state is not None:
+        optimizer.load_state_dict(torch.load(saved_state, mmap=True, weights_only=True, map_location="cpu"))
+        for group in optimizer.param_groups:
+            group.update(lr=lr, weight_decay=weight_decay)
+    return optimizer
+
+
 def run(args):
     if args.command == "revision":
         print(policy_revision(args.student))
@@ -561,6 +573,8 @@ def run(args):
         raise ValueError("Choose a new sibling directory for the updated checkpoint")
     if not math.isfinite(args.lr) or args.lr <= 0 or args.warmup < 1:
         raise ValueError("Learning rate and negative-branch warm-up must be positive")
+    if not math.isfinite(args.weight_decay) or args.weight_decay < 0:
+        raise ValueError("Weight decay must be finite and nonnegative")
     if not all(math.isfinite(x) and x >= 0 for x in (args.strength, args.negative_scale or 0)):
         raise ValueError("OPRD branch strengths must be finite and nonnegative")
     guided = bool(args.strength or args.negative_scale)
@@ -576,20 +590,13 @@ def run(args):
     negative_scale = args.strength * (1 if args.warmup == 1 else min((update - 1) / (args.warmup - 1), 1))
     if args.negative_scale is not None:
         negative_scale = args.negative_scale
-    student = load_gemma(args.student, args.devices[0], frozen=False)
-    if getattr(student.config, "loop_variant", None) != "inkling":
-        raise ValueError("This mixed round expects the Inkling student")
-    prepare_student(student, full_loop_backprop=args.full_loop_backprop)
+    backprop = {"full_loop_backprop": args.full_loop_backprop, "last_pass_backprop": args.last_pass_backprop}
+    student = load_gemma(args.student, args.devices[0], frozen=False, last_pass_backprop=args.last_pass_backprop)
+    prepare_student(student, **backprop)
     teacher = load_gemma(args.teacher, args.devices[1], frozen=True) if guided else None
     reference = load_gemma(args.reference, args.devices[2], frozen=True) if guided and not student_reference else None
-    named = dict(student.named_parameters())
-    optimizer = AdamWBF16([{"params": list(named.values()), "param_names": list(named)}], lr=args.lr, weight_decay=0.0)
-    if previous.exists():
-        optimizer.load_state_dict(
-            torch.load(args.student / "optimizer.pt", mmap=True, weights_only=True, map_location="cpu")
-        )
-        for group in optimizer.param_groups:
-            group["lr"] = args.lr
+    saved_optimizer = args.student / "optimizer.pt" if previous.exists() else None
+    optimizer = load_optimizer(student, args.lr, args.weight_decay, saved_optimizer)
     replicas = []
     if args.parallel_students and torch.cuda.is_available() and torch.cuda.device_count() > 1:
         occupied = {
@@ -599,8 +606,8 @@ def run(args):
             f"cuda:{i}" for i in range(torch.cuda.device_count()) if torch.device(f"cuda:{i}") not in occupied
         ]
         for device in available[: max(0, sum(bool(r.advantage) for r in rows) - 1)]:
-            replica = load_gemma(args.student, device, frozen=False)
-            prepare_student(replica, full_loop_backprop=args.full_loop_backprop)
+            replica = load_gemma(args.student, device, frozen=False, last_pass_backprop=args.last_pass_backprop)
+            prepare_student(replica, **backprop)
             replicas.append(replica)
     used_devices = {
         model.get_input_embeddings().weight.device
@@ -642,6 +649,7 @@ def run(args):
         "reference_source": args.reference_source,
         "guidance_direction": args.guidance_direction,
         "lr": args.lr,
+        "weight_decay": args.weight_decay,
         "lambda_plus": args.strength,
         "lambda_minus": negative_scale,
         "support_top_k": args.support_top_k,
@@ -651,14 +659,13 @@ def run(args):
     with TemporaryDirectory(dir=args.output.parent) as directory:
         target = Path(directory) / "checkpoint"
         student.save_pretrained(target)
-        for name in (
-            "loop_readers.py",
-            modeling_file(student.config.to_dict()),
-            "chat_template.jinja",
-            "tokenizer.json",
-            "tokenizer_config.json",
-            "processor_config.json",
-        ):
+        module = modeling_file(student.config.to_dict())
+        implementation = args.student
+        if args.last_pass_backprop and module == "modeling_looped_e4b.py":
+            implementation = Path(__file__).resolve().parents[1] / "looped"
+        for name in ("loop_readers.py", module):
+            shutil.copyfile(implementation / name, target / name)
+        for name in ("chat_template.jinja", "tokenizer.json", "tokenizer_config.json", "processor_config.json"):
             shutil.copyfile(args.student / name, target / name)
         torch.save(optimizer.state_dict(), target / "optimizer.pt")
         (target / "oprd_update.json").write_bytes(canonical(report))
@@ -691,12 +698,15 @@ if __name__ == "__main__":
         "--devices", nargs=3, default=["cuda:0", "cuda:1", "cuda:2"], metavar=("STUDENT", "TEACHER", "REFERENCE")
     )
     train.add_argument("--lr", type=float, required=True)
+    train.add_argument("--weight-decay", type=float, default=0.0)
     train.add_argument("--require-full-sampling", action="store_true")
     train.add_argument("--support-top-k", type=int, default=10)
     train.add_argument(
         "--negative-scale", type=float, help="Absolute negative-branch coefficient; overrides its warm-up"
     )
-    train.add_argument("--full-loop-backprop", action="store_true")
+    backward = train.add_mutually_exclusive_group()
+    backward.add_argument("--full-loop-backprop", action="store_true")
+    backward.add_argument("--last-pass-backprop", action="store_true")
     train.add_argument("--parallel-students", action="store_true", help="Replay disjoint calls on spare student GPUs")
     train.add_argument("--strength", type=float, default=0.5)
     train.add_argument(

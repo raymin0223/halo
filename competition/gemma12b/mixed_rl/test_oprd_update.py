@@ -13,7 +13,44 @@ from transformers import Gemma4UnifiedConfig, Gemma4UnifiedTextConfig
 from competition.gemma12b.looped.modeling_looped_gemma import LoopedGemmaForConditionalGeneration
 from competition.gemma12b.mixed_rl import oprd_update
 from competition.gemma12b.mixed_rl.oprd_replay import ReplayTurn
+from competition.gemma12b.mixed_rl.oprd_scoring import active_hidden, validate_student
 from competition.gemma12b.mixed_rl.oprd_update import partition_replay, sampled_logps, update_round
+
+
+def test_resume_applies_current_optimizer_decay_and_lr(tmp_path):
+    student = torch.nn.Linear(1, 1)
+    initial = oprd_update.load_optimizer(student, lr=2e-7, weight_decay=0.0)
+    for parameter in student.parameters():
+        parameter.grad = torch.ones_like(parameter)
+    initial.step()
+    saved = tmp_path / "optimizer.pt"
+    torch.save(initial.state_dict(), saved)
+
+    resumed = oprd_update.load_optimizer(student, lr=4e-7, weight_decay=0.01, saved_state=saved)
+    group = resumed.param_groups[0]
+    assert (group["lr"], group["weight_decay"]) == (4e-7, 0.01)
+    assert resumed.state.keys() == initial.state.keys()
+    for parameter, state in resumed.state.items():
+        torch.testing.assert_close(state["exp_avg"], initial.state[parameter]["exp_avg"])
+
+
+def test_anchor_gated_dory_e4b_uses_the_assigned_replay_depth():
+    config = SimpleNamespace(model_type="gemma4", loop_variant="dory", loop_boundary="anchor_gated")
+    embeddings = torch.nn.Embedding(3, 2)
+
+    def base_model(*, input_ids, loop_num_passes, use_cache, return_dict):
+        assert loop_num_passes == 2 and not use_cache and return_dict
+        return SimpleNamespace(last_hidden_state=embeddings(input_ids))
+
+    student = SimpleNamespace(config=config, get_input_embeddings=lambda: embeddings, base_model=base_model)
+    hidden = active_hidden(student, {"input_ids": torch.tensor([[0, 1]])}, torch.tensor([1]), depth=2)
+    torch.testing.assert_close(hidden, embeddings.weight[1:2])
+
+    with pytest.raises(ValueError, match="assigned depth"):
+        active_hidden(student, {"input_ids": torch.tensor([[0]])}, torch.tensor([0]), depth=4)
+    for model_type, boundary in (("gemma4_unified", "anchor_gated"), ("gemma4", "anchor_scale_v1")):
+        with pytest.raises(ValueError, match="anchor-gated Dory E4B"):
+            validate_student(SimpleNamespace(model_type=model_type, loop_variant="dory", loop_boundary=boundary))
 
 
 def test_sampling_distribution():

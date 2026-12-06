@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from competition.gemma12b.mixed_rl.oprd_replay import capture_student_turn, replay_rows
-from competition.gemma12b.mixed_rl.pool import draw
+from competition.gemma12b.mixed_rl.pool import DOMAINS, MATH_SCIENCE_DOMAIN, draw
 from competition.gemma12b.mixed_rl.rewards import grade_phase
 from competition.gemma12b.mixed_rl.routing import RouteLabels
 
@@ -89,6 +89,103 @@ class ReplayTests(unittest.TestCase):
         rows = replay_rows(manifest, out, receipts)
         self.assertEqual(sum(len(r.token_ids) for r in rows), 9)
         self.assertEqual([r.advantage for r in rows], [-0.5, -0.5, 0.0, 0.0, 0.5, 0.5])
+
+    def test_swe_replays_only_the_scored_members_after_a_native_timeout(self):
+        labels = RouteLabels.from_levels(self.rows, {r["id"]: "medium" for r in self.rows})
+        manifest = draw("release", self.rows, "model-revision-12b", 8, each=1, generations=3, difficulty=labels)
+        group = next(g for g in manifest["groups"] if g["domain"] == "software")
+        alias = f"{manifest['policy']}-p{group['loop_num_passes']}"
+        receipts = [
+            {
+                **{k: manifest[k] for k in ("release", "policy", "step")},
+                **{k: group[k] for k in ("id", "group", "loop_num_passes")},
+                **identity,
+                "evidence": {
+                    "patch": diff,
+                    "assistant_output_tokens": [1],
+                    "student_turns": [call([0, 1], [2], alias)],
+                },
+            }
+            for identity, diff in zip(group["rollouts"], ["pass", "slow", "fail"], strict=True)
+        ]
+        with patch("competition.gemma12b.mixed_rl.patches.grade_patches", return_value=[1, None, 0]) as grader:
+            graded = grade_phase(manifest, self.rows, receipts)
+        grader.assert_called_once_with(self.rows[1], ["pass", "slow", "fail"], round_folder=None, allow_timeouts=True)
+        result = next(g for g in graded["groups"] if g["domain"] == "software")
+        self.assertEqual(result["status"], "update")
+        self.assertEqual(result["outcomes"][1], {"error": "swe_test_timeout"})
+        replay = replay_rows(manifest, graded, receipts)
+        self.assertEqual([(r.index, r.advantage) for r in replay], [(0, 0.5), (2, -0.5)])
+        with self.assertRaisesRegex(ValueError, "Missing receipts"):
+            replay_rows(manifest, graded, receipts[::2])
+        for raw, status in (([1, None, None], "invalid_group"), ([1, None, 1], "uniform_reward")):
+            with patch("competition.gemma12b.mixed_rl.patches.grade_patches", return_value=raw):
+                graded = grade_phase(manifest, self.rows, receipts)
+            result = next(g for g in graded["groups"] if g["domain"] == "software")
+            self.assertEqual(result["status"], status)
+            self.assertEqual(replay_rows(manifest, graded, receipts), [])
+
+        receipts[1]["evidence"]["assistant_output_tokens"] = [32769]
+        with patch("competition.gemma12b.mixed_rl.patches.grade_patches", return_value=[1, 0]) as grader:
+            graded = grade_phase(manifest, self.rows, receipts)
+        grader.assert_called_once_with(self.rows[1], ["pass", "fail"], round_folder=None, allow_timeouts=True)
+        result = next(g for g in graded["groups"] if g["domain"] == "software")
+        self.assertEqual(result["status"], "update")
+        self.assertIn("ValueError", result["outcomes"][1]["error"])
+        self.assertEqual(
+            [(r.index, r.advantage) for r in replay_rows(manifest, graded, receipts)], [(0, 0.5), (2, -0.5)]
+        )
+
+    def test_six_graded_rollouts_reach_replay_in_every_domain(self):
+        domains = (*DOMAINS, MATH_SCIENCE_DOMAIN)
+        tasks = [{"id": f"{domain}-{i}", "domain": domain} for domain in domains for i in range(4)]
+        labels = RouteLabels.from_levels(tasks, {task["id"]: "medium" for task in tasks})
+        manifest = draw("release", tasks, "model-revision-12b", 8, each=4, generations=8, difficulty=labels)
+        groups = {g["domain"]: g for g in manifest["groups"]}
+        receipts = []
+        for g in groups.values():
+            alias = f"{manifest['policy']}-p{g['loop_num_passes']}"
+            for identity in g["rollouts"]:
+                index = identity["index"]
+                receipt = {
+                    **{k: manifest[k] for k in ("release", "policy", "step")},
+                    **{k: g[k] for k in ("id", "group", "loop_num_passes")},
+                    **identity,
+                }
+                if index == 5:
+                    receipt["infrastructure_error"] = "customer or runtime limit"
+                else:
+                    receipt["evidence"] = {
+                        "report": {},
+                        "score": None if index == 2 else float(index < 4),
+                        "assistant_output_tokens": [1],
+                        "student_turns": [call([0, 1], [2], alias)],
+                    }
+                receipts.append(receipt)
+
+        def score(_, evidence):
+            if evidence["score"] is None:
+                raise TimeoutError("verifier did not return a reward")
+            return evidence["score"], evidence["score"]
+
+        with patch("competition.gemma12b.mixed_rl.rewards.score", side_effect=score):
+            graded = grade_phase(manifest, tasks, receipts)
+            # An absent receipt can also be represented explicitly by the grader.
+            missing = [r for r in receipts if r["index"] != 5]
+            graded_missing = grade_phase(manifest, tasks, missing)
+        updates = [g for g in graded["groups"] if g["status"] == "update"]
+        self.assertEqual({g["domain"] for g in updates}, set(domains))
+        for group in updates:
+            self.assertIn("TimeoutError", group["outcomes"][2]["error"])
+            self.assertEqual(group["outcomes"][5], {"error": "upstream_infrastructure_error"})
+        expected = [(i, 0.5 if i < 4 else -0.5) for i in (0, 1, 3, 4, 6, 7)]
+        for grades, input_receipts in ((graded, receipts), (graded_missing, missing)):
+            replay = replay_rows(manifest, grades, input_receipts)
+            self.assertEqual(len(replay), 30)
+            for domain in domains:
+                self.assertEqual([(r.index, r.advantage) for r in replay if r.domain == domain], expected)
+        with self.assertRaisesRegex(ValueError, "Missing receipts"):
+            replay_rows(manifest, graded, missing)
 
     def test_swapped_capture_missing_duplicate_or_stale_receipts(self):
         mutated = copy.deepcopy(self.receipts)

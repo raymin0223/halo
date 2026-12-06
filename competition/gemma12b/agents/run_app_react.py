@@ -19,6 +19,7 @@ from app_react import MAX_STEPS, PROMPT_SHA256, REVISION, prepare_prompt, run_ep
 from serving import checkpoint_context
 
 HERE = Path(__file__).resolve().parent
+MAX_WORKERS = 16
 
 
 def now():
@@ -120,7 +121,7 @@ def evaluate_task(args, key, smoke=False):
     return key, result["score"]
 
 
-def run(args, *, seed=42):
+def run(args, *, seed=42, task_ids=None):
     url = urlparse(args.base_url)
     if url.scheme != "http" or url.hostname not in {"127.0.0.1", "localhost", "::1"} or url.path.rstrip("/") != "/v1":
         raise ValueError("Expected a local /v1 model endpoint")
@@ -138,6 +139,20 @@ def run(args, *, seed=42):
     dev, blind = prepare()
     ids = [r["id"] for r in dev]
     pilot = pilot_ids(dev)
+    pilot_mode = task_ids is None and args.stage == "pilot"
+    if task_ids is None:
+        selected = pilot if pilot_mode else ids
+        workers = min(args.workers, len(selected))
+    else:
+        if isinstance(task_ids, (str, bytes)):
+            raise ValueError("Expected a sequence of AppWorld dev task IDs")
+        selected = list(task_ids)
+        if not selected or any(not isinstance(key, str) for key in selected) or len(set(selected)) != len(selected):
+            raise ValueError("Expected nonempty, distinct AppWorld dev task IDs")
+        unknown = sorted(set(selected) - set(ids))
+        if unknown:
+            raise ValueError(f"AppWorld task IDs outside the dev panel: {unknown}")
+        workers = min(args.workers, len(selected), MAX_WORKERS)
     train = (STORE / "data/datasets/train.txt").read_text().splitlines()[0].partition(":")[0]
     if train.partition("_")[0] in {x["group"] for x in dev + blind}:
         raise ValueError("Train smoke overlaps a reserved scenario")
@@ -154,13 +169,13 @@ def run(args, *, seed=42):
     protocol = {
         "method": "python-react-50",
         "split": "compare",
-        "ids": ids,
+        "ids": ids if task_ids is None else selected,
         "seed": seed,
         "attempts_per_task": 1,
         "max_turns": MAX_STEPS,
         "max_new_tokens": OUTPUT,
         "context": card["max_model_len"],
-        "workers": args.workers,
+        "workers": args.workers if task_ids is None else workers,
         "model": args.model,
         "checkpoint_sha256": args.weights,
         "appworld": APPWORLD,
@@ -195,8 +210,6 @@ def run(args, *, seed=42):
     args.generation_seed = seed
     scores = {}
     errors = {}
-    selected = pilot if args.stage == "pilot" else ids
-    workers = min(args.workers, len(selected))
     print(f"Verified train feedback; evaluating {len(selected)} dev episodes with {workers} workers", flush=True)
     with ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn")) as pool:
         futures = {pool.submit(evaluate_task, args, key): key for key in selected}
@@ -212,13 +225,13 @@ def run(args, *, seed=42):
             print(f"AppWorld {len(scores)}/{len(selected)} {key} score={scores[key]}", flush=True)
     if errors or set(scores) != set(selected):
         raise RuntimeError(f"Missing AppWorld results for {sorted(set(selected) - set(scores))}")
-    if args.stage == "pilot":
+    if pilot_mode:
         save(out / "pilot-scores.json", {"scores": scores, "metrics": {"tgc": sum(scores.values()) / len(pilot)}})
         times.setdefault("pilot_finished_at", now())
         save(timing, times)
         (out / "errors.json").unlink(missing_ok=True)
         return
-    save(out / "scores.json", {"scores": scores, "metrics": {"tgc": sum(scores.values()) / len(ids)}})
+    save(out / "scores.json", {"scores": scores, "metrics": {"tgc": sum(scores.values()) / len(selected)}})
     times.setdefault("dev_finished_at", now())
     times["dev_elapsed_seconds"] = (
         datetime.fromisoformat(times["dev_finished_at"]) - datetime.fromisoformat(times["dev_started_at"])
@@ -234,7 +247,7 @@ if __name__ == "__main__":
     parser.add_argument("--model", required=True)
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--weights", required=True)
-    parser.add_argument("--workers", type=int, choices=range(1, 17), default=16)
+    parser.add_argument("--workers", type=int, choices=range(1, MAX_WORKERS + 1), default=MAX_WORKERS)
     parser.add_argument("--stage", choices=("pilot", "full"), default="pilot")
     args = parser.parse_args()
     args.output = args.output.resolve()

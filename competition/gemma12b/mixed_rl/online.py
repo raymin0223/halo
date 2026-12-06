@@ -8,7 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
 from pathlib import Path
@@ -18,11 +18,13 @@ from threading import Event
 from time import monotonic
 
 from competition.gemma12b.agents.serving import route_students, server
+from competition.gemma12b.agents.support import MAX_TOKENS as SUPPORT_MAX_TOKENS
 from competition.gemma12b.mixed_rl import oprd100, support_limits
 from competition.gemma12b.mixed_rl.oprd_checkpoints import checkpoint_run
 from competition.gemma12b.mixed_rl.oprd_replay import actor_alias
-from competition.gemma12b.mixed_rl.pool import ROOT, atomic, canonical, catalog, verify_group
+from competition.gemma12b.mixed_rl.pool import MATH_SCIENCE_DOMAIN, ROOT, atomic, canonical, catalog, verify_group
 from competition.gemma12b.mixed_rl.prepare_round import FixtureUnscorable, prepare
+from competition.gemma12b.mixed_rl.research import CITATION_MODE, CITATION_ROLLOUT_TOTAL_TOKENS
 from competition.gemma12b.mixed_rl.software_limits import (
     GUEST_CPUS_ENV,
     PATCH_CPUS_ENV,
@@ -34,12 +36,27 @@ from competition.gemma12b.mixed_rl.software_limits import (
 HERE = Path(__file__).resolve().parents[1]
 FIRST_PORT = 19380
 REPLICA_RETRY_SECONDS = 30
+DEFAULT_SWE_ROLLOUT_WORKERS = 8
+EXPANDED_SWE_ROLLOUT_WORKERS = 12
+SWE_ROLLOUTS_PER_GUEST = 2
+NO_SWE_SUPPORT_WORKERS = 24
+NO_SWE_KNOWLEDGE_WORKERS = 24
 
 
 def collect_one(
-    folder, manifest, group, draw, task, student, customer, control=None, guest=None, *, customer_max_tokens=None
+    folder,
+    manifest,
+    group,
+    draw,
+    task,
+    student,
+    customer,
+    control=None,
+    guest=None,
+    *,
+    customer_max_tokens=None,
+    citation_total_tokens=CITATION_ROLLOUT_TOTAL_TOKENS,
 ):
-    from competition.gemma12b.mixed_rl.support import run_support
     from competition.gemma12b.mixed_rl.tool_rollout import run_tool_domain
 
     identity = {k: manifest[k] for k in ("policy", "release", "step")}
@@ -63,6 +80,8 @@ def collect_one(
 
         evidence = run_software(task, student, draw["seed"], attempt, guest=guest)
     elif task["domain"] == "support":
+        from competition.gemma12b.mixed_rl.support import run_support
+
         evidence = run_support(
             task,
             student,
@@ -71,12 +90,34 @@ def collect_one(
             logprobs_mode="processed_logprobs",
             customer_max_tokens=customer_max_tokens,
         )
+    elif task["domain"] == "research" and task.get("metadata", {}).get("reward_mode") == CITATION_MODE:
+        evidence = run_tool_domain(task, student, draw["seed"], attempt, citation_total_tokens=citation_total_tokens)
+    elif task["domain"] == MATH_SCIENCE_DOMAIN:
+        from competition.gemma12b.mixed_rl.math_science import run_math_science
+
+        evidence = run_math_science(task, student, draw["seed"], attempt)
     else:
         evidence = run_tool_domain(task, student, draw["seed"], attempt)
     if not evidence["student_turns"] or any(t["served_model"] != student[0] for t in evidence["student_turns"]):
         raise ValueError("No student trajectory from the requested rollout policy")
     atomic(output, canonical({**identity, "evidence": evidence}))
     return output
+
+
+def citation_limit_for_round(folder, groups, tasks):
+    """Resume partial citation rounds with the token budget of their saved trajectories."""
+    saved_limits = set()
+    for group in groups:
+        if group["domain"] != "research" or tasks[group["id"]].get("metadata", {}).get("reward_mode") != CITATION_MODE:
+            continue
+        for draw in group["rollouts"]:
+            path = folder / "episodes" / group["group"] / f"{draw['index']}.json"
+            if path.is_file():
+                evidence = json.loads(path.read_bytes())["evidence"]
+                saved_limits.add(evidence.get("citation_total_tokens"))
+    if len(saved_limits) > 1:
+        raise ValueError("Cached citation episodes use different token budgets in the same round")
+    return next(iter(saved_limits), CITATION_ROLLOUT_TOTAL_TOKENS)
 
 
 def collect(folder, manifest, tasks, student, customer, controls, *, workers, spare=None, customer_max_tokens=None):
@@ -86,9 +127,10 @@ def collect(folder, manifest, tasks, student, customer, controls, *, workers, sp
 
     outputs = []
     valid = Counter()
-    unscorable = set()
+    retry_domains = set()
     completed = defaultdict(list)
     started = monotonic()
+    citation_total_tokens = citation_limit_for_round(folder, manifest["groups"], tasks)
     with ExitStack() as stack:
         guests = {g["id"]: IssueGuest(g["id"]) for g in manifest["groups"] if g["domain"] == "software"}
         for guest in guests.values():
@@ -111,6 +153,7 @@ def collect(folder, manifest, tasks, student, customer, controls, *, workers, sp
                 controls.get(group["id"]),
                 guests.get(group["id"]),
                 customer_max_tokens=customer_max_tokens,
+                citation_total_tokens=citation_total_tokens,
             )
 
         def warm_patch_cache(task, patches):
@@ -126,6 +169,9 @@ def collect(folder, manifest, tasks, student, customer, controls, *, workers, sp
             verify_group(manifest, group)
         # Defer unprepared issues outside the actor queues so slow controls never occupy model workers.
         deferred = defaultdict(list)
+        limit_issue_concurrency = workers.get("software", 0) > DEFAULT_SWE_ROLLOUT_WORKERS
+        swe_running = Counter()
+        swe_waiting = defaultdict(deque)
         total = sum(len(g["rollouts"]) for g in groups)
         support_left = sum(len(g["rollouts"]) for g in groups if g["domain"] == "support")
         remaining = Counter()
@@ -135,6 +181,12 @@ def collect(folder, manifest, tasks, student, customer, controls, *, workers, sp
 
         def submit(group, draw, needs_model):
             nonlocal support_left
+            if limit_issue_concurrency and needs_model and group["domain"] == "software":
+                issue = group["id"]
+                if swe_running[issue] >= SWE_ROLLOUTS_PER_GUEST:
+                    swe_waiting[issue].append(draw)
+                    return
+                swe_running[issue] += 1
             key = group["loop_num_passes"]
             if needs_model:
                 ready[key] += 1
@@ -184,14 +236,19 @@ def collect(folder, manifest, tasks, student, customer, controls, *, workers, sp
                 ready[depth] -= 1
                 if group["domain"] == "support":
                     support_left -= 1
+                if limit_issue_concurrency and group["domain"] == "software":
+                    issue = group["id"]
+                    swe_running[issue] -= 1
+                    if swe_waiting[issue]:
+                        submit(group, swe_waiting[issue].popleft(), True)
             try:
                 path = future.result()
                 outputs.append(path)
                 valid[group["group"]] += 1
             except Exception as exc:
                 # Preserve seed and successful peer episodes for a retry after the failure is fixed.
-                if isinstance(exc, (FixtureUnscorable, support_limits.CustomerLengthLimit)):
-                    unscorable.add(group["group"])
+                if not isinstance(exc, (FixtureUnscorable, support_limits.CustomerLengthLimit)):
+                    retry_domains.add(group["domain"])
                 errors.append((group["id"], draw["index"], repr(exc)))
                 print(f"episode error {errors[-1]}", flush=True)
                 failure = folder / "episode-errors" / group["group"] / f"{draw['index']}.json"
@@ -217,7 +274,8 @@ def collect(folder, manifest, tasks, student, customer, controls, *, workers, sp
                     peers = completed[group["group"]]
                     peers.append(path)
                     if len(peers) == len(group["rollouts"]):
-                        patches = [json.loads(p.read_bytes())["evidence"]["patch"] for p in peers]
+                        patches = [json.loads(p.read_bytes())["evidence"].get("patch") for p in peers]
+                        patches = [patch for patch in patches if isinstance(patch, str)]
                         warming.append(graders.submit(warm_patch_cache, tasks[group["id"]], patches))
                 print(
                     f"round {manifest['step']} receipts {len(outputs)}/{total} "
@@ -230,16 +288,18 @@ def collect(folder, manifest, tasks, student, customer, controls, *, workers, sp
             try:
                 warm.result()
             except SWETestTimeout as exc:
-                print(f"SWE test timed out and its group will be excluded: {exc}", flush=True)
+                print(f"SWE test timed out; affected patches will remain ungraded: {exc}", flush=True)
             except Exception as exc:
                 print(f"Native SWE cache warmup failed; the final grader will retry: {exc!r}", flush=True)
     if errors:
         atomic(folder / "collection-errors.json", canonical(errors))
-        for domain in workers:
-            domain_groups = [g for g in manifest["groups"] if g["domain"] == domain and g["group"] not in unscorable]
-            if domain_groups and not any(valid[g["group"]] == len(g["rollouts"]) for g in domain_groups):
+        for domain in sorted(retry_domains):
+            if not any(
+                valid[g["group"]] >= min(2, len(g["rollouts"])) for g in manifest["groups"] if g["domain"] == domain
+            ):
                 raise RuntimeError(
-                    f"No complete {domain} group after infrastructure errors; retained successful episodes for retry"
+                    f"No {domain} group with enough receipts after infrastructure errors; "
+                    "retained successful episodes for retry"
                 )
     with NamedTemporaryFile(dir=folder, delete=False) as stream:
         for path in sorted(outputs):
@@ -251,7 +311,7 @@ def collect(folder, manifest, tasks, student, customer, controls, *, workers, sp
 
 def training_env():
     env = os.environ.copy()
-    runtime = ROOT / "private_record/.venv-b200"
+    runtime = oprd100.TRAINING_RUNTIME
     site = runtime / "lib/python3.12/site-packages"
     libs = [str(site / "torch/lib"), *(str(p) for p in sorted(site.glob("nvidia/*/lib")))]
     if env.get("LD_LIBRARY_PATH"):
@@ -480,32 +540,67 @@ def train(
     until,
     *,
     student_model="12b",
+    problems_per_round=None,
+    exclude_zero_of_eight=None,
+    verified_swe_only=None,
     reference_source=None,
     guidance_direction=None,
     prefix_reuse="all",
     replay_offload="adaptive",
+    swe_rollout_workers=DEFAULT_SWE_ROLLOUT_WORKERS,
+    no_swe=False,
+    last_pass_backprop=False,
 ):
     reference_source, guidance_direction = oprd100.resolve_guidance(
         student_model, reference_source, guidance_direction
     )
-    run_dir, recipe = oprd100.run_settings(run_dir, reference_source, guidance_direction, student_model=student_model)
-    bind_swe_grading(run_dir)
+    run_dir, recipe = oprd100.run_settings(
+        run_dir,
+        reference_source,
+        guidance_direction,
+        student_model=student_model,
+        problems_per_round=problems_per_round,
+        exclude_zero_of_eight=exclude_zero_of_eight,
+        verified_swe_only=verified_swe_only,
+        no_swe=no_swe,
+        last_pass_backprop=last_pass_backprop,
+    )
+    if not no_swe:
+        bind_swe_grading(run_dir)
     initial = oprd100.student_checkpoint(student_model)
-    customer_max_tokens = support_limits.E4B_CUSTOMER_MAX_TOKENS if student_model == "e4b" else None
+    retention = oprd100.checkpoint_retention(run_dir, no_swe=no_swe)
+    customer_max_tokens = SUPPORT_MAX_TOKENS if student_model in oprd100.E4B_STUDENT_MODELS else None
     runtime, env = training_env()
     release, tasks = None, {}
     while True:
-        with checkpoint_run(run_dir, initial, recipe) as state:
+        with checkpoint_run(run_dir, initial, recipe, **retention) as state:
+            oprd100.evaluate_if_due(run_dir, state.update, student_model=student_model)
             if state.update >= until:
                 return
             index, checkpoint = state.next_round, state.student
-            oprd100.draw_next(state, run_dir, student_model=student_model)
+            oprd100.draw_next(
+                state,
+                run_dir,
+                student_model=student_model,
+                problems_per_round=problems_per_round,
+                exclude_zero_of_eight=exclude_zero_of_eight,
+                **({"verified_swe_only": verified_swe_only} if verified_swe_only is not None else {}),
+                **({"no_swe": True} if no_swe else {}),
+            )
         folder = run_dir / "rounds" / f"round-{index}"
         manifest = json.loads((folder / "round.json").read_bytes())
         if not (folder / "receipts.jsonl").exists():
             if manifest["release"] != release:
                 release, rows = catalog(manifest["release"])
                 tasks = {t["id"]: t for t in rows}
+            workers = {"support": 16, "app": 16, "research": 16}
+            if no_swe:
+                # Support holds a dedicated customer GPU. Knowledge episodes are single-call.
+                workers["support"] = NO_SWE_SUPPORT_WORKERS
+            else:
+                workers["software"] = swe_rollout_workers
+            if any(g["domain"] == MATH_SCIENCE_DOMAIN for g in manifest["groups"]):
+                workers[MATH_SCIENCE_DOMAIN] = NO_SWE_KNOWLEDGE_WORKERS if no_swe else 16
             with ThreadPoolExecutor(4) as prep, ExitStack() as stack:
                 controls = {
                     g["id"]: prep.submit(prepare, tasks[g["id"]])
@@ -522,7 +617,7 @@ def train(
                     students,
                     customer,
                     controls,
-                    workers={"software": 8, "support": 16, "app": 16, "research": 16},
+                    workers=workers,
                     spare=spare,
                     customer_max_tokens=customer_max_tokens,
                 )
@@ -557,6 +652,8 @@ def train(
                 prefix_reuse,
                 "--replay-offload",
                 replay_offload,
+                *(["--no-swe"] if no_swe else []),
+                *(["--last-pass-backprop"] if last_pass_backprop else []),
                 "update",
                 str(index),
             ],
@@ -570,10 +667,30 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-dir", type=Path)
     parser.add_argument("--student-model", choices=oprd100.STUDENT_MODELS, default="12b")
+    parser.add_argument(
+        "--problems-per-round", type=int, choices=oprd100.ROUND_SIZES, help="E4B: 16 or 32 (default: 32)"
+    )
+    parser.add_argument(
+        "--exclude-zero-of-eight",
+        action=argparse.BooleanOptionalAction,
+        help="Use E4B's screened eligibility filter (enabled on new E4B runs by default)",
+    )
+    parser.add_argument(
+        "--verified-swe-only", action="store_true", default=None, help="Refresh verified SWE before new E4B draws"
+    )
+    parser.add_argument("--no-swe", action="store_true", help="Draw equal quotas from the four non-SWE E4B domains")
+    parser.add_argument("--last-pass-backprop", action="store_true", help="Train through the final core visit only")
     parser.add_argument("--reference-source", choices=oprd100.REFERENCE_SOURCES)
     parser.add_argument("--guidance-direction", choices=oprd100.GUIDANCE_DIRECTIONS)
     parser.add_argument("--prefix-reuse", choices=oprd100.PREFIX_REUSE_MODES, default="all")
     parser.add_argument("--replay-offload", choices=oprd100.REPLAY_OFFLOAD_MODES, default="adaptive")
+    parser.add_argument(
+        "--swe-rollout-workers",
+        type=int,
+        choices=(DEFAULT_SWE_ROLLOUT_WORKERS, EXPANDED_SWE_ROLLOUT_WORKERS),
+        default=DEFAULT_SWE_ROLLOUT_WORKERS,
+        help="Concurrent SWE rollouts. The higher setting limits each guest to two active rollouts.",
+    )
     parser.add_argument("--swe-patch-cpus", type=int, choices=(2, 4), help="CPU quota per SWE patch (default: 2)")
     parser.add_argument("--swe-guest-cpus", type=int, choices=(4, 8), help="vCPUs per SWE guest (default: 4)")
     parser.add_argument("--until-update", type=int)
@@ -584,17 +701,29 @@ if __name__ == "__main__":
         os.environ[GUEST_CPUS_ENV] = str(args.swe_guest_cpus)
         if args.swe_guest_cpus == 8:
             os.environ.setdefault(PATCH_CPUS_ENV, "4")
-    try:
-        patch_cpus()
-    except ValueError as exc:
-        parser.error(str(exc))
+    if not args.no_swe:
+        try:
+            patch_cpus()
+        except ValueError as exc:
+            parser.error(str(exc))
     limit = oprd100.update_limit(args.student_model)
     until = limit if args.until_update is None else args.until_update
     if not 1 <= until <= limit:
         parser.error(f"--until-update must be between 1 and {limit} for {args.student_model}")
-    target, _ = oprd100.run_settings(
-        args.run_dir, args.reference_source, args.guidance_direction, student_model=args.student_model
-    )
+    try:
+        target, _ = oprd100.run_settings(
+            args.run_dir,
+            args.reference_source,
+            args.guidance_direction,
+            student_model=args.student_model,
+            problems_per_round=args.problems_per_round,
+            exclude_zero_of_eight=args.exclude_zero_of_eight,
+            verified_swe_only=args.verified_swe_only,
+            no_swe=args.no_swe,
+            last_pass_backprop=args.last_pass_backprop,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     target.mkdir(exist_ok=True, parents=True)
     with (target / ".online.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -602,8 +731,14 @@ if __name__ == "__main__":
             target,
             until,
             student_model=args.student_model,
+            problems_per_round=args.problems_per_round,
+            exclude_zero_of_eight=args.exclude_zero_of_eight,
+            verified_swe_only=args.verified_swe_only,
             reference_source=args.reference_source,
             guidance_direction=args.guidance_direction,
             prefix_reuse=args.prefix_reuse,
             replay_offload=args.replay_offload,
+            swe_rollout_workers=args.swe_rollout_workers,
+            no_swe=args.no_swe,
+            last_pass_backprop=args.last_pass_backprop,
         )

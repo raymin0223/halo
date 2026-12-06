@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import ctypes
 import errno
+import inspect
 import io
 import json
 import os
@@ -147,7 +148,7 @@ def run(request):
         with contextlib.redirect_stdout(io.StringIO()) as output:
             try:
                 exec(compile(request["python"], "<app-cell>", "exec"), {"__name__": "__main__", "apis": APIs})
-            except Exception as exc:
+            except (Exception, SystemExit) as exc:
                 print(type(exc).__name__ + ": " + str(exc)[:2048])
         return ["done", output.getvalue()[:16384]]
     if op == "workspace_python":
@@ -162,6 +163,23 @@ def run(request):
                 raise ValueError("empty database")
         return True
     if op == "awm_grade":
+        if fixture.name == "booking_and_scheduling_13" and Path(request["code"]).name == "verify-2.py":
+            # SQLite stores the booking API's datetimes with fractional seconds.
+            for field in ("start_time", "end_time"):
+                parser = f'datetime.strptime({field}, "%Y-%m-%d %H:%M:%S")'
+                if code.count(parser) != 1:
+                    raise ValueError("Unexpected source for the AWM appointment verifier")
+                code = code.replace(parser, f"datetime.fromisoformat({field})")
+        if fixture.name == "task_management_15" and Path(request["code"]).name == "verify-5.py":
+            # The API stores JSON strings. A rule with a non-object config cannot match these predicates.
+            for config, comparison in (
+                ("trigger_config", ".get('list_id') != hired_list_id"),
+                ("action_config", ".get('add_label_id') != employee_label_id"),
+            ):
+                predicate = f"if {config}{comparison}:"
+                if code.count(predicate) != 1:
+                    raise ValueError("Unexpected source for the AWM automation verifier")
+                code = code.replace(predicate, f"if not isinstance({config}, dict) or {config}{comparison}:", 1)
         mod = load_source(code, "grader")
         result = mod.verify_task_completion(str(fixture / "initial.db"), str(db), request["answer"])
         verdict = result["result"]
@@ -179,7 +197,6 @@ def run(request):
         os.environ["DATABASE_PATH"] = "sqlite:///" + str(db)
         server = load_source(code, "application")
         from sqlalchemy.engine import Engine
-        from sqlalchemy.exc import IntegrityError
 
         engines = [e for e in vars(server).values() if isinstance(e, Engine)]
         if not engines or any(Path(e.url.database).resolve() != db for e in engines):
@@ -190,19 +207,11 @@ def run(request):
             return server.app.openapi()
 
         async def dispatch():
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=server.app), base_url="http://local"
-            ) as client:
-                try:
-                    r = await client.request(
-                        request["method"], request["path"], params=request.get("params"), json=request.get("body")
-                    )
-                except IntegrityError as exc:
-                    if not isinstance(exc.orig, sqlite3.IntegrityError):
-                        raise
-                    # ASGITransport re-raises endpoint exceptions. A native HTTP client
-                    # would receive a 500 and can make another tool call.
-                    return {"status": 500, "body": "Internal Server Error"}
+            transport = httpx.ASGITransport(app=server.app, raise_app_exceptions=False)
+            async with httpx.AsyncClient(transport=transport, base_url="http://local") as client:
+                r = await client.request(
+                    request["method"], request["path"], params=request.get("params"), json=request.get("body")
+                )
                 return {"status": r.status_code, "body": r.text[:16384]}
 
         return loop.run_until_complete(dispatch())
@@ -233,7 +242,18 @@ def run(request):
     if op == "sync_tools":
         return {k: v._tool_info for k, v in tools.items()}
     if op == "sync_tool":
-        return tools[request["name"]](**request["arguments"])
+        name, arguments = request["name"], request["arguments"]
+        if not isinstance(name, str) or name not in tools:
+            return {"error": "Unknown public TaskSync tool"}
+        if not isinstance(arguments, dict):
+            return {"error": "TaskSync tool arguments must be an object."}
+        tool = tools[name]
+        signature = inspect.signature(tool)
+        try:
+            signature.bind(**arguments)
+        except TypeError as exc:
+            return {"error": f"Invalid arguments for {name}: {exc}. Use apis.describe() to see the tool schema."}
+        return tool(**arguments)
     raise ValueError("unknown operation")
 
 

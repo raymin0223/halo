@@ -57,8 +57,8 @@ def test_100_steps_and_one_skipped_round(tmp_path):
             publish(target, n, m)
             run.finish_round()
             expected = set(range(20, n + 1, 20)) | {n}
-            if n >= 5:
-                expected.add(n // 5 * 5)
+            if n >= 2:
+                expected.add(n // 2 * 2)
             assert sorted(p.name for p in run.root.glob("update-*")) == sorted(f"update-{k}" for k in expected)
     with checkpoint_run(run_dir, base, "recipe") as resumed:
         assert resumed.update == 100 and resumed.next_round == 101
@@ -70,6 +70,26 @@ def test_100_steps_and_one_skipped_round(tmp_path):
         with pytest.raises(ValueError, match="different manifest"):
             resumed.begin_round({**manifest(75), "groups": []})
     assert base.is_dir()
+
+
+def test_five_step_recovery_retires_milestones_after_evaluation(tmp_path):
+    base, run_dir = tmp_path / "base", tmp_path / "run"
+    evaluated = set()
+    with checkpoint_run(
+        run_dir, base, "four-domains", recovery_interval=5, milestone_evaluated=evaluated.__contains__
+    ) as run:
+        for update in range(1, 27):
+            m = manifest(update - 1)
+            publish(run.begin_round(m), update, m)
+            run.finish_round()
+            keep = {update}
+            if update >= 5:
+                keep.add(update // 5 * 5)
+            if 20 <= update <= 25:
+                keep.add(20)
+            assert {int(p.name.split("-")[1]) for p in run.root.glob("update-*")} == keep
+            if update == 25:
+                evaluated.add(20)
 
 
 def test_publish_and_recover_across_two_crash_points(tmp_path):

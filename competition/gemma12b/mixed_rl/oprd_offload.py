@@ -18,6 +18,25 @@ _LONG_REPLAY_BUDGETS = {1: (45_056, 64), 2: (40_960, 100), 3: (36_864, 100)}
 _E4B_REPLAY_BUDGET = (49_152, 132)
 
 
+def _matches_e4b_attention(text):
+    if not getattr(text, "is_heterogeneous", False):
+        return (
+            text.num_attention_heads,
+            text.num_key_value_heads,
+            text.head_dim,
+            getattr(text, "global_head_dim", None),
+        ) == (8, 2, 256, 512)
+
+    # Saved checkpoints express the full-attention head width as a layer override.
+    if list(text.layer_types) != (["sliding_attention"] * 5 + ["full_attention"]) * 7:
+        return False
+    return all(
+        (layer.num_attention_heads, layer.num_key_value_heads, layer.head_dim)
+        == (8, 2, 512 if kind == "full_attention" else 256)
+        for kind, layer in zip(text.layer_types, text.per_layer_config, strict=True)
+    )
+
+
 def can_keep_long_replay_on_gpu(student, length, depth, *, chunk_tokens):
     """Admit a long call on a secondary replica using measured B200 headroom."""
     if depth not in _LONG_REPLAY_BUDGETS or chunk_tokens > 128:
@@ -39,16 +58,17 @@ def can_keep_long_replay_on_gpu(student, length, depth, *, chunk_tokens):
     geometry = (config.model_type, text.num_hidden_layers, text.hidden_size, text.intermediate_size)
     if geometry == ("gemma4_unified", 48, 3840, 15360):
         budget = _LONG_REPLAY_BUDGETS[depth]
-    elif geometry == ("gemma4", 42, 2560, 10240) and (
-        text.num_kv_shared_layers,
-        text.hidden_size_per_layer_input,
-        text.num_attention_heads,
-        text.num_key_value_heads,
-        text.head_dim,
-        text.global_head_dim,
-        text.sliding_window,
-        text.use_double_wide_mlp,
-    ) == (18, 256, 8, 2, 256, 512, 512, False):
+    elif (
+        geometry == ("gemma4", 42, 2560, 10240)
+        and (
+            text.num_kv_shared_layers,
+            text.hidden_size_per_layer_input,
+            text.sliding_window,
+            text.use_double_wide_mlp,
+        )
+        == (18, 256, 512, False)
+        and _matches_e4b_attention(text)
+    ):
         budget = _E4B_REPLAY_BUDGET
     else:
         return False

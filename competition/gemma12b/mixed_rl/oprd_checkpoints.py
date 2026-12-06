@@ -10,6 +10,9 @@ from uuid import uuid4
 
 from competition.gemma12b.mixed_rl.pool import atomic, canonical, digest
 
+RECOVERY_UPDATE_INTERVAL = 2
+PERMANENT_UPDATE_INTERVAL = 20
+
 
 def _read(path):
     return json.loads(path.read_bytes())
@@ -55,8 +58,10 @@ def _check_files(path):
 class CheckpointRun:
     """The caller holds the run lock from selecting the student through atomic checkpoint publication."""
 
-    def __init__(self, root, base, recipe_id):
+    def __init__(self, root, base, recipe_id, *, recovery_interval=RECOVERY_UPDATE_INTERVAL, milestone_evaluated=None):
         self.root, self.base = root, base
+        self.recovery_interval = recovery_interval
+        self.milestone_evaluated = milestone_evaluated
         owner = root / "owner.json"
         if not owner.exists():
             if any(root.iterdir()):
@@ -173,10 +178,14 @@ class CheckpointRun:
             raise ValueError(f"Unrecognized checkpoint: {path}")
 
     def _prune(self):
-        recovery = self.update // 5 * 5
+        recovery = self.update // self.recovery_interval * self.recovery_interval
         for r in self.records.values():
             n = r["next_update"]
-            if not r["metrics"]["updated"] or n % 20 == 0 or n in (recovery, self.update):
+            if not r["metrics"]["updated"] or n in (recovery, self.update):
+                continue
+            if n % PERMANENT_UPDATE_INTERVAL == 0 and (
+                self.milestone_evaluated is None or not self.milestone_evaluated(n)
+            ):
                 continue
             path = self.path(n)
             trash = self.root / f".retired-{self.owner_id}-{n}"
@@ -195,7 +204,9 @@ class CheckpointRun:
 
 
 @contextmanager
-def checkpoint_run(run_dir: Path, base: Path, recipe_id: str):
+def checkpoint_run(
+    run_dir: Path, base: Path, recipe_id: str, *, recovery_interval=RECOVERY_UPDATE_INTERVAL, milestone_evaluated=None
+):
     """Open or resume the experiment's isolated checkpoint ledger; serialize duplicate invocations."""
     run_dir, base = run_dir.resolve(), base.resolve()
     root = run_dir / "checkpoints"
@@ -205,4 +216,6 @@ def checkpoint_run(run_dir: Path, base: Path, recipe_id: str):
     with (run_dir / ".oprd-checkpoints.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         root.mkdir(exist_ok=True)
-        yield CheckpointRun(root, base, recipe_id)
+        yield CheckpointRun(
+            root, base, recipe_id, recovery_interval=recovery_interval, milestone_evaluated=milestone_evaluated
+        )

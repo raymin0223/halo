@@ -1,24 +1,42 @@
-# Four-domain RL data and rewards
+# Mixed-domain RL data and rewards
 
-One shared policy draws four distinct problems from each domain per optimizer round. Each problem receives eight independent trajectories on the same policy revision. A 100-round experiment plans 1,600 problem draws and 12,800 trajectories across the three assigned depths. The sampler retains the full eligible catalog, gives every task within a domain equal probability, and permits repeats across rounds. Problem selection is uniform within each domain. The controller assigns depths by difficulty before the first rollout. Each rollout seed is bound to the catalog, policy, step and group. The OPRD round updater consumes local graded student receipts and applies one GRPO optimizer step to the routed Inkling student.
+## Dataset snapshot
 
-| Domain | Active catalog | Environment and terminal reward |
-|---|---:|---|
-| Software | 1,976 SWE-smith + 647 SWE-Gym | Apply the final patch, including the patch present at the 50-turn cap. Award 1 for a native resolved patch with complete required F2P and P2P coverage. For SWE-smith, a required P2P that pytest explicitly skips in both the gold control and candidate on the same pinned fixture counts as an environment skip. The worker validates each issue's clean negative and positive controls before scoring policy code. |
-| Support | 1,977 AReaL-τ² | Restore the issue's original airline, retail or telecom DB. Replay the trusted native transcript. Multiply the applicable checks for DB state, required communication, tool actions and telecom state assertions. |
-| Research | 32 SimScholar-RL extractive questions + 944 SimScholar-SFT citation questions | Extractive questions use the local title and abstract index and a normalized short-answer score. Citation questions require the accepted short answer and a recorded read of the corresponding evidence section. |
-| App | 3,032 AWM + 167 TaskSync | Execute Python cells against per-episode APIs. AWM uses a binary database verifier. TaskSync uses its native fractional rubric. All 3,199 empty episodes scored zero and all 167 TaskSync oracle solutions scored one. |
+The default E4B online sampler uses the five-domain release `ebca7e82239b26ff2f4fb60e20465429fdd3cc0ef663fbe7df894d44633623df`. It adds 851 screened Math·Science tasks to the 8,137 tasks in the four-domain release `4ac04ed55855bd400bdec9c757533ae411ada6d45c5f9bcc38e6f71c9b7b7212`. The SWE eligibility has the same 31 recent SWE-Gym exclusions as the four-domain release. Percentages use the number of tasks in each row.
+
+| Domain | Sources | Tasks | Easy | Medium | Hard |
+|---|---|---:|---:|---:|---:|
+| Software | SWE-smith 1,908 + SWE-Gym 609 | 2,517 | 1,062 (42.2%) | 616 (24.5%) | 839 (33.3%) |
+| Support | AReaL τ² · airline 948 / retail 412 / telecom 243 | 1,603 | 284 (17.7%) | 909 (56.7%) | 410 (25.6%) |
+| Research | SimScholar-SFT two-hop 881 + SimScholar-RL single-hop 31 | 912 | 93 (10.2%) | 144 (15.8%) | 675 (74.0%) |
+| App | AWM 2,974 + TaskSync 131 | 3,105 | 821 (26.4%) | 156 (5.0%) | 2,128 (68.5%) |
+| Math·Science | DeepScaleR 461 + WebInstruct-verified 390 | 851 | 204 (24.0%) | 168 (19.7%) | 479 (56.3%) |
+| **Total** | **Five domains** | **8,988** | **2,464 (27.4%)** | **1,993 (22.2%)** | **4,531 (50.4%)** |
+
+## Overlap checks
 
 The combined build compares normalized task text against 414 development and 328 reserved items across the frozen panels using equality, word-five-gram Jaccard of at least 0.8, and embedded full stems. It records the panel hash and the IDs of any removed matches. Domain preparation adds identifier, environment and provenance checks. Software checks all 500 Verified issues and prior SFT groups. Support compares requests, state-changing operations and telecom fault signatures. The research index excludes known AgentHop paper IDs, arXiv IDs and titles and checks all 1,011 public questions. App checks the 216 reserved AppWorld and 64 ScreenSpot instructions. Unobserved semantic paraphrases can still pass these tests.
 
 ## Reward details
 
-All four domains use the native task score as the training reward. Each student call allows up to 32,768 sampled tokens including reasoning and final output. A response at the cap receives its full native score. The grader validates the per-call token counts for rollout replay. Missing counts or counts outside the permitted range invalidate the trajectory.
+| Domain | Environment and terminal reward |
+|---|---|
+| Software | Apply the final patch, including the patch present at the 50-turn cap. Award 1 for a native resolved patch with complete required F2P and P2P coverage. For SWE-smith, a required P2P that pytest explicitly skips in both the gold control and candidate on the same pinned fixture counts as an environment skip. The worker validates each issue's clean negative and positive controls before scoring policy code. |
+| Support | Restore the issue's original airline, retail or telecom DB. Replay the trusted native transcript. Multiply the applicable checks for DB state, required communication, tool actions and telecom state assertions. |
+| Research | Extractive questions use the local title and abstract index and a normalized short-answer score. Citation questions require the accepted short answer and a recorded read of the corresponding evidence section. |
+| App | Execute Python cells against per-episode APIs. AWM uses a binary database verifier. TaskSync uses its native fractional rubric. All 3,199 original empty episodes scored zero and all 167 TaskSync oracle solutions scored one. |
+| Math·Science | Generate one answer without tools. Math requires the exact integer. Science requires the exact choice letter or a final numeric answer within 1% of the reference. A response ending at the generation limit scores zero. |
 
-* **Software.** The pool builder read the existing pinned 5,112-issue inventory. It set aside 967 SWE-Gym rows with published evidence of task or grading defects. The sampler retains eligible candidates while native images and controls are prepared on demand. On the validated pytest fast path, required bug-fix tests run first and a confirmed required failure can end the trial. Other harnesses fall back to their native test lists. When both required test lists refer to the same pytest file, the command passes that file once and the verifier checks both lists of test IDs. In the emulated training VM, SWE-smith profiles with a 90-second upstream test timeout receive 240 seconds for both controls and policy patches. The default whole-case watchdog is 300 seconds. The pinned Faker Thai-date fixture (`joke2k__faker.8b401a7d.func_pm_remove_cond__b3tw1s4y`) ran out of time after 1,753 passes, including both F2P tests, with 350 required P2P tests still pending. Its test and whole-case budgets are 360 and 420 seconds respectively for the empty control, gold control and every policy patch. The empty control took 247.99 seconds and failed both F2P tests. The gold control took 250.40 seconds and passed both F2P tests and all 2,101 P2P tests. Containers have two CPUs, 4 GiB of memory and no external network access. A bootstrap timeout, invalid report or missing control invalidates the group. Completed identical patches can share a receipt if the task, fixture and patch still validate.
+Each domain uses its task score as the training reward. Each student call allows up to 32,768 sampled tokens including reasoning and final output. The grader validates the per-call token counts for rollout replay. Missing counts or counts outside the permitted range invalidate the trajectory.
+
+A Support student reply with neither visible text nor tool calls ends the episode and uses native grading of the preceding transcript and state. The sampled call remains in the rollout receipt. For the TaskSync brand reputation alert queue, the grader reads the frozen workspace inputs and the submitted `alert_queue.csv` and `brand_risk_summary.json` in an isolated scoring copy.
+
+* **Software.** The pool builder read the existing pinned 5,112-issue inventory. It set aside 967 SWE-Gym rows with published evidence of task or grading defects. The sampler retains eligible candidates while native images and controls are prepared on demand. On the validated pytest fast path, required bug-fix tests run first and a confirmed required failure can end the trial. Other harnesses fall back to their native test lists. When both required test lists refer to the same pytest file, the command passes that file once and the verifier checks both lists of test IDs. Both sources use the [shared training test budget](SWE-RL.md#workers-and-limits) for controls and policy patches. The whole-case watchdog is 300 seconds. Containers have two CPUs, 4 GiB of memory and no external network access. A bootstrap timeout, invalid report or missing control invalidates the group. Completed identical patches can share a receipt if the task, fixture and patch still validate.
 * **Support.** The customer gets the private instructions and the same approval/confirmation instructions as evaluation. The student sees the customer dialogue, policy and tools. Training adds native required-action matching for read-only tasks with an otherwise trivial end-state reward. Missing telecom reward bases use the provided state assertions. One empty-criteria task and four eval matches were excluded. Predicted DB states are replayed once against the cached gold result. Read-only state, broken transcript and customer-backend errors have distinct handling.
 * **Research.** The active release uses native extractive questions and offline citation tasks with a binary terminal reward. PaSa is excluded because the official train shard requires additional access.
 * **App.** Use a fresh episode directory for every rollout. The Python broker supports multiple API calls per cell, with 32 API calls and 90 seconds per cell by default. Files and DB state persist across cells. AWM passed a positive state-changing API control and all-task empty controls. Positive reachability of every generated AWM verifier has not been established.
+
+Online citation rounds allow 20 student turns, 32,768 generated tokens per call and 200,000 cumulative input plus output tokens per episode. The budget check runs after each reply and deducts any cached prompt tokens reported by the server. A reply that crosses the budget ends the episode before its tool calls or answer are applied. A partially collected citation round resumes with the budget recorded by its saved trajectories. The calibration and difficulty screens below used their own generation caps.
 
 When a rollout guest is warm and at least four distinct patches remain uncached for its issue, alternate patches go to a second isolated VM. The machine-wide slot lock caps active VMs at eight. If the second VM cannot obtain a slot, the first VM grades its share after its own queue. Every patch retains the same native controls, per-container limits and completion criteria.
 
@@ -30,21 +48,110 @@ Six SWE tasks passed independent positive and negative controls on this server: 
 
 ## Difficulty
 
-The private sidecar at `private_record/phase1/mixed-rl/labels/difficulty.jsonl` joins to the catalog by `id`. It stores the origin of each annotation. Native AReaL levels cover 201 retained tasks. SWE-Gym measurements cover 201 original same-test issues evaluated by Qwen3.5-9B with eight attempts and an 80-tool-call budget. The 1,572 SWE-smith matches are SWE-adapted Qwen3.6-35B-A3B outcomes for retained graded patches. The Smith denominator excludes discarded and ungraded trajectories. The two sources measure different policies and budgets.
+The initial private sidecar at `private_record/phase1/mixed-rl/labels/difficulty.jsonl` joins to the original catalog by `id` and stores the origin of each annotation. Native AReaL levels covered 201 tasks at that stage. SWE-Gym measurements covered 201 original same-test issues evaluated by Qwen3.5-9B with eight attempts and an 80-tool-call budget. The 1,572 SWE-smith matches are SWE-adapted Qwen3.6-35B-A3B outcomes for retained graded patches. The Smith denominator excludes discarded and ungraded trajectories. The two sources measure different policies and budgets.
 
 For the remaining 7,296 tasks, a local Gemma 4 31B IT classifier saw the task description, with private customer objectives and initial simulated faults where the public ticket was generic. It emitted a single constrained difficulty level at temperature zero with thinking disabled. These labels reflect a prompt-based estimate. No problem-solving rollout was needed to produce them. The source, model revision, rubric, coverage and file digests are in `labels/summary.json`. Public records take priority over an estimate, including cases where the record was discovered after the first labeling batch.
 
 Public sources include [AReaL](https://huggingface.co/datasets/inclusionAI/AReaL-tau2-data), the [SWE-Gym audit](https://huggingface.co/datasets/Arist12/SWE-Gym-Verified), the [NanoSWE grading metadata](https://huggingface.co/datasets/nanoswe/swesmith-qwen3.6-35b-a3b) and the [SimScholar release](https://huggingface.co/datasets/trillionlabs/SimScholar-RL).
 
+## Dataset refinement
+
+The eight-seed screens used stock `google/gemma-4-E4B-it` at revision `4ecc2ba63bcac23ba4a767fc87025b1450f84c9c` with thinking enabled, temperature 1.0, top-p 1.0 and top-k disabled. Seeds were 42–49. For tasks with eight grades, 0–2 successes map to Hard, 3–5 to Medium and 6–7 to Easy. Eight successes trigger exclusion. Support applies these bands to the range its early-stopped screen can establish. Software uses the source and prompt-based labels described in [Difficulty](#difficulty).
+
+### Software
+
+The initial mixed-domain release contained 2,110 SWE-smith and 647 SWE-Gym issues. Fixture validation excluded 134 distinct SWE-smith issues. It flagged 122 issues whose reference patch paths overlap declared tests and 90 whose tests point into implementation files targeted by test removal. Seventy-eight issues appear in both sets, so this step left 2,623 issues.
+
+A review of public all-pass results removed seven individually reviewed Easy issues, four SWE-Gym issues whose descriptions contain solutions, and 59 SWE-smith issues with single-line reference patches. Four more SWE-smith issues had confirmed gold-control timeouts at 240 seconds. The reviewed Faker fixture passed its extended control in 250.40 seconds and was also excluded from this pool. The release records the exclusion IDs and the control evidence. [Gold-control timeout audit](SWE-RL.md#reviewed-gold-control-timeouts)
+
+### Support
+
+The 1,977 AReaL τ² tasks used the native simulator and scorer. E4B had a 32,768-output-token cap per call. The frozen Gemma 4 12B IT customer used greedy decoding with a 4,096-output-token cap per call. Screening generally stopped at the first zero reward or ungraded episode. The current RL launcher and the τ² development evaluation allow 32,768 output tokens for each role. The counts below come from the earlier 4,096-token customer screen. [Training limits](OPRD100.md#inkling-e4b-run) · [Development evaluation configuration](../agents/support.py)
+
+| Incoming difficulty | Screened | 8/8 excluded | Customer-length holds excluded |
+|---|---:|---:|---:|
+| Easy | 331 | 90 | 12 |
+| Medium | 1,156 | 152 | 51 |
+| Hard | 490 | 13 | 56 |
+| **Total** | **1,977** | **255** | **119 (6.0% of screened)** |
+
+For each task, the possible success count ran from its recorded successes to eight minus its recorded failures. A band was confirmed when the entire range fit one retained difficulty band. Of 1,722 tasks after the 8/8 exclusions, this confirmed 94 bands and changed 62 labels. After the 119 customer-length holds were removed, the final 1,603 tasks comprised 94 confirmed bands and 1,509 prior labels. Each retained row records the original label, the graded outcomes and the possible success interval.
+
+### Research dataset calibration
+
+The citation tasks start from a paper and use a compact corpus reconstructed from public SimScholar-SFT observations and pinned paper metadata. Search ranks titles and abstracts. The student can follow references, list sections, read an excerpt, and submit one short answer. The verifier requires an accepted short answer and a recorded read of a gold section for each required paper. The controller owns the answers and evidence labels. Candidate questions and papers undergo overlap checks against the full AgentHop release. The source builders retain real cited distractors and gold sections. Calibration uses these reconstructed fixtures, whose section coverage varies by paper.
+
+Run `research_calibrate prepare` on the frozen fixture JSONL. Profile on each stock checkpoint with its native tokenizer and chat template over a local Gemma-compatible vLLM endpoint. The citation protocol uses thinking, temperature 1 with the full sampling vocabulary, and up to 20 calls of 6,144 generated tokens within a 12,288-token episode budget. E4B screenings use seeds 42–45, and shortlisted tasks get a second block with seeds 142–145. The same four initial seeds on 12B provide a reachability check. `research_calibrate select` saves calibration examples and decisions for inspection.
+
+The retired E4B run drew four questions per round from eight calibration fixtures, six citation questions and two single-hop bridge questions. All eight carried a medium label from stock E4B success counts. E4B earned 33/64 grounded rewards and 12B earned 27/32 on that slice. The original general catalog contained 1,337 single-hop extractive and paper-ID questions.
+
+### Research release with measured E4B difficulty
+
+The Easy screen first excluded one SimScholar-RL single-hop question after eight native successes. The full screen then graded 944 two-hop citation and 31 single-hop extractive tasks. It obtained all 7,800 grades from eight seeds per task, including 54 reused episodes from the Easy screen. Citation rollouts allowed 6,144 output tokens per call and 12,288 per episode. Single-hop rollouts allowed 32,768 per call. Both used a 20-turn limit. The citation verifier required the exact short answer and the required evidence reads. The full screen excluded 63 two-hop questions with 8/8 native rewards.
+
+| Source | Easy | Medium | Hard | Total |
+|---|---:|---:|---:|---:|
+| SimScholar-RL extractive | 1 | 5 | 25 | 31 |
+| SimScholar-SFT two-hop citation | 92 | 139 | 650 | 881 |
+| Total | 93 | 144 | 675 | 912 |
+
+The upstream archive contains 3,604 candidates with 31B prompt-difficulty estimates. The citation sources supply questions, gold answers and observed public tool results. `research_citation_import` rebuilds compact corpora from observed references and answer-bearing target passages or abstracts. Forty-three earlier reviewed fixtures take precedence on duplicate IDs. The importer adds 901 distinct reconstructed fixtures. Source availability, held-out overlap, known ambiguity and unsupported answers limit admission. The current scorer handles extractive answers, so the 571 long-answer candidates stay in the labeled archive. CPU checks validate the citation path and reward controls. The original selection counts and hashes are in `selected-research.audit.json`.
+
+### App
+
+The original pool contained 3,199 App tasks. The Easy screen checked 800 tasks and stopped at the first native reward below one or a backend error. It excluded one AWM task after eight full rewards and an independent regrade. Fixture review repaired three AWM tasks with malformed timestamps or an incorrect active subscriber and recovered their missing grades. Three other AWM tasks were excluded for incompatible fixtures, leaving 3,195 tasks.
+
+The Medium and Hard screen made 19,192 attempts across 2,399 tasks. Each run allowed 50 turns and 32,768 output tokens per call. The screen scored the final state at the turn cap. AWM used its binary verifier. TaskSync retained its fractional native grades, with an exact reward of one counted as a screening success. Among the 2,310 tasks with eight native grades, 20 scored 8/8 and were excluded. The other 2,290 were labeled 24 Easy, 150 Medium and 2,116 Hard. Saved terminal states supported an independent regrade.
+
+The screen held out 89 tasks with 137 ungraded episodes. Fixture repairs followed by a new eight-seed evaluation restored 19 tasks to the pool. One other repaired task scored 8/8 and was excluded, and 69 tasks remained out awaiting repair. The current App catalog has 3,105 tasks. Its counts combine the measured labels with the prior Easy labels of surviving tasks from the early-stopping screen.
+
+### Math·Science
+
+DeepScaleR supplied 600 Math candidates sampled without replacement with seed 42 from 1,379 eligible rows. Eligible tasks had self-contained prompts and integer answers from 0 through 999 confirmed by the source solution's final boxed answer. Duplicate, near-duplicate and held-out matches were excluded before sampling.
+
+WebInstruct-verified supplied 600 Science candidates from its train split, with 200 each in biology, chemistry and physics. Sampling was stratified with seed 42 after checking answer formats, duplicate IDs or questions, answer leaks, external context and held-out overlap. The overlap audit covered the frozen panels, full local AIME 2026 and MMLU-Pro evaluation sets, and the WebInstruct test split. A Gemma 4 31B IT prompt-only classifier supplied the initial difficulty labels for both Math and Science.
+
+The reviewed Science pilot excluded 11 questions after four correct responses each. The subsequent E4B screens used a 4,096-output-token cap and eight responses per problem. Math required the exact integer. Science accepted the exact choice letter or a numeric response within 1% of the reference. The scoring record also reports exact-only results for Science.
+
+| Stage | Math | Science | Total |
+|---|---:|---:|---:|
+| Initial sample | 600 | 600 | 1,200 |
+| Excluded after Science pilot | 0 | 11 | 11 |
+| Excluded at 8/8 from prior Easy | 107 | 195 | 302 |
+| Excluded at 8/8 from prior Medium and Hard | 32 | 2 | 34 |
+| **Retained** | **461** | **392** | **853** |
+
+The final candidate labels use all eight recorded scores per retained task. For Math the Easy, Medium and Hard counts are 88, 72 and 301. For Science the candidate counts are 116, 96 and 180. The E4B training release holds out two Hard Science prompts with missing diagrams, leaving 390 Science tasks. It uses the screened labels and gives each Math·Science rollout one student call of up to 32,768 generated tokens.
+
+### Release evidence
+
+The private root is `private_record/phase1/mixed-rl/`. The release's immutable manifest at `releases/<release>.manifest.json` records its source digests, overlap panels, exclusions and routing-label hash. `RouteLabels.load` verifies `releases/<release>.labels.json` against that manifest before sampling. Use the release hash in [Dataset snapshot](#dataset-snapshot) to recover the same RL rows from `releases/<release>.jsonl`. For Math·Science, join `candidates.jsonl` and `difficulty.jsonl` by task ID within the candidate directory and check their hashes against its summary.
+
+| Stage | Private records relative to the mixed-domain root |
+|---|---|
+| Software | `software/swe-easy-public-all-pass-f5eda4713255.csv`, `software/gold-timeouts/`, and the release manifest |
+| Support | `e4b-support-research-p8.tLSKf4/summary.json`, `e4b-support-medium-hard-p8.WBbn8n/summary.json`, and `e4b-support-medium-hard-p8.WBbn8n/support-relabel.json` |
+| Research | `research/proposed-31b-difficulty/selected-research.audit.json` and `e4b-research-full-p8.ouvhI4/{plan,summary}.json` |
+| App | `e4b-app-easy-p8.DYJ8HZ/summary.json`, `e4b-app-repair-p8.oBzx94/summary.json`, `e4b-app-medium-hard-p8.V5jkkG/{summary,regrade-summary}.json`, and `e4b-app-repair-p8.Bjohrh/report.json` |
+| Math·Science | `proposed-math-science-31b-difficulty/{math-sampling-audit,science-sampling-audit,summary}.json`, `proposed-math-science-31b-difficulty/e4b-science-easy-pilot/review.json`, `e4b-easy-8-rollouts.Q7rDHn/summary.json`, and `e4b-medium-hard-8-rollouts.dQAGLg/summary.json` |
+
+The final Math·Science candidate JSONL SHA-256 is `530adc7e7897f2b2ff52ad6c9ca8a8e6d2486e58c30a41371e54b1d9757ec54d`. The difficulty JSONL SHA-256 is `e89144593d3095ad4f2b40c06fd9ff1e86c08befedef6ba8fcfd78f8749365b1`.
+
 ## Student depth and filtering
 
-The primary student is Inkling-style Gemma 4 12B IT. The Dory-style Gemma checkpoint supplies an alternative recurrence on the same backbone. All eight trajectories for a problem use the same policy revision and forward depth. The scorer validates the served depth in the controller receipt. For the loss forward, batch trajectories with the same depth and pass that integer as `loop_num_passes` on the student. Full backpropagation is the default for Inkling and last-pass backpropagation is the default for Dory. [Model implementation and training modes](../looped/README.md)
+Five-domain E4B rounds draw six distinct problems per domain and two extra problems at 32 problems per round, or three per domain and one extra at 16. The extra slots rotate through Software, Support, Research, App and Math·Science by round index. Over five rounds each domain supplies 32 or 16 problems, respectively. The four-domain recipe draws four problems per domain. Each draw samples uniformly within its domain's eligible set. Each problem receives eight independent trajectories on the same policy revision. Each rollout seed is bound to the catalog, policy, step and group. The OPRD round updater consumes local graded student receipts and applies one GRPO optimizer step to the routed Inkling student.
 
-Rank the 16 drawn problems across domains by their existing hard, medium and easy labels. Resolve equal labels with a reproducible random tie break keyed to the seed, step and task ID. Assign the top two problems to three passes, the next two to two passes and the remaining twelve to one pass. Each of the eight samples for a given problem uses its assigned depth, for 96 one-pass, 16 two-pass and 16 three-pass trajectories. Each trajectory is generated and graded once. Published measurements map to hard at success fractions up to 1/3 and easy at fractions of at least 2/3.
+All eight trajectories for a problem use the same policy revision and forward depth. The scorer validates the served depth in the controller receipt. For the loss forward, batch trajectories with the same depth and pass that integer as `loop_num_passes` on the student. Both E4B OPRD launchers backpropagate through every executed pass. The standalone Dory 12B model defaults to last-pass backpropagation. [Model implementation and training modes](../looped/README.md)
 
-Admit only complete groups with differing native task scores. All-zero-advantage groups drop out at their original depth without replacement. Record the resulting counts in `by_depth` and skip the update when no groups survive. The intended GRPO step uses one update on the same policy's rollouts, asymmetric clipping 0.20/0.28, mean-centered advantages without standard-deviation normalization, and reference KL coefficient zero. The OPRD teacher reference defines a gradient direction independently of the GRPO KL coefficient.
+For E4B, the private release score sheet records the mean of eight native rewards when available, Qwen's eight-attempt success rate for measured SWE-Gym tasks, and label midpoints of 0.125, 0.5 and 0.8125 for Hard, Medium and Easy on other tasks. It includes a catalog-wide quantile for inspection. Within each fresh draw, recompute the midpoint quantile `q` over the drawn problems, then compute `0.3q + 0.7u` with a uniform draw `u` keyed to the seed, round and task ID. Fill slots in ascending score order at depths three, two and one. A 32-problem E4B round uses six three-pass, six two-pass and 20 one-pass groups. A 16-problem E4B round uses three three-pass, three two-pass and ten one-pass groups. Four-domain 12B rounds rank the Hard, Medium and Easy labels and use two three-pass, two two-pass and twelve one-pass groups. Each problem uses its assigned depth for all eight samples.
 
-NVIDIA profiled eight one-pass responses per candidate before RLVR and retained intermediate mean rewards. It used four depths with 4:1:1:1 prompt quotas, a mix of difficulty and random routing (difficulty weight 0.3), and a common depth for the 16 responses in a prompt group. The paper does not specify a per-update refill policy for newly uniform groups. Our fixed 12/2/2 split, tier ranking and no-refill rule are experiment choices. [Dory §4.2](https://arxiv.org/html/2611.03998v1#S4.SS2)
+New E4B runs apply `--exclude-zero-of-eight` before sampling. It excludes complete native screens with eight zero rewards and SWE-Gym public Qwen screens with at most two wins in eight attempts. Any positive TaskSync partial reward retains the task. Incomplete screens and SWE-smith remain eligible. Use `--no-exclude-zero-of-eight` for the full candidate pool. The draw manifest binds the score-sheet hash and filter state to replay.
+
+With `--verified-swe-only`, each new E4B round refreshes the eligible SWE pool and samples issues without replacement within the SWE epoch. Newly verified issues join the current epoch. When the remaining issues cannot fill the SWE quota, the draw uses them first and fills the remaining slots from a new epoch without duplicating an issue in that round. Each round manifest records the SWE epoch and its used issues. An in-progress round resumes with its saved membership and score snapshot, even while verification workers update the active pool.
+
+Admit groups with at least two graded rollouts and differing native task scores and training rewards. A grader error, inconclusive timeout or missing receipt leaves that individual rollout ungraded. For example, with six grades and two errors, center advantages over the six graded rewards and replay their sampled tokens. The grader records the other outcomes as errors. The replay verifies the policy, task, forward depth, seed and token evidence for each admitted rollout. Groups without relative reward signal drop out at their original depth without replacement. `by_depth` records group counts, and the update is skipped when no groups survive. The GRPO step uses one update on the same policy's rollouts, asymmetric clipping 0.20/0.28, centering without standard-deviation normalization and a reference KL coefficient of zero. The OPRD teacher reference defines a gradient direction independently of the GRPO KL coefficient.
+
+NVIDIA profiled eight one-pass responses per candidate before RLVR and retained intermediate mean rewards. It used four depths with 4:1:1:1 prompt quotas, difficulty weight 0.3, and a common depth for the 16 responses in a prompt group. [Dory §4.2](https://arxiv.org/html/2611.03998v1#S4.SS2)
 
 ## Using a round
 
@@ -67,33 +174,11 @@ research="$base/research/proposed-31b-difficulty"
 
 The importer verifies the archive checksums, binds each label to the original task statement and source, validates its reward inputs, and checks the frozen evaluation panels again. It carries forward the other domain rows and their routing labels. Historical draws load their recorded release. The older calibration workflow accepts E4B success and attempt counts when no difficulty archive is supplied.
 
-### Research dataset calibration
-
-The citation tasks start from a paper and use a compact corpus reconstructed from public SimScholar-SFT observations and pinned paper metadata. Search ranks titles and abstracts. The student can follow references, list sections, read an excerpt, and submit one short answer. The verifier requires an accepted short answer and a recorded read of a gold section for each required paper. The controller owns the answers and evidence labels. Candidate questions and papers undergo overlap checks against the full AgentHop release. The source builders retain real cited distractors and gold sections. Calibration uses these reconstructed fixtures, whose section coverage varies by paper.
-
-Run `research_calibrate prepare` on the frozen fixture JSONL. Profile on each stock checkpoint with its native tokenizer and chat template over a local Gemma-compatible vLLM endpoint. The citation protocol uses thinking, temperature 1 with the full sampling vocabulary, and up to 20 calls of 6,144 generated tokens within a 12,288-token episode budget. E4B screenings use seeds 42–45, and shortlisted tasks get a second block with seeds 142–145. The same four initial seeds on 12B provide a reachability check. `research_calibrate select` saves calibration examples and decisions for inspection.
-
-The retired E4B run drew four questions per round from eight calibration fixtures, six citation questions and two single-hop bridge questions. All eight carried a medium label from stock E4B success counts. E4B earned 33/64 grounded rewards and 12B earned 27/32 on that slice. The original general catalog contained 1,337 single-hop extractive and paper-ID questions.
-
-### Research release with archived 31B difficulty labels
-
-The active catalog and fresh E4B runs use release `5b0bf9737c75442ead13e308a71d883637484456c9d7d61cc28dc7c89506793d`. It uses the existing Gemma 4 31B IT labels for all 976 admitted Research questions.
-
-| Source | Easy | Medium | Hard | Total |
-|---|---:|---:|---:|---:|
-| SimScholar-RL extractive | 20 | 12 | 0 | 32 |
-| SimScholar-SFT two-hop citation | 31 | 376 | 537 | 944 |
-| Total | 51 | 388 | 537 | 976 |
-
-The upstream archive contains 3,604 labeled candidates. The citation sources supply questions, gold answers and observed public tool results. `research_citation_import` rebuilds compact corpora from observed references and answer-bearing target passages or abstracts. Forty-three earlier reviewed fixtures take precedence on duplicate IDs. The importer adds 901 distinct reconstructed fixtures. Source availability, held-out overlap, known ambiguity and unsupported answers limit admission. The current scorer handles extractive answers, so the 571 long-answer candidates stay in the labeled archive. CPU checks validate the citation path and reward controls. The labels estimate prompt difficulty and no new policy rollout was used. Counts and hashes are in `selected-research.audit.json`.
-
-The new release retains the 134 SWE-smith exclusions for test-path collisions and apparent implementation files targeted by test removal. Historical releases retain their rows for reading recorded rounds.
-
-The actor file has 16 rows with a text `prompt` and controller routing columns `id`, `domain`, `group`, `release` and `loop_num_passes`. These match Halo’s `prompt_field` and `context_fields` convention. The episode environment owns the tool schema and system message. Supply the actual immutable policy revision when collecting training data. Fixture preparation is CPU-only and can pull sizable SWE images on first use. Prepare the selected four issues before dispatching any of the 128 rollouts. A failing control stops that preflight and preserves the selected IDs. The unprepared catalog and the live calibrated fixture set are distinct. Every model rollout receives only its public prompt and tool interface. The trainer's controller retains task records, answers, reference patches and local filesystem paths.
+The actor file has one row per drawn problem with a text `prompt` and controller routing columns `id`, `domain`, `group`, `release` and `loop_num_passes`. These match Halo’s `prompt_field` and `context_fields` convention. The episode environment owns the tool schema and system message. Supply the actual immutable policy revision when collecting training data. Fixture preparation checks the selected SWE issues on CPU and can pull sizable images on first use. The preflight records failing controls with their task IDs. The unprepared catalog and the live calibrated fixture set are distinct. Every model rollout receives only its public prompt and tool interface. The trainer's controller retains task records, answers, reference patches and local filesystem paths.
 
 * Support exposes `support.orchestrator(row, student, customer, seed)` and the native simulator. Pass local served model names and URLs as pairs. App provides `start_app`, `app_program` and `grade_app`. Research uses `PaperSearch` for original rows and `CitationSearch` for calibrated rows. Software workers take the final diff from the OpenHands workspace and support same-issue batches.
 * Each controller receipt carries `release`, `policy`, `step`, `id`, `group`, `index`, `seed`, the actual student worker’s `loop_num_passes`, and `evidence`. Each valid trajectory supplies server-recorded `assistant_output_tokens` in its evidence. Software also supplies the `patch`. An already verified native receipt can also supply `report` and `patch_sha256`. Support uses a native `simulation`, research uses `final_answer` with `section_reads` on calibrated rows, and app uses the dedicated `episode_dir` and `final_answer`. Controller failures may set `infrastructure_error` instead.
-* The grader defaults to eight CPU workers. It can consume receipts while rollouts finish. For a software issue, collection keeps the actor VM running through final patch grading. Each distinct patch is tested in a clean container inside that VM. On a resume with only saved trajectories, uncached patches share a newly started guest. Outages and incomplete groups are excluded. Groups with equal raw rewards are dropped without refill. For each mixed group the output contains raw rewards, training rewards and mean-centered advantages without standard-deviation division. The OPRD updater reads these verifier advantages.
+* The grader defaults to eight CPU workers. It can consume receipts while rollouts finish. For a software issue, collection keeps the actor VM running through final patch grading. Each distinct patch is tested in a clean container inside that VM. On a resume with only saved trajectories, uncached patches share a newly started guest. For each group with relative reward signal, the output records the graded rollouts' raw rewards, training rewards and mean-centered advantages alongside any individual errors. The OPRD updater consumes the graded peers. A domain-wide grader outage pauses the update for a retry.
 
 ```bash
 tau=private_record/phase1/agent-envs/tau2-venv/bin/python

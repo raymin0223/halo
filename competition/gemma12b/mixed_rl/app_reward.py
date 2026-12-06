@@ -115,7 +115,18 @@ def grade_app(row, evidence):
     # Grade against an isolated copy; a native grader may write auxiliary files.
     with tempfile.TemporaryDirectory() as temp:
         clone = Path(temp) / "episode"
-        shutil.copytree(work, clone)
+        if row["fixture"] == "brand_reputation_alert_queue":
+            # The native scorer discovers its reference inputs by filename prefix.
+            # Preserve the fixture inputs and the two files the rubric evaluates.
+            workspace = clone / "workspace"
+            shutil.copytree(base / "workspace", workspace)
+            shutil.copyfile(work / "state.db", clone / "state.db")
+            for name in ("alert_queue.csv", "brand_risk_summary.json"):
+                submitted = work / "workspace" / name
+                if submitted.is_file():
+                    shutil.copyfile(submitted, workspace / name)
+        else:
+            shutil.copytree(work, clone)
         reward = worker("sync_grade", clone, base, base / "env.py", answer=answer)
     if not math.isfinite(reward) or not 0 <= reward <= 1:
         raise ValueError("TaskSync reward outside [0,1]")

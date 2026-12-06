@@ -8,6 +8,9 @@ from dataclasses import dataclass
 from competition.gemma12b.mixed_rl.pool import canonical, digest, verify_group
 from competition.gemma12b.mixed_rl.routing import VERSION
 
+SWE_TEST_TIMEOUT = "swe_test_timeout"
+MISSING_RECEIPT = "missing_receipt"
+
 
 def policy_revision(path):
     """Identify the actual local actor weights and inference artifacts, independent of their mount point."""
@@ -102,6 +105,8 @@ def replay_rows(manifest, graded, receipts, *, require_full_sampling=False):
         expected[g["group"]] = g
 
     accepted = {}
+    ungraded_receipts = set()
+    missing_receipts = set()
     pending = expected.copy()
     for grading in graded["groups"]:
         key = grading["group"]
@@ -115,14 +120,23 @@ def replay_rows(manifest, graded, receipts, *, require_full_sampling=False):
             continue
         if grading["status"] != "update":
             raise ValueError("Unknown group status")
-        mean = sum(o["reward"] for o in outcomes) / len(outcomes)
-        if len({o["raw"] for o in outcomes}) < 2 or len({o["reward"] for o in outcomes}) < 2:
-            raise ValueError("Admitted group has no verifier-supported advantage")
+        scored = {}
         for draw, outcome in zip(group["rollouts"], outcomes, strict=True):
+            key_index = (key, draw["index"])
+            if "error" not in outcome:
+                scored[key_index] = outcome
+            elif outcome["error"] == MISSING_RECEIPT:
+                missing_receipts.add(key_index)
+            else:
+                ungraded_receipts.add(key_index)
+        if len({o["raw"] for o in scored.values()}) < 2 or len({o["reward"] for o in scored.values()}) < 2:
+            raise ValueError("Admitted group has no verifier-supported advantage")
+        mean = sum(o["reward"] for o in scored.values()) / len(scored)
+        for outcome in scored.values():
             advantage = outcome["advantage"]
             if not math.isfinite(advantage) or advantage != outcome["reward"] - mean:
                 raise ValueError("Invalid centered advantage")
-            accepted[key, draw["index"]] = outcome
+        accepted.update(scored)
     if pending:
         raise ValueError("Missing graded groups")
 
@@ -143,6 +157,8 @@ def replay_rows(manifest, graded, receipts, *, require_full_sampling=False):
             or receipt["seed"] != group["rollouts"][index]["seed"]
         ):
             raise ValueError("Receipt does not match its routed policy, task, depth or seed")
+        if (key, index) in missing_receipts:
+            raise ValueError("Receipt was recorded as missing during grading")
         if (key, index) not in accepted:
             continue
         outcome = accepted.pop((key, index))
@@ -185,6 +201,6 @@ def replay_rows(manifest, graded, receipts, *, require_full_sampling=False):
                         turn["temperature"],
                     )
                 )
-    if accepted:
+    if accepted or not ungraded_receipts <= seen:
         raise ValueError("Missing receipts for admitted groups")
     return result
