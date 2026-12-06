@@ -99,7 +99,6 @@ def run(iid, patch_path, output_path, *, control_run=False, select_required=Fals
             return io.BytesIO(metadata_bytes)
 
         urllib.request.urlopen = offline_profile
-    from docker.models.containers import Container, ContainerCollection
     from swebench.harness.constants import KEY_MODEL, KEY_PREDICTION, LOG_REPORT, RUN_EVALUATION_LOG_DIR
     from swesmith.harness import utils
     from swesmith.harness.eval import run_evaluation
@@ -107,6 +106,7 @@ def run(iid, patch_path, output_path, *, control_run=False, select_required=Fals
     from swesmith.profiles.golang import GoProfile
 
     import docker
+    from docker.models.containers import Container, ContainerCollection
 
     _, control, _ = fixture()
     row, expected = native_inputs(iid)
