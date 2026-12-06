@@ -10,6 +10,17 @@ def dory_unit(x):
     return F.normalize(x.float(), dim=-1, eps=1e-12).to(x.dtype)
 
 
+def dory_gated_input(anchor, previous, gate):
+    """Mix the previous pass into the next input at the anchor's per-token scale."""
+    x = anchor.float()
+    radius = torch.linalg.vector_norm(x, dim=-1, keepdim=True)
+    carry = dory_unit(previous.float())
+    mixed = x + (0.5 * gate.float().tanh()) * radius * carry
+    # Cancel the anchor's FP32 normalization round-trip error at zero gate.
+    displacement = radius * dory_unit(mixed) - radius * dory_unit(x)
+    return (x + displacement).to(anchor.dtype)
+
+
 def dory_loop_input(anchor, previous, *, unit_boundary, first):
     if unit_boundary:
         return dory_unit(anchor.float() + previous.float()).to(anchor.dtype)

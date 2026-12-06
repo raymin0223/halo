@@ -1,4 +1,4 @@
-"""Compare stock E4B and the looped checkpoint, then exercise the readers in memory."""
+"""Compare stock E4B and the looped checkpoint, then exercise recurrent feedback in memory."""
 
 import argparse
 import json
@@ -46,7 +46,7 @@ def readouts(model, prompt, suffix, passes):
 
 @torch.no_grad()
 def observe_shared_kv(model, prompt):
-    """Record actual native suffix inputs with the readers open and the cache populated."""
+    """Record native suffix inputs with recurrent feedback active and the cache populated."""
     layers = model.model.language_model.layers
     stored = {"sliding_attention": [], "full_attention": []}
     visits = [0] * len(layers)
@@ -142,6 +142,19 @@ def reader_probe(model, prompt, suffix):
     return {"gradient_norm_ranges": gradients, **observe_shared_kv(model, prompt)}
 
 
+def dory_probe(model, prompt, suffix):
+    model.eval().requires_grad_(False)
+    gate = model.model.language_model.loop_gate.requires_grad_(True)
+    assert gate.item() == 0
+    output = model(**prompt, loop_num_passes=3, use_cache=False, logits_to_keep=1)
+    loss = F.cross_entropy(output.logits[:, -1].float(), suffix[:, 0])
+    (gradient,) = torch.autograd.grad(loss, gate)
+    assert gradient.isfinite() and gradient.abs() > 0
+    with torch.no_grad():
+        gate.fill_(0.8)
+    return {"initial_gate_gradient": gradient.item(), **observe_shared_kv(model, prompt)}
+
+
 def verify(base, checkpoint):
     processor = AutoProcessor.from_pretrained(base, local_files_only=True)
     cases = {"text": inputs_for(processor), "image": inputs_for(processor, Image.new("RGB", (96, 64), "red"))}
@@ -176,15 +189,19 @@ def verify(base, checkpoint):
             differences = {mode: max_abs(ref, actual[mode]) for mode, ref in expected[name].items()}
             assert all(value == 0 for value in differences.values()), (name, depth, differences)
             errors[f"{name}-{depth}"] = differences
-    return {
+    report = {
         "device": torch.cuda.get_device_name(),
         "dtype": "bfloat16",
         "backend": options["attn_implementation"],
         "prompt_tokens": {name: p["input_ids"].size(1) for name, p in cases.items()},
         "suffix_tokens": suffix.tolist()[0],
         "max_abs_vs_stock": errors,
-        "reader_probe": reader_probe(model, cases["text"], suffix),
     }
+    if model.config.loop_variant == "dory":
+        report["dory_probe"] = dory_probe(model, cases["text"], suffix)
+    else:
+        report["reader_probe"] = reader_probe(model, cases["text"], suffix)
+    return report
 
 
 if __name__ == "__main__":

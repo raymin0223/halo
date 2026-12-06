@@ -1,5 +1,6 @@
-"""Inkling readers over layers 13–24 of the Gemma 4 E4B multimodal model."""
+"""Shared-core variants over layers 13–24 of Gemma 4 E4B."""
 
+from contextlib import nullcontext
 from copy import deepcopy
 
 import torch
@@ -18,12 +19,18 @@ from transformers.models.gemma4.modeling_gemma4 import (
 from transformers.utils.generic import merge_with_config_defaults
 from transformers.utils.output_capturing import capture_outputs
 
-from .loop_readers import MessageReader, PackedMessageReaders
+from .loop_readers import MessageReader, PackedMessageReaders, dory_gated_input
 
 
 def _depth(value):
     if type(value) is not int or value not in (1, 2, 3):
         raise ValueError("loop_num_passes must be 1, 2 or 3.")
+    return value
+
+
+def _backprop_depth(value):
+    if type(value) is not int or value < 0:
+        raise ValueError("loop_backprop_passes must be 0 (full BPTT) or a positive integer.")
     return value
 
 
@@ -119,12 +126,11 @@ class LoopedE4BTextModel(Gemma4TextModel):
         use_cache=None,
         logits_to_keep=0,
         loop_num_passes=None,
-        loop_backprop_passes=0,
+        loop_backprop_passes=None,
         **kwargs,
     ):
         passes = self.loop_num_passes if loop_num_passes is None else _depth(loop_num_passes)
-        if loop_backprop_passes != 0:
-            raise ValueError("E4B Inkling uses full backpropagation through every selected pass.")
+        backprop = self.loop_backprop_passes if loop_backprop_passes is None else _backprop_depth(loop_backprop_passes)
         if (input_ids is None) == (inputs_embeds is None):
             raise ValueError("Specify exactly one of input_ids and inputs_embeds.")
         if input_ids is not None:
@@ -176,18 +182,32 @@ class LoopedE4BTextModel(Gemma4TextModel):
         previous = (None, None)
         for visit in range(passes):
             final = visit == passes - 1
-            state = anchor
-            messages = [None, None]
             visit_cache = cache if final or cache is None else _EarlierPassCache(cache, visit)
             visit_shared = shared if final else KVSharingDict()
-            for i in range(12, 24):
-                state, delta = self.layers[i](
-                    state, ple[:, :, i], *previous, collect_delta=not final, **layer_args(i, visit_cache, visit_shared)
-                )
-                if not final:
-                    group = (i - 12) // 6
-                    messages[group] = delta if messages[group] is None else messages[group] + delta
-            previous = messages
+            # Keep the live anchor and PLE graph for the tracked visits. Earlier
+            # Dory states and Inkling messages cross the boundary as values.
+            grad_context = torch.no_grad() if backprop and visit < passes - backprop else nullcontext()
+            with grad_context:
+                if self.loop_variant == "dory":
+                    state = dory_gated_input(anchor, state, self.loop_gate) if visit else anchor
+                    for i in range(12, 24):
+                        state = self.layers[i](state, ple[:, :, i], **layer_args(i, visit_cache, visit_shared))
+                    continue
+
+                state = anchor
+                messages = [None, None]
+                for i in range(12, 24):
+                    state, delta = self.layers[i](
+                        state,
+                        ple[:, :, i],
+                        *previous,
+                        collect_delta=not final,
+                        **layer_args(i, visit_cache, visit_shared),
+                    )
+                    if not final:
+                        group = (i - 12) // 6
+                        messages[group] = delta if messages[group] is None else messages[group] + delta
+                previous = messages
 
         # Keep the full sequence for replay. Packed offsets are one-dimensional
         # and cannot be sliced like the dense masks used by the generation path.
@@ -222,13 +242,24 @@ class LoopedGemma4E4BForConditionalGeneration(Gemma4ForConditionalGeneration):
         ):
             raise ValueError("Expected the 42-layer E4B dense decoder with PLE and 18 shared-KV suffix layers.")
         text.__class__ = LoopedE4BTextModel
-        args = {"rank": config.loop_gate_rank, "eps": text.config.rms_norm_eps}
-        for layer in text.layers[12:24]:
-            layer.__class__ = LoopedE4BDecoderLayer
-            layer.self_attn.__class__ = E4BSplitAttention
-            layer.attention_readers = PackedMessageReaders(text.config.hidden_size, 3, **args)
-            layer.mlp_reader = MessageReader(text.config.hidden_size, **args)
+        variant = getattr(config, "loop_variant", "inkling")
+        config.loop_variant = text.loop_variant = variant
+        if variant == "dory":
+            if getattr(config, "loop_boundary", "anchor_gated") != "anchor_gated":
+                raise ValueError("E4B Dory requires the anchor_gated loop boundary.")
+            config.loop_boundary = "anchor_gated"
+            text.loop_gate = torch.nn.Parameter(torch.zeros(()))
+        elif variant == "inkling":
+            args = {"rank": config.loop_gate_rank, "eps": text.config.rms_norm_eps}
+            for layer in text.layers[12:24]:
+                layer.__class__ = LoopedE4BDecoderLayer
+                layer.self_attn.__class__ = E4BSplitAttention
+                layer.attention_readers = PackedMessageReaders(text.config.hidden_size, 3, **args)
+                layer.mlp_reader = MessageReader(text.config.hidden_size, **args)
+        else:
+            raise ValueError(f"Unknown E4B loop variant: {variant!r}")
         self.set_loop_passes(config.loop_num_passes)
+        self.set_loop_backprop_passes(getattr(config, "loop_backprop_passes", 0))
 
     def activation_checkpointing_enable(self, activation_checkpointing_kwargs=None, every_n_layers=1, offload=False):
         # Reentrant checkpointing detaches the shared K/V passed from the core to the suffix in a dict.
@@ -239,6 +270,10 @@ class LoopedGemma4E4BForConditionalGeneration(Gemma4ForConditionalGeneration):
 
     def set_loop_passes(self, passes):
         self.config.loop_num_passes = self.model.language_model.loop_num_passes = _depth(passes)
+
+    def set_loop_backprop_passes(self, passes):
+        text = self.model.language_model
+        self.config.loop_backprop_passes = text.loop_backprop_passes = _backprop_depth(passes)
 
     def prepare_inputs_for_generation(
         self, input_ids, use_cache=True, is_first_iteration=False, loop_num_passes=None, **kwargs

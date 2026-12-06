@@ -15,12 +15,26 @@ from safetensors.torch import save_file
 HERE = Path(__file__).resolve().parent
 MODELS = HERE.parents[2] / "private_record/models"
 BACKBONE = "model-00001-of-00002.safetensors"
-READERS = "model-00002-of-00002.safetensors"
+LOOP_WEIGHTS = "model-00002-of-00002.safetensors"
+
+
+def _write_loop_weights(stage, weights):
+    with safe_open(stage / BACKBONE, "pt", device="cpu") as tensors:
+        index = dict.fromkeys(tensors.keys(), BACKBONE)
+    index.update(dict.fromkeys(weights, LOOP_WEIGHTS))
+    save_file(weights, stage / LOOP_WEIGHTS, metadata={"format": "pt"})
+    # The shard headers include metadata outside the tensor payload.
+    total = 0
+    for name in (BACKBONE, LOOP_WEIGHTS):
+        with (stage / name).open("rb") as handle:
+            header = int.from_bytes(handle.read(8), "little")
+        total += (stage / name).stat().st_size - header - 8
+    (stage / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {"total_size": total}, "weight_map": index}, indent=2, sort_keys=True) + "\n"
+    )
 
 
 def _write_inkling_readers(stage, text, seed, layout, core_end):
-    with safe_open(stage / BACKBONE, "pt", device="cpu") as tensors:
-        index = dict.fromkeys(tensors.keys(), BACKBONE)
     reader_weights = {}
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(seed)
@@ -36,30 +50,20 @@ def _write_inkling_readers(stage, text, seed, layout, core_end):
                 for key, tensor in reader.to(torch.bfloat16).state_dict().items():
                     full_name = f"model.language_model.layers.{i}.{name}.{key}"
                     reader_weights[full_name] = tensor
-                    index[full_name] = READERS
-    save_file(reader_weights, stage / READERS, metadata={"format": "pt"})
-    # The shard headers include metadata outside the tensor payload.
-    total = 0
-    for name in (BACKBONE, READERS):
-        with (stage / name).open("rb") as handle:
-            header = int.from_bytes(handle.read(8), "little")
-        total += (stage / name).stat().st_size - header - 8
-    (stage / "model.safetensors.index.json").write_text(
-        json.dumps({"metadata": {"total_size": total}, "weight_map": index}, indent=2, sort_keys=True) + "\n"
-    )
+    _write_loop_weights(stage, reader_weights)
 
 
 def convert(source, target, seed=42, variant="inkling", reader_layout=None, model="12b"):
     if model not in ("12b", "e4b"):
         raise ValueError(f"Unknown base model: {model}")
-    if model == "e4b" and (variant != "inkling" or reader_layout not in (None, "split_qkv")):
-        raise ValueError("E4B uses the Inkling loop with split Q/K/V readers.")
     if variant not in ("inkling", "dory"):
         raise ValueError(f"Unknown loop_variant: {variant!r}")
     if variant == "inkling":
         reader_layout = "split_qkv" if reader_layout is None else reader_layout
         if reader_layout not in ("split_qkv", "shared"):
             raise ValueError(f"Unknown Inkling reader layout: {reader_layout}")
+        if model == "e4b" and reader_layout != "split_qkv":
+            raise ValueError("E4B Inkling uses split Q/K/V readers.")
     elif reader_layout is not None:
         raise ValueError("Only Inkling uses message readers")
     source, target = source.resolve(strict=True), target.resolve()
@@ -73,12 +77,13 @@ def convert(source, target, seed=42, variant="inkling", reader_layout=None, mode
         release = json.loads((HERE.parent / "sources.json").read_bytes())["model"]
     module = "modeling_looped_e4b" if e4b else "modeling_looped_gemma"
     architecture = "LoopedGemma4E4BForConditionalGeneration" if e4b else "LoopedGemmaForConditionalGeneration"
+    sharded = variant == "inkling" or e4b
     with TemporaryDirectory(dir=target.parent) as temp:
         stage = Path(temp) / target.name
         stage.mkdir()
         for filename, expected in release["files"].items():
             path = source / filename
-            copied = stage / (BACKBONE if filename == "model.safetensors" and variant == "inkling" else filename)
+            copied = stage / (BACKBONE if filename == "model.safetensors" and sharded else filename)
             shutil.copyfile(path, copied)
             if "sha256" in expected:
                 with copied.open("rb") as stream:
@@ -98,19 +103,21 @@ def convert(source, target, seed=42, variant="inkling", reader_layout=None, mode
             architectures=[architecture],
             loop_num_passes=3,
             loop_variant=variant,
-            loop_backprop_passes=int(variant == "dory"),
+            loop_backprop_passes=int(variant == "dory" and not e4b),
             loop_base_revision=release["revision"],
             auto_map={"AutoModelForImageTextToText": f"{module}.{architecture}"},
         )
         if variant == "inkling":
             config.update(loop_gate_rank=64, loop_init_seed=seed, loop_reader_layout=reader_layout)
         else:
-            config["loop_boundary"] = "l2"
+            config["loop_boundary"] = "anchor_gated" if e4b else "l2"
         (stage / "config.json").write_text(json.dumps(config, indent=2) + "\n")
         for name in (f"{module}.py", "loop_readers.py"):
             shutil.copyfile(HERE / name, stage / name)
         if variant == "inkling":
             _write_inkling_readers(stage, text, seed, reader_layout, 24 if e4b else 36)
+        elif e4b:
+            _write_loop_weights(stage, {"model.language_model.loop_gate": torch.zeros((), dtype=torch.bfloat16)})
         stage.rename(target)
     return target
 

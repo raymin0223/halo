@@ -98,11 +98,13 @@ The earlier one-pass parity and BF16/FP32 serving comparisons in `dory-hf-parity
 
 ## Gemma 4 E4B IT
 
+### Inkling-style checkpoint
+
 The E4B conversion uses the 42 physical text layers from [the pinned E4B release](e4b_source.json). Layers 1–12 produce a common anchor. On each pass, layers 13–18 and 19–24 run from that anchor as two consecutive blocks. Each block sums the post-norm attention and FFN residual contributions into one FP32 message. Beginning with pass two, the next pass's readers consume both messages. Layers 25–42 run once on the final state. Selecting one, two or three passes executes 42, 54 or 66 decoder layers.
 
 All 12 recurrent layers have separate Q, K, V and MLP readers, including the two global attention layers where E4B has independent K and V weights. These 48 readers add 31,825,920 trainable parameters. The rank-64 and zero-gain initialization matches the split-reader 12B setup. E4B computes the 256-dimensional per-token input for each physical layer once per forward. Each visit recomputes that layer's original PLE gate from its current hidden state. Earlier passes get independent KV cache slots. The final pass writes the native slots of layers 23 and 24. The last 18 layers reuse those respective sliding and global keys and values.
 
-From the Halo repository root, use the Gemma-capable Python environment. The checkpoint defaults to three passes. Set `model.set_loop_passes(1)` or supply `loop_num_passes=2` for a forward or generation call. Start a fresh cache when switching depth. Training backpropagates through every selected pass. Use the default non-reentrant activation checkpointing to retain gradients through shared K/V.
+From the Halo repository root, use the Gemma-capable Python environment. The checkpoint defaults to three passes. Set `model.set_loop_passes(1)` or supply `loop_num_passes=2` for a forward or generation call. Start a fresh cache when switching depth. Training defaults to full loop backpropagation. Set `loop_backprop_passes=1` to run earlier passes under `torch.no_grad()` and feed their messages into the final pass's trainable readers. The final visit retains a live prefix anchor and writes the shared K/V used by the suffix. Use the default non-reentrant activation checkpointing to retain gradients through shared K/V.
 
 ```bash
 python competition/gemma12b/looped/convert.py --model e4b
@@ -114,3 +116,33 @@ bash competition/gemma12b/looped/vllm_serve.sh private_record/models/looped-gemm
 On a B200, the converted BF16 checkpoint matched the stock full-vocabulary logits exactly on text, image and audio inputs at all three depths. This covered full forward, cached prefill and three incremental decode tokens. After one in-memory reader update, all 18 suffix attention layers read the final pass's shared K/V, and gradients reached the readers in both later passes.
 
 The local BF16 vLLM 0.26.0 server also matched stock E4B at three passes for two text prompts with four greedy decode tokens each. All eight selected token IDs and log probabilities matched. The comparison is recorded in `private_record/phase1/jobs/looped-e4b/vllm-step0.json`.
+
+### Dory-style E4B checkpoint
+
+The Dory E4B checkpoint uses the same 12–12–18 split, tied core visits and native PLE and shared K/V. It adds a single trainable scalar `g` initialized to zero. For each token, `x` is the raw prefix output, `r` is its L2 length, and `unit` divides by the L2 length.
+
+```text
+pass 1 input: x
+pass 2 input: r * unit(x + (0.5 * tanh(g)) * r * unit(pass_1_raw_output))
+pass 3 input: r * unit(x + (0.5 * tanh(g)) * r * unit(pass_2_raw_output))
+```
+
+The boundary calculation runs in FP32 and cancels the anchor's normalization round-trip error at zero gate. The first-pass input keeps its native scale. Later inputs use the same per-token L2 length as the anchor. The suffix receives the last visit's raw output and that visit's native shared K/V.
+
+`loop_backprop_passes=0` is the checkpoint default and tracks every executed pass. Set `loop_backprop_passes=1` for Dory's last-pass truncation with E4B's gated forward. Earlier visits run under `torch.no_grad()` and provide the previous state to the next visit's input. The final mix uses the live prefix anchor, and the suffix uses the final visit's live shared K/V. Positive values track up to that many final visits. Use `model.set_loop_backprop_passes(1)` to store the choice in the model config.
+
+Load an existing checkpoint with the repository model class to use the new forward option with its saved weights.
+
+```python
+from competition.gemma12b.looped.modeling_looped_e4b import LoopedGemma4E4BForConditionalGeneration
+
+model = LoopedGemma4E4BForConditionalGeneration.from_pretrained("private_record/models/dory-gemma-4-E4B-it")
+output = model(**batch, loop_num_passes=3, loop_backprop_passes=1, use_cache=False)
+```
+
+```bash
+python competition/gemma12b/looped/convert.py --model e4b --variant dory
+bash competition/gemma12b/looped/vllm_serve.sh private_record/models/dory-gemma-4-E4B-it dory-e4b 8100 0 3
+```
+
+On CPU, the converted BF16 checkpoint matched the stock logits exactly at all three depths on a text prompt and in three-pass cached decoding. Use `verify_e4b.py` with this checkpoint to check zero-gate parity and first-step gate gradients on a GPU. [OPRD training entry point](../docs/OPRD100.md#dory-e4b-run)

@@ -3,7 +3,7 @@
 from copy import copy
 
 import torch
-from loop_readers import MessageReader, PackedMessageReaders, dory_loop_input, dory_unit
+from loop_readers import MessageReader, PackedMessageReaders, dory_gated_input, dory_loop_input, dory_unit
 from split_reader_kernels import serve_reader_inputs
 from torch import nn
 from torch.nn import functional as F
@@ -191,10 +191,11 @@ class LoopedGemma4E4BForConditionalGeneration(Gemma4ForConditionalGeneration):
         config = self.config.text_config
         self.num_passes = self.config.loop_num_passes
         self.variant = self.config.loop_variant
+        layout = getattr(self.config, "loop_reader_layout", None) if self.variant == "inkling" else None
         if (
             self.num_passes not in (1, 2, 3)
-            or self.variant != "inkling"
-            or self.config.loop_reader_layout != "split_qkv"
+            or self.variant not in {"inkling", "dory"}
+            or (self.variant == "inkling" and layout != "split_qkv")
             or config.num_hidden_layers != 42
             or config.num_kv_shared_layers != 18
             or config.hidden_size_per_layer_input != 256
@@ -206,7 +207,11 @@ class LoopedGemma4E4BForConditionalGeneration(Gemma4ForConditionalGeneration):
             or vllm_config.quant_config is not None
             or self.language_model.model.fast_prefill_enabled
         ):
-            raise ValueError("Expected a dense E4B Inkling model with split QKV, 1–3 passes, and single-GPU replicas.")
+            raise ValueError("Expected a dense E4B looped model with 1–3 passes and single-GPU replicas.")
+        if self.variant == "dory":
+            if getattr(self.config, "loop_boundary", "anchor_gated") != "anchor_gated":
+                raise ValueError("E4B Dory requires the anchor_gated loop boundary.")
+            self.language_model.model.loop_gate = nn.Parameter(torch.zeros(()), requires_grad=False)
         if vllm_config.model_config.override_generation_config.get("suppress_tokens") == []:
             self._suppress_token_ids = []
         for layer in self.language_model.model.layers:
@@ -218,12 +223,13 @@ class LoopedGemma4E4BForConditionalGeneration(Gemma4ForConditionalGeneration):
                 scale = norm.weight.detach()
                 del norm.weight
                 norm.register_buffer("weight", scale)
-        _install_core(self, vllm_config, "split_qkv", core_end=24)
+        _install_core(self, vllm_config, layout, core_end=24)
         logger.info(
-            "Looped Gemma: %d passes, 42 physical layers, %d independent KV slots. Variant: %s. Reader layout: split_qkv.",
+            "Looped Gemma: %d passes, 42 physical layers, %d independent KV slots. Variant: %s. Reader layout: %s.",
             self.num_passes,
             24 + 12 * (self.num_passes - 1),
             self.variant,
+            layout,
         )
 
     def forward(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None, **kwargs):
@@ -242,16 +248,17 @@ class LoopedGemma4E4BForConditionalGeneration(Gemma4ForConditionalGeneration):
         anchor = _run_decoder_layers(model.layers[:12], 0, positions, state, ple, **kwargs)
         previous = None
         for p in range(self.num_passes):
+            start = dory_gated_input(anchor, state, model.loop_gate) if self.variant == "dory" and p else anchor
             # The cross-decoder already points to physical layers 23/24 (one-based).
             # Use their original slots on the final visit; earlier visits use independent slots.
             cache_visit = (p + 1) % self.num_passes
             state, previous = _core_pass(
                 model.layers,
                 positions,
-                anchor,
+                start,
                 previous,
                 cache_visit,
-                p + 1 < self.num_passes,
+                self.variant == "inkling" and p + 1 < self.num_passes,
                 kwargs,
                 block_size=6,
                 ple=ple,

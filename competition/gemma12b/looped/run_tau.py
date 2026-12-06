@@ -22,25 +22,84 @@ OUTPUT = RUNS / "looped-gemma12b-step0-tau"
 CUSTOMER = "gemma-base"
 
 
+def invalid_action_log(folder):
+    # The pinned orchestrator raises before saving a trial if length truncation leaves the agent with no action.
+    latest = max(folder.glob("trial-*.log"), default=None)
+    if latest is None:
+        return None
+    with latest.open("rb") as handle:
+        handle.seek(max(0, latest.stat().st_size - 8192))
+        tail = handle.read()
+    evidence = (
+        b"Output might be incomplete due to token limit!",
+        b"Traceback (most recent call last):",
+        b"agent_msg.validate()",
+        b"ValueError: AssistantMessage must have either content or tool calls. Got AssistantMessage",
+    )
+    return latest if all(marker in tail for marker in evidence) else None
+
+
+def finished(folder):
+    return (folder / "scores.json").is_file() or invalid_action_log(folder) is not None
+
+
 def collect(folder, checkpoint, weights, alias):
     verify_protocol(folder, "support", weights, checkpoint)
     protocol = read(folder / "support-protocol.json")
     if protocol["agent"]["id"] != alias:
         raise ValueError(f"Unexpected agent model in {folder}")
     baseline = read(BASE_DOMAINS["support"] / "scores.json")["scores"]
-    report = read(folder / "scores.json")
-    scores = report["scores"]
-    if len(scores) != 48 or set(scores) != set(baseline):
-        raise ValueError("The three runs must cover the same frozen 48 tasks as the original Gemma")
-    for task, value in scores.items():
-        trial = read(folder / "support-trials" / f"{support.sha(task)}.json")
-        if value not in (0, 1) or trial["task_id"] != task.split("/", 2)[2] or trial["reward_info"]["reward"] != value:
+    scores = {}
+    for task in baseline:
+        path = folder / "support-trials" / f"{support.sha(task)}.json"
+        if not path.is_file():
+            continue
+        trial = read(path)
+        value = trial["reward_info"]["reward"]
+        if value not in (0, 1) or trial["task_id"] != task.split("/", 2)[2]:
             raise ValueError(f"Official task reward mismatch for {task}")
+        scores[task] = int(value)
+    native_rewards = len(scores)
+    if len(baseline) != 48 or len(list((folder / "support-trials").glob("*.json"))) != native_rewards:
+        raise ValueError("Unexpected task IDs in the frozen panel")
+    invalid = None
+    if (folder / "scores.json").is_file():
+        report = read(folder / "scores.json")
+        if native_rewards != 48 or scores != report["scores"]:
+            raise ValueError("Official summary differs from individual rewards")
+    else:
+        log = invalid_action_log(folder)
+        if native_rewards != 47 or log is None:
+            raise ValueError(f"No complete score or isolated terminal invalid agent action in {folder}")
+        (task,) = set(baseline) - scores.keys()
+        invalid = {
+            "task": task,
+            "source": "Agent output hit the token limit and lacked both content and tool calls; the orchestrator raised before saving a native reward.",
+            "panel_score": 0,
+            "log": log.name,
+            "log_sha256": sha(log),
+            "support_protocol_sha256": sha(folder / "support-protocol.json"),
+        }
+        scores[task] = 0
+        metrics = {
+            domain: sum(v for k, v in scores.items() if k.split("/", 2)[1] == domain) / count
+            for domain, count in support.COUNTS.items()
+        }
+        metrics["macro_success_at_1"] = metric("support", scores)
+        report = {
+            "scores": scores,
+            "metrics": metrics,
+            "native_rewards": native_rewards,
+            "invalid_agent_action": invalid,
+        }
+        save(folder / "failure-adjusted-scores.json", report)
     if report["metrics"]["macro_success_at_1"] != metric("support", scores):
-        raise ValueError("The reported domain macro differs from the official task rewards")
+        raise ValueError("The reported domain macro differs from the task outcomes")
     return {
         "tasks": len(scores),
         "correct": sum(scores.values()),
+        "native_rewards": native_rewards,
+        "invalid_agent_action": invalid,
         "metrics": report["metrics"],
         "gained_vs_base": sorted(task for task in scores if scores[task] > baseline[task]),
         "lost_vs_base": sorted(task for task in scores if scores[task] < baseline[task]),
@@ -53,7 +112,7 @@ def evaluate(passes, checkpoint, weights, output, customer_url):
     port = 18761 + passes
     gpu = str(passes - 1)
     folder.mkdir(exist_ok=True)
-    if not (folder / "scores.json").exists():
+    if not finished(folder):
         command = ["bash", str(HERE / "vllm_serve.sh"), str(checkpoint), alias, str(port), gpu, str(passes)]
         env = {
             **os.environ,
@@ -108,6 +167,8 @@ def evaluate(passes, checkpoint, weights, output, customer_url):
                     ).returncode
                 if rc == 0:
                     break
+                if invalid_action_log(folder):
+                    break
                 tail = log.read_bytes()[-8192:]
                 recoverable = (b"Got UserMessage", b"Simulator failure on ", b"APITimeoutError", b"litellm.Timeout")
                 if attempt == 2 or not any(marker in tail for marker in recoverable):
@@ -157,7 +218,7 @@ def run(checkpoint, output):
         if identity.exists() and read(identity) != manifest:
             raise ValueError("The checkpoint, configuration or serving code changed. Use a fresh output directory.")
         save(identity, manifest)
-        if all((output / f"loop{p}/scores.json").is_file() for p in PASSES):
+        if all(finished(output / f"loop{p}") for p in PASSES):
             results = {p: collect(output / f"loop{p}", checkpoint, weights, f"gemma-loop{p}") for p in PASSES}
         else:
             with (

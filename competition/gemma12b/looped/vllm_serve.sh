@@ -57,8 +57,12 @@ else
     context=262144
 fi
 served_names=("$2")
+batch=${HALO_EVAL_BATCH:-32}
 generation_options=(--generation-config "$base" --override-generation-config '{"max_new_tokens":32768}')
 if [[ ${HALO_OPRD_ROLLOUT:-0} == 1 ]]; then
+    if [[ $5 == 3 && $batch == 16 && $overrides == *'"loop_variant": "dory"'* ]]; then
+        batch=24
+    fi
     generation_options=(--generation-config vllm --override-generation-config '{"max_new_tokens":32768,"temperature":1.0,"top_p":1.0,"top_k":-1,"suppress_tokens":[]}' --logprobs-mode processed_logprobs)
     alias=$("$runtime/bin/python" - "$checkpoint" "$5" <<'PYTHON'
 import sys
@@ -80,6 +84,6 @@ exec "$runtime/bin/vllm" serve "$checkpoint" --tokenizer "$base" --chat-template
     --default-chat-template-kwargs '{"enable_thinking":true}' --tool-call-parser gemma4 \
     --enable-auto-tool-choice --reasoning-parser gemma4 --dtype bfloat16 \
     --tensor-parallel-size 1 --data-parallel-size "${#devices[@]}" --api-server-count 1 \
-    --max-model-len "${HALO_EVAL_CONTEXT:-$context}" --max-num-seqs "${HALO_EVAL_BATCH:-32}" \
+    --max-model-len "${HALO_EVAL_CONTEXT:-$context}" --max-num-seqs "$batch" \
     --gpu-memory-utilization 0.80 --enforce-eager --enable-prefix-caching --disable-uvicorn-access-log \
     --limit-mm-per-prompt "{\"image\":${HALO_EVAL_IMAGES:-0},\"audio\":0,\"video\":0}"
