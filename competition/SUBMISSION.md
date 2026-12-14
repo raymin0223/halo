@@ -22,7 +22,7 @@ We post-trained Gemma 4 E4B IT in Halo to improve tool use with a small model. T
 | AIME 2026, separate check | 51.11% | 50.00% |
 | MMLU-Pro, separate check | 68.89% | 68.89% |
 
-All models used the same tasks and seeds. We reran affected original-model trials after harness fixes and retained the other scores. [Results by seed](gemma12b/evidence/final-results.json) · [Public writeup](https://huggingface.co/spaces/raymin0223/gem2a)
+All models used the same tasks and seeds. We reran affected original-model trials after harness fixes and retained the other scores. [Results by seed](gemma12b/evidence/final-results.json) · [Public writeup](https://huggingface.co/spaces/raymin0223/gem2a) · [X post](https://x.com/raymin0223/status/2132383941831373188)
 
 ## How to reproduce
 

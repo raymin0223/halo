@@ -141,7 +141,7 @@ finetune:
     private_record/phase1/agent-envs/tau2-venv/bin/python -m competition.gemma12b.reproduce.evaluate_v6
     --model "$MODEL_ID" --seed "$SEED" --output "$HOME/halo-results/$MODEL_ID/$SEED"
   eval_data: "https://huggingface.co/datasets/raymin0223/gem2a-agents-v3/tree/main/eval"
-  post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
+  post: "https://x.com/raymin0223/status/2132383941831373188"
                         # about what you fine-tuned with Halo, with a link to your writeup
 
 # ------------------------------------------------------------------------------------------------------------
