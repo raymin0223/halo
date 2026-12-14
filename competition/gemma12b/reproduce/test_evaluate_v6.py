@@ -235,6 +235,7 @@ def test_matched_seeds_and_native_evidence(jobs):
         assert agg["research"]["mean_pass_at_1"] == pytest.approx(1 / 3)
         assert agg["app"]["mean_completion_tokens"] == 500
         assert agg["app"]["correct"] == 1
+        assert summary["agent_mean_pct"][label] == pytest.approx(100 * (0.25 + 1 / 3 + 1 / 3) / 3)
     runner.main(jobs.cli)
     assert len(jobs.starts) == 10 and len(jobs.calls) == 27
 

@@ -18,10 +18,10 @@ recipe=competition/gemma12b/reproduce
 root=private_record/reproduction/v6
 run="$root/run"
 export DATA_PACKAGE="${DATA_PACKAGE:-$root/data-v3.0}"
-hf download raymin0223/gem2a-agents-v3 --repo-type dataset --revision c222a07e21b5a0a2484d03663e84a511b45e27e2 --local-dir "$DATA_PACKAGE"
-(cd "$DATA_PACKAGE" && sha256sum -c SHA256SUMS)
 python3.12 "$recipe/setup_runtime.py" prepare --dry-run
 python3.12 "$recipe/setup_runtime.py" prepare
+private_record/phase1/agent-envs/tau2-venv/bin/hf download raymin0223/gem2a-agents-v3 --repo-type dataset --revision c222a07e21b5a0a2484d03663e84a511b45e27e2 --local-dir "$DATA_PACKAGE"
+(cd "$DATA_PACKAGE" && sha256sum -c SHA256SUMS)
 private_record/.venv-appworld/bin/python -m competition.gemma12b.reproduce.dataset restore "$DATA_PACKAGE"
 python3.12 "$recipe/setup_runtime.py" check
 python3.12 -m competition.gemma12b.reproduce.audit_data --fixtures --rounds 43
@@ -122,12 +122,13 @@ There are up to 256 requested episodes per round. The [tail rule](../mixed_rl/ro
 
 ## 3. Verify and stage the selected model
 
-Inspect `run/checkpoints/history/` and `run/checkpoints/update-43/` under the chosen output root. The [exporter](export_model.py) checks the update report against its history, the v6 configuration, the model code and the weight header. It copies only inference files to a new local directory and prints their SHA-256 digests. Allow about 16.6 GB for the copy.
+For the original schedule, use `run="$root/historical-run"` in the commands below. The default fresh schedule uses `run="$root/run"`. Inspect `run/checkpoints/history/` and `run/checkpoints/update-43/` under the chosen output root. The [exporter](export_model.py) checks the update report against its history, the v6 configuration, the model code and the weight header. It copies only inference files to a new local directory and prints their SHA-256 digests. Allow about 16.6 GB for the copy.
 
 ```bash
 root=private_record/reproduction/v6
-python3.12 -m competition.gemma12b.reproduce.export_model --run "$root/run" --update 43 --check-only
-python3.12 -m competition.gemma12b.reproduce.export_model --run "$root/run" --update 43 \
+run="${run:-$root/historical-run}"
+python3.12 -m competition.gemma12b.reproduce.export_model --run "$run" --update 43 --check-only
+python3.12 -m competition.gemma12b.reproduce.export_model --run "$run" --update 43 \
   --output "$root/model-43" > "$root/model-43.sha256.json"
 ```
 

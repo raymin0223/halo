@@ -47,7 +47,8 @@ def test_observed_filter_requires_a_saved_draw_and_update(tmp_path, monkeypatch)
         folder.mkdir(parents=True)
         saved = draw(rows, None, scores, step, 19, "actor")
         saved["support_role_guidance"] = dict.fromkeys(
-            audit.support_prompt.SUPPORT_DOMAINS, "v5" if step < 18 else audit.support_prompt.SUPPORT_ROLE_GUIDANCE_VERSION
+            audit.support_prompt.SUPPORT_DOMAINS,
+            "v5" if step < 18 else audit.support_prompt.SUPPORT_ROLE_GUIDANCE_VERSION,
         )
         raw = pool.canonical(saved)
         (folder / "round.json").write_bytes(raw)

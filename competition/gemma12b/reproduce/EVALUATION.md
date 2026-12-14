@@ -2,6 +2,12 @@
 
 The [runner](evaluate_v6.py) accepts one model and one seed for a single evaluation. The full experiment compares stock Gemma 4 E4B IT (`base`) with one pass (`p1`) and two passes (`p2`) through the same v6 checkpoint. All three use the same [214 development tasks](DATA.md#dev-v30-selection) and trial seeds 42, 43 and 44. One attempt per task, model setting and seed gives **1,926 scored episodes**.
 
+## Public results and exact inputs
+
+The [three-seed release](../evidence/final-results.json) includes all five models. The main score is the arithmetic mean of three rates. For each benchmark divide the total number of successes by the number of task–seed pairs. This gives AppWorld, τ² and AgentHop equal weight even though their sizes differ. The short command in the submission recomputes these percentages from frozen counts on either Git revision. Only the model scoring command below performs inference.
+
+The original-model series includes reruns after the tool fixes. We reran AppWorld, airline support and AgentHop trajectories selected from the earlier traces. The final checkpoint used the updated harness for every trial. A new run starts all 214 tasks from scratch. The AIME and MMLU-Pro checks are outside this agent command. On MMLU-Pro, we rescored each model’s saved answers using the standalone final answer line first.
+
 ## Prepare and check the inputs
 
 Run from the repository root. Set `DATA_PACKAGE` to the downloaded data directory containing `manifest.json` and `eval/dev-v3.0.bundle`. Set `V6_CHECKPOINT` to a local checkpoint directory containing `config.json` and the model weights.
@@ -10,6 +16,10 @@ On a fresh host, follow the [runtime setup](RUNTIME.md) requirements, including 
 
 ```bash
 python3.12 competition/gemma12b/reproduce/setup_runtime.py prepare --eval-only
+export DATA_PACKAGE="${DATA_PACKAGE:-$HOME/gem2a-agents-v3}"
+private_record/phase1/agent-envs/tau2-venv/bin/hf download raymin0223/gem2a-agents-v3 \
+  --repo-type dataset --revision c222a07e21b5a0a2484d03663e84a511b45e27e2 \
+  manifest.json eval/dev-v3.0.bundle --local-dir "$DATA_PACKAGE"
 private_record/.venv-appworld/bin/python -m competition.gemma12b.reproduce.dataset \
   restore "$DATA_PACKAGE" --eval-only
 python3.12 competition/gemma12b/reproduce/setup_runtime.py check --eval-only
@@ -36,9 +46,11 @@ RESULT="$HOME/inkling-single/$(basename "$MODEL")-$SEED"
 time "$PY" -m "$EVAL" --checkpoint "$MODEL" --seed "$SEED" --output "$RESULT"
 ```
 
-Use `MODEL=private_record/models/gemma-4-E4B-it` for a local baseline. The same scorer accepts a public Hugging Face model ID and one evaluation seed. Set `MODEL_ID` to `raymin0223/Gem2a` or `google/gemma-4-E4B-it` for the base model. Choose a fresh output directory outside the checkout.
+Use `MODEL=private_record/models/gemma-4-E4B-it` for a local baseline. The same scorer accepts a public Hugging Face model ID and one evaluation seed. Use `raymin0223/Gem2a` for the submitted model or `google/gemma-4-E4B-it` for the original model. Choose a fresh output directory outside the checkout.
 
 ```bash
+MODEL_ID="${MODEL_ID:-raymin0223/Gem2a}"
+SEED="${SEED:-42}"
 private_record/phase1/agent-envs/tau2-venv/bin/python -m competition.gemma12b.reproduce.evaluate_v6 \
   --model "$MODEL_ID" --seed "$SEED" --output "$HOME/halo-results/$MODEL_ID/$SEED"
 ```

@@ -119,7 +119,7 @@ Start the watcher from the repository root on the auxiliary host. The default po
 tmux new-session -d -s halo-rollout 'private_record/phase1/agent-envs/tau2-venv/bin/python -u -m competition.gemma12b.mixed_rl.rollout_worker --queue private_record/phase1/queues/agent'
 ```
 
-On the trainer, the v6 agent launcher uses `private_record/phase1/queues/agent` by default. It stops after 50 updates and linearly reduces OPRD guidance from 0.5 at update 1 to zero at update 30. Use `--local-only` to skip the queue or `--rollout-queue PATH` to select a different one. The v5 launcher still requires an explicit `--rollout-queue PATH` for shared collection.
+On the trainer, the v6 agent launcher uses `private_record/phase1/queues/agent` by default. It stops after 43 updates and linearly reduces OPRD guidance from 0.5 at update 1 to zero at update 30. Use `--local-only` to skip the queue or `--rollout-queue PATH` to select a different one. The v5 launcher still requires an explicit `--rollout-queue PATH` for shared collection.
 
 For a single-host reproduction, run `bash competition/gemma12b/mixed_rl/run_inkling_e4b_arch_v6_agent_12_20.sh --local-only` with a fresh `--run-dir`. It requires no helper, replay queue or network connection to another trainer. Shared backward is off by default even during shared rollout. The [optional replay protocol](SHARED-REPLAY.md) covers the full-round numerical and timing check in `--shared-replay balanced`, the bytewise comparison in `verify`, disk space, failure recovery and the limits of numerical reproducibility.
 
