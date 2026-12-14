@@ -32,7 +32,7 @@ class ReplayTests(unittest.TestCase):
             {"id": d, "domain": d, "private": {"gold_answer": "A"}} for d in ("research", "software", "app", "support")
         ]
         labels = RouteLabels.from_levels(self.rows, {r["id"]: "medium" for r in self.rows})
-        self.round = draw("release", self.rows, "model-revision-12b", 8, each=1, generations=2, difficulty=labels)
+        self.round = draw("release", self.rows, "model-revision-12b", 8, each=1, generations=4, difficulty=labels)
         group = next(g for g in self.round["groups"] if g["domain"] == "research")
         alias = f"{self.round['policy']}-p{group['loop_num_passes']}"
         self.receipts = [
@@ -46,19 +46,20 @@ class ReplayTests(unittest.TestCase):
                     "student_turns": [call([0, 1], [2, 3], alias), call([0, 1, 2, 3, 99, 98], [4], alias)],
                 },
             }
-            for r, answer in zip(group["rollouts"], ["A", "B"], strict=True)
+            for r, answer in zip(group["rollouts"], ["A", "B", "A", "B"], strict=True)
         ]
         self.graded = grade_phase(self.round, self.rows, self.receipts)
 
     def test_causal_turns_and_verified_scores(self):
         result = replay_rows(self.round, self.graded, iter(self.receipts))
-        self.assertEqual([r.advantage for r in result], [0.5, 0.5, -0.5, -0.5])
+        self.assertEqual([r.advantage for r in result], [0.5, 0.5, -0.5, -0.5] * 2)
         self.assertEqual(result[0].loop_num_passes, self.receipts[0]["loop_num_passes"])
         self.assertEqual(list(result[1].prompt_token_ids), [0, 1, 2, 3, 99, 98])
         self.assertEqual(list(result[1].token_ids), [4])
         self.assertEqual(list(result[1].token_logprobs), [-0.5])
         self.assertEqual(result[1].top_p, 0.95)
-        self.receipts[1]["evidence"]["final_answer"] = "A"
+        for receipt in self.receipts:
+            receipt["evidence"]["final_answer"] = "A"
         uniform = grade_phase(self.round, self.rows, self.receipts)
         self.assertEqual(replay_rows(self.round, uniform, self.receipts), [])
 
@@ -73,26 +74,48 @@ class ReplayTests(unittest.TestCase):
                     replay_rows(self.round, graded, self.receipts, require_full_sampling=True)
             else:
                 rows = replay_rows(self.round, graded, self.receipts, require_full_sampling=True)
-                self.assertEqual(len(rows), 4)
+                self.assertEqual(len(rows), 8)
+
+    def test_opd_admits_valid_tokens_even_with_uniform_rewards_or_too_few_other_rollouts(self):
+        for receipt in self.receipts:
+            receipt["evidence"]["final_answer"] = "B"
+            for turn in receipt["evidence"]["student_turns"]:
+                turn.update(top_k=-1, top_p=1.0)
+        for receipts in (self.receipts, self.receipts[:1]):
+            graded = grade_phase(self.round, self.rows, receipts)
+            self.assertEqual(replay_rows(self.round, graded, receipts), [])
+            turns = replay_rows(self.round, graded, receipts, token_opd=True)
+            self.assertEqual(len(turns), len(receipts) * 2)
+            self.assertEqual(list(turns[1].prompt_token_ids), [0, 1, 2, 3, 99, 98])
+            self.assertTrue(all(turn.advantage == 0 for turn in turns))
+
+    def test_replay_drops_a_saved_grade_that_admitted_only_three_rollouts(self):
+        saved = copy.deepcopy(self.graded)
+        group = next(group for group in saved["groups"] if group["domain"] == "research")
+        self.assertEqual(group["status"], "update")
+        saved.pop("min_graded_rollouts")
+        group.pop("graded_rollouts")
+        group["outcomes"][3] = {"error": "upstream_infrastructure_error"}
+        self.assertEqual(replay_rows(self.round, saved, self.receipts[:3]), [])
 
     def test_zero_advantage_members_remain_in_the_token_denominator(self):
         labels = RouteLabels.from_levels(self.rows, {r["id"]: "medium" for r in self.rows})
-        manifest = draw("release", self.rows, "model-revision-12b", 8, each=1, generations=3, difficulty=labels)
+        manifest = draw("release", self.rows, "model-revision-12b", 8, each=1, generations=4, difficulty=labels)
         group = next(g for g in manifest["groups"] if g["domain"] == "research")
         receipts = []
-        for draw_identity, reward in zip(group["rollouts"], [0.0, 0.5, 1.0], strict=True):
+        for draw_identity, reward in zip(group["rollouts"], [0.0, 0.5, 0.5, 1.0], strict=True):
             receipt = {**self.receipts[0], **draw_identity, "group": group["group"]}
             receipt["evidence"] = {**receipt["evidence"], "score": reward}
             receipts.append(receipt)
         with patch("competition.gemma12b.mixed_rl.rewards.score", side_effect=lambda _, e: (e["score"], e["score"])):
             out = grade_phase(manifest, self.rows, receipts)
         rows = replay_rows(manifest, out, receipts)
-        self.assertEqual(sum(len(r.token_ids) for r in rows), 9)
-        self.assertEqual([r.advantage for r in rows], [-0.5, -0.5, 0.0, 0.0, 0.5, 0.5])
+        self.assertEqual(sum(len(r.token_ids) for r in rows), 12)
+        self.assertEqual([r.advantage for r in rows], [-0.5, -0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.5])
 
     def test_swe_replays_only_the_scored_members_after_a_native_timeout(self):
         labels = RouteLabels.from_levels(self.rows, {r["id"]: "medium" for r in self.rows})
-        manifest = draw("release", self.rows, "model-revision-12b", 8, each=1, generations=3, difficulty=labels)
+        manifest = draw("release", self.rows, "model-revision-12b", 8, each=1, generations=5, difficulty=labels)
         group = next(g for g in manifest["groups"] if g["domain"] == "software")
         alias = f"{manifest['policy']}-p{group['loop_num_passes']}"
         receipts = [
@@ -106,19 +129,22 @@ class ReplayTests(unittest.TestCase):
                     "student_turns": [call([0, 1], [2], alias)],
                 },
             }
-            for identity, diff in zip(group["rollouts"], ["pass", "slow", "fail"], strict=True)
+            for identity, diff in zip(group["rollouts"], ["pass", "slow", "fail", "pass-2", "fail-2"], strict=True)
         ]
-        with patch("competition.gemma12b.mixed_rl.patches.grade_patches", return_value=[1, None, 0]) as grader:
+        with patch("competition.gemma12b.mixed_rl.patches.grade_patches", return_value=[1, None, 0, 1, 0]) as grader:
             graded = grade_phase(manifest, self.rows, receipts)
-        grader.assert_called_once_with(self.rows[1], ["pass", "slow", "fail"], round_folder=None, allow_timeouts=True)
+        grader.assert_called_once_with(
+            self.rows[1], ["pass", "slow", "fail", "pass-2", "fail-2"], round_folder=None, allow_timeouts=True
+        )
         result = next(g for g in graded["groups"] if g["domain"] == "software")
         self.assertEqual(result["status"], "update")
         self.assertEqual(result["outcomes"][1], {"error": "swe_test_timeout"})
         replay = replay_rows(manifest, graded, receipts)
-        self.assertEqual([(r.index, r.advantage) for r in replay], [(0, 0.5), (2, -0.5)])
+        expected = [(0, 0.5), (2, -0.5), (3, 0.5), (4, -0.5)]
+        self.assertEqual([(r.index, r.advantage) for r in replay], expected)
         with self.assertRaisesRegex(ValueError, "Missing receipts"):
             replay_rows(manifest, graded, receipts[::2])
-        for raw, status in (([1, None, None], "invalid_group"), ([1, None, 1], "uniform_reward")):
+        for raw, status in (([1, None, 0, 1, None], "invalid_group"), ([1, None, 1, 1, 1], "uniform_reward")):
             with patch("competition.gemma12b.mixed_rl.patches.grade_patches", return_value=raw):
                 graded = grade_phase(manifest, self.rows, receipts)
             result = next(g for g in graded["groups"] if g["domain"] == "software")
@@ -126,15 +152,15 @@ class ReplayTests(unittest.TestCase):
             self.assertEqual(replay_rows(manifest, graded, receipts), [])
 
         receipts[1]["evidence"]["assistant_output_tokens"] = [32769]
-        with patch("competition.gemma12b.mixed_rl.patches.grade_patches", return_value=[1, 0]) as grader:
+        with patch("competition.gemma12b.mixed_rl.patches.grade_patches", return_value=[1, 0, 1, 0]) as grader:
             graded = grade_phase(manifest, self.rows, receipts)
-        grader.assert_called_once_with(self.rows[1], ["pass", "fail"], round_folder=None, allow_timeouts=True)
+        grader.assert_called_once_with(
+            self.rows[1], ["pass", "fail", "pass-2", "fail-2"], round_folder=None, allow_timeouts=True
+        )
         result = next(g for g in graded["groups"] if g["domain"] == "software")
         self.assertEqual(result["status"], "update")
         self.assertIn("ValueError", result["outcomes"][1]["error"])
-        self.assertEqual(
-            [(r.index, r.advantage) for r in replay_rows(manifest, graded, receipts)], [(0, 0.5), (2, -0.5)]
-        )
+        self.assertEqual([(r.index, r.advantage) for r in replay_rows(manifest, graded, receipts)], expected)
 
     def test_six_graded_rollouts_reach_replay_in_every_domain(self):
         domains = (*DOMAINS, MATH_SCIENCE_DOMAIN)

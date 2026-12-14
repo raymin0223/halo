@@ -30,10 +30,20 @@ AUTOGRAD_AVX2_CASE = (
     "sha256:de0dcf1bb69d2a85ada0a7abdf3ec224681b333f01c1beb0f692b31fe7f30e20",
 )
 DVC_HYDRA_CASE = ("iterative__dvc.1d6ea681.pr_8381", "58a21884fc879bc42b370179706af08372f7f1b6")
+DVC_CELERY_CASES = {
+    ("iterative__dvc.1d6ea681.func_pm_ctrl_shuffle__qzg0qs01", "cb608f29a8a56020c0c621729b5a7c556149aca5"),
+    ("iterative__dvc.1d6ea681.pr_8693", "d4e523b4c91c6fc017eef763d91d197bd45863bf"),
+}
+DVC_CELERY_SETUP = "stock-dvc-safe-python-path-v1"
 MODIN_RAY_IMAGE = (
     "jyangballin/swesmith.x86_64.modin-project_1776_modin.8c7799fd",
     "sha256:7ffcac5edafb4ccd8e043f3ca1e8c769ca8df2e15afd98fb4c3283b22ee357a4",
 )
+PYDANTIC_UV_IMAGE = (
+    "jyangballin/swesmith.x86_64.pydantic_1776_pydantic.acb0f10f",
+    "sha256:ce89ce86b3cf29d8cfd4db95a8b5f899292ab1d090095a7c5851f33598c07d0f",
+)
+PYDANTIC_UV_SETUP = "stock-pydantic-uv-lock-v1"
 PDFMINER_JBIG2_CASE = (
     "pdfminer__pdfminer.six.1a8bd2f7.func_pm_class_rm_funcs__3q0lmbf6",
     "18eb12a12e48a4c9a6069e90c8c08e71766a224d",
@@ -172,6 +182,10 @@ def native_inputs(iid):
         pin = {**pin, "numpy_disable_cpu_features": "AVX2"}
     if (pin.get("public_image"), pin.get("image_id")) == MODIN_RAY_IMAGE:
         pin = {**pin, "runtime_setup": MODIN_PATCH_CPUS_SETUP}
+    if (pin.get("public_image"), pin.get("image_id")) == PYDANTIC_UV_IMAGE:
+        pin = {**pin, "runtime_setup": PYDANTIC_UV_SETUP}
+    if (iid, pin.get("base_commit")) in DVC_CELERY_CASES:
+        pin = {**pin, "runtime_setup": DVC_CELERY_SETUP}
     spec = smith_gate_spec(row, pin)
     base = legacy_binding()
     return row, grading_binding(

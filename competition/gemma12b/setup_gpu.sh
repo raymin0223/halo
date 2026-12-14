@@ -20,6 +20,7 @@ requirements = [
     "torch", "torchvision", "accelerate", "datasets", "transformers", "trl", "peft",
     "wandb", "liger-kernel", "bitsandbytes", "boto3", "s3fs", "scipy", "pillow",
     "ruamel-yaml", "tabulate", "backoff", "clearml", "flash-linear-attention",
+    "ray", "openai", "mcp", "ddgs", "faiss-cpu",
 ]
 by_name = {p["name"]: p for p in packages}
 pins = {p["name"]: p["version"] for p in packages if "registry" in p["source"]}

@@ -28,6 +28,7 @@ CUSTOMER_GUIDELINES_ADDITION = (
     "When the agent asks you to approve a change, give your decision and wait for the agent’s next message. "
     "End the conversation only after the agent tells you what happened and your request has been resolved."
 )
+CUSTOMER_EMPTY_TURN_RECOVERY = "retry_same_turn_once_without_thinking"
 
 
 def sha(value):
@@ -217,7 +218,32 @@ def model_identity(url, model):
     return {k: info[k] for k in ("id", "root", "max_model_len") if k in info}
 
 
-def run(args, *, panel=None, seed=42):
+def _guided_agents(registry, domains, version):
+    from tau2.agent.llm_agent import LLMAgent
+
+    if __package__ == "competition.gemma12b.agents":
+        from ..mixed_rl import support_prompt
+    else:
+        from mixed_rl import support_prompt
+
+    if version not in support_prompt.SUPPORT_ROLE_GUIDANCE_VERSIONS:
+        raise ValueError(f"Unknown support evaluation prompt {version!r}")
+
+    def register(domain):
+        name = f"halo_support_{domain}_{version}"
+        if name not in registry.get_agents():
+            class GuidedAgent(LLMAgent):
+                def __init__(self, tools, domain_policy, llm=None, llm_args=None):
+                    policy = support_prompt.support_agent_policy(domain_policy, tools, domain, version)
+                    super().__init__(tools=tools, domain_policy=policy, llm=llm, llm_args=llm_args)
+
+            registry.register_agent(GuidedAgent, name=name)
+        return name
+
+    return {domain: register(domain) for domain in domains}, support_prompt.guidance_identity(version)
+
+
+def run(args, *, panel=None, seed=42, customer_max_tokens=MAX_TOKENS, support_role_guidance=False):
     # Upstream normally reads the nearest .env and has provider defaults. Both actors have explicit local URLs.
     os.environ["PYTHON_DOTENV_DISABLED"] = "1"
     os.environ["TAU2_DATA_DIR"] = str(UPSTREAM / "data")
@@ -235,12 +261,41 @@ def run(args, *, panel=None, seed=42):
         def global_simulation_guidelines(self):
             return super().global_simulation_guidelines + "\n\n" + CUSTOMER_GUIDELINES_ADDITION
 
+        def generate_next_message(self, message, state):
+            history_size = len(state.messages)
+            response, state = super().generate_next_message(message, state)
+            if response.has_text_content() or response.tool_calls:
+                return response, state
+
+            # The pinned simulator appends both the input and the blank response.
+            # Retry from the original history with the same visible output budget.
+            del state.messages[history_size:]
+            finish_reason = (response.raw_data or {}).get("finish_reason")
+            print(f"τ² customer returned an empty turn (finish_reason={finish_reason}); retrying without thinking.", flush=True)
+            original_args = self.llm_args
+            extra = original_args.get("extra_body", {})
+            template = extra.get("chat_template_kwargs", {})
+            self.llm_args = {
+                **original_args,
+                "extra_body": {**extra, "chat_template_kwargs": {**template, "enable_thinking": False}},
+            }
+            try:
+                response, state = super().generate_next_message(message, state)
+            finally:
+                self.llm_args = original_args
+            if not (response.has_text_content() or response.tool_calls):
+                del state.messages[history_size:]
+                finish_reason = (response.raw_data or {}).get("finish_reason")
+                raise RuntimeError(f"τ² customer returned an empty turn after recovery (finish_reason={finish_reason})")
+            return response, state
+
     customer_id = "halo_confirmation_user"
     if customer_id not in registry.get_users():
         registry.register_user(ConfirmationUser, name=customer_id)
 
     rows = prepare()[0] if panel is None else panel
     counts = COUNTS if panel is None else Counter(r["domain"] for r in rows)
+    agents, prompt_identity = _guided_agents(registry, counts, support_role_guidance) if support_role_guidance else ({}, None)
     base_url = args.base_url.rstrip("/")
     user_url = os.environ.get("HALO_TAU2_USER_BASE_URL", "http://127.0.0.1:8001/v1").rstrip("/")
     user_model = os.environ.get("HALO_TAU2_USER_MODEL", "gemma-base")
@@ -255,6 +310,7 @@ def run(args, *, panel=None, seed=42):
         },
         "simulator": {
             **common,
+            "max_tokens": customer_max_tokens,
             "api_base": user_url,
             "temperature": 0.0,
             "extra_body": {"chat_template_kwargs": {"enable_thinking": True}},
@@ -271,6 +327,7 @@ def run(args, *, panel=None, seed=42):
         "checkpoint_sha256": os.environ["HALO_EVAL_CHECKPOINT_SHA256"],
         "simulator_base_revision": "43c9d014b231474fa7212dbb48a762566c2b255d",
         "customer_guidelines_addition": CUSTOMER_GUIDELINES_ADDITION,
+        "customer_empty_turn_recovery": CUSTOMER_EMPTY_TURN_RECOVERY,
         "llm_args": settings,
         "workers": args.workers,
         "max_steps": 200,
@@ -278,12 +335,19 @@ def run(args, *, panel=None, seed=42):
         "trials": 1,
         "seed": seed,
     }
+    if prompt_identity is not None:
+        protocol["support_agent_prompt"] = prompt_identity
     args.output.mkdir(parents=True, exist_ok=True)
     with (args.output / "support.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         manifest = args.output / "support-protocol.json"
-        if manifest.exists() and read(manifest) != protocol:
-            raise ValueError("Support protocol or weights changed. Choose a new output directory.")
+        if manifest.exists():
+            if read(manifest) != protocol:
+                raise ValueError("Support protocol or weights changed. Choose a new output directory.")
+        elif prompt_identity is not None and (
+            (args.output / "scores.json").exists() or any((args.output / "support-trials").glob("*.json"))
+        ):
+            raise ValueError("Existing support scores or trials require their original protocol.")
         write(manifest, protocol)
 
         def episode(domain, task, key):
@@ -292,7 +356,7 @@ def run(args, *, panel=None, seed=42):
                 result = run_task(
                     domain=domain,
                     task=task,
-                    agent="llm_agent",
+                    agent=agents.get(domain, "llm_agent"),
                     user=customer_id,
                     llm_agent=f"openai/{args.model}",
                     llm_args_agent=dict(settings["agent"]),
@@ -315,12 +379,16 @@ def run(args, *, panel=None, seed=42):
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
             jobs = []
             for domain, count in counts.items():
-                expected = {r["task_id"]: r for r in rows if r["domain"] == domain}
+                selected = [row for row in rows if row["domain"] == domain]
+                expected = {row["task_id"]: row["id"] for row in selected}
+                splits = {row.get("official_split", "test") for row in selected}
                 if len(expected) != count:
                     raise ValueError("Unexpected τ² panel count")
+                if len(splits) != 1:
+                    raise ValueError(f"Mixed τ² evaluation splits for {domain}")
                 jobs.extend(
-                    pool.submit(episode, domain, task, expected[task.id]["id"])
-                    for task in get_tasks(domain, "test", list(expected))
+                    pool.submit(episode, domain, task, expected[task.id])
+                    for task in get_tasks(domain, splits.pop(), list(expected))
                 )
             for job in as_completed(jobs):
                 key, domain, outcome = job.result()

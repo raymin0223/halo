@@ -71,6 +71,7 @@ STOP = {
 }
 
 CITATION_MODE = "citation_short_answer"
+GROUNDED_SPAN_MODE = "grounded_spans"
 CITATION_CALL_TOKENS = 6144
 CITATION_EPISODE_TOKENS = 12288
 CITATION_ROLLOUT_TOTAL_TOKENS = 200_000
@@ -90,12 +91,54 @@ def answer_key(value):
     return text.removesuffix(".") or None
 
 
+def uses_research_sections(task):
+    return task["domain"] == "research" and task.get("metadata", {}).get("reward_mode") in (
+        CITATION_MODE,
+        GROUNDED_SPAN_MODE,
+    )
+
+
+def normalized_span(text):
+    text = unicodedata.normalize("NFKC", text).casefold().replace("−", "-")
+    text = " ".join(text.split()).strip(" \"'“”").rstrip(" .,:;!?")
+    text = re.sub(r"(?<!\w)\d{1,3}(?:,\d{3})+(?!\d)", lambda m: m[0].replace(",", ""), text)
+    return re.sub(r"^(?:the|a|an) ", "", text)
+
+
+def matches_spans(spans, gold):
+    """Match the ordered reference content, allowing surface and list separator variation."""
+    if not spans:
+        return False
+    prediction = [normalized_span(span) for span in spans]
+    expected = [normalized_span(span) for span in gold]
+    if not all(prediction) or not all(expected):
+        return False
+    if tuple(map(answer_key, prediction)) == tuple(map(answer_key, expected)):
+        return True
+    if len(expected) < 2:
+        return False
+    separator = r"(?:\s*[,;]\s*(?:and\s+)?|\s+and\s+|\s+)"
+    chunks = [r"(?:(?:a|an|the) )?" + re.escape(span) for span in expected]
+    return re.fullmatch(separator.join(chunks), "; ".join(prediction)) is not None
+
+
 def score(task, final_answer, section_reads=()):
-    """Binary terminal reward. Empty, wrong, or multiple answers earn zero."""
+    """Grade a submitted answer and, where required, the observed evidence reads."""
     private = task["private"]
+    mode = task.get("metadata", {}).get("reward_mode")
+    if mode == GROUNDED_SPAN_MODE:
+        if not isinstance(final_answer, list) or not all(isinstance(span, str) for span in final_answer):
+            return 0.0
+        reads = {tuple(pair) for pair in section_reads}
+        return float(any(
+            reference["evidence_sections"]
+            and {tuple(pair) for pair in reference["evidence_sections"]} <= reads
+            and matches_spans(final_answer, reference["spans"])
+            for reference in private["span_references"]
+        ))
     expected = private["gold_answer"]
     prediction = answer_key(final_answer)
-    if task.get("metadata", {}).get("reward_mode") != CITATION_MODE:
+    if mode != CITATION_MODE:
         return float(prediction is not None and prediction == answer_key(expected))
     accepted = {answer_key(answer) for answer in [expected, *private.get("answer_aliases", [])]}
     if prediction is None or prediction not in accepted:

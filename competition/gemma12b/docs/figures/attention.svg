@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="638" viewBox="0 0 1200 638" role="img" aria-labelledby="title desc">
+<title id="title">Two queries read the same keys and values</title><desc id="desc">The second pass forms a message query using a reader and its own weights. A reference query uses the current state before the reader with the first pass weights. Both read second-pass K and V. A gate sets how much reference output to subtract.</desc>
+<rect x="0" y="0" width="1200" height="638" rx="19" fill="#FFFCF5" stroke="none" stroke-width="1.6"/>
+<g font-family="Liberation Sans, Arial, sans-serif">
+<rect x="34" y="26" width="52" height="32" rx="7" fill="#112F46" stroke="none" stroke-width="1.6"/>
+<text x="60" y="49" fill="#FFFFFF" font-size="20" font-weight="700" text-anchor="middle">02</text>
+<text x="102" y="49" fill="#006E64" font-size="18" font-weight="700" text-anchor="start" letter-spacing="2">CROSS-LOOP DIFFERENTIAL ATTENTION</text>
+<text x="1165" y="50" fill="#112F46" font-size="28" font-weight="700" text-anchor="end">Gem²a</text>
+<text x="34" y="103" fill="#112F46" font-size="35" font-weight="700" text-anchor="start">Two queries read the same keys and values</text>
+<path d="M35 126 H1165" stroke="#C9D5D5" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="34" y="291" width="165" height="99" rx="14" fill="#112F46" stroke="none" stroke-width="1.6"/>
+<text x="116.5" y="331" fill="#FFFFFF" font-size="22" font-weight="700" text-anchor="middle">Layer input</text>
+<text x="116.5" y="360" fill="#FFFFFF" font-size="20" font-weight="400" text-anchor="middle">Pass two</text>
+<circle cx="230" cy="341" r="5" fill="#112F46" stroke="none" stroke-width="0"/>
+<path d="M199 341 H230 V238 H274" stroke="#112F46" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path transform="translate(274 238) rotate(0)" fill="#112F46" d="M1 0 L-12 -7 L-12 7 Z"/>
+<rect x="277" y="201" width="198" height="74" rx="14" fill="#FFE7D2" stroke="#AB420D" stroke-width="1.6"/>
+<text x="376" y="246" fill="#AB420D" font-size="22" font-weight="700" text-anchor="middle">Q, K, V readers</text>
+<text x="376" y="161" fill="#006E64" font-size="20" font-weight="700" text-anchor="middle">First-pass messages</text>
+<path d="M376 172 V198" stroke="#006E64" stroke-width="2.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path transform="translate(376 198) rotate(90)" fill="#006E64" d="M1 0 L-12 -7 L-12 7 Z"/>
+<path d="M475 238 H540" stroke="#AB420D" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path transform="translate(540 238) rotate(0)" fill="#AB420D" d="M1 0 L-12 -7 L-12 7 Z"/>
+<path d="M375 275 V351 H540" stroke="#AB420D" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path transform="translate(540 351) rotate(0)" fill="#AB420D" d="M1 0 L-12 -7 L-12 7 Z"/>
+<rect x="543" y="196" width="193" height="84" rx="14" fill="#FFE7D2" stroke="#AB420D" stroke-width="1.6"/>
+<text x="639" y="231" fill="#AB420D" font-size="23" font-weight="700" text-anchor="middle">Message Q</text>
+<text x="639" y="260" fill="#AB420D" font-size="19" font-weight="400" text-anchor="middle">Pass-two weights</text>
+<rect x="543" y="320" width="193" height="62" rx="14" fill="#E7EDF2" stroke="#112F46" stroke-width="1.6"/>
+<text x="639" y="359" fill="#112F46" font-size="21" font-weight="700" text-anchor="middle">Pass-two K, V</text>
+<rect x="543" y="423" width="193" height="84" rx="14" fill="#E0F3EE" stroke="#006E64" stroke-width="1.6"/>
+<text x="639" y="457" fill="#006E64" font-size="23" font-weight="700" text-anchor="middle">Reference Q</text>
+<text x="639" y="486" fill="#006E64" font-size="19" font-weight="400" text-anchor="middle">Pass-one weights</text>
+<path d="M230 341 V465 H540" stroke="#006E64" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path transform="translate(540 465) rotate(0)" fill="#006E64" d="M1 0 L-12 -7 L-12 7 Z"/>
+<text x="383" y="450" fill="#006E64" font-size="21" font-weight="700" text-anchor="middle">Before the readers</text>
+<path d="M736 238 H804" stroke="#AB420D" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path transform="translate(804 238) rotate(0)" fill="#AB420D" d="M1 0 L-12 -7 L-12 7 Z"/>
+<rect x="807" y="196" width="157" height="84" rx="15" fill="#FFE7D2" stroke="#AB420D" stroke-width="1.6"/>
+<text x="885.5" y="231" fill="#AB420D" font-size="22" font-weight="700" text-anchor="middle">Message</text>
+<text x="885.5" y="260" fill="#AB420D" font-size="20" font-weight="400" text-anchor="middle">attention</text>
+<path d="M736 465 H804" stroke="#006E64" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path transform="translate(804 465) rotate(0)" fill="#006E64" d="M1 0 L-12 -7 L-12 7 Z"/>
+<rect x="807" y="423" width="157" height="84" rx="15" fill="#E0F3EE" stroke="#006E64" stroke-width="1.6"/>
+<text x="885.5" y="458" fill="#006E64" font-size="22" font-weight="700" text-anchor="middle">Reference</text>
+<text x="885.5" y="487" fill="#006E64" font-size="20" font-weight="400" text-anchor="middle">attention</text>
+<path d="M736 351 H885" stroke="#112F46" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="885" cy="351" r="5" fill="#112F46" stroke="none" stroke-width="0"/>
+<path d="M885 351 V283" stroke="#112F46" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path transform="translate(885 283) rotate(-90)" fill="#112F46" d="M1 0 L-12 -7 L-12 7 Z"/>
+<path d="M885 351 V420" stroke="#112F46" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path transform="translate(885 420) rotate(90)" fill="#112F46" d="M1 0 L-12 -7 L-12 7 Z"/>
+<path d="M964 238 H1084 V311" stroke="#AB420D" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path transform="translate(1084 311) rotate(90)" fill="#AB420D" d="M1 0 L-12 -7 L-12 7 Z"/>
+<path d="M964 465 H1084 V392" stroke="#006E64" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path transform="translate(1084 392) rotate(-90)" fill="#006E64" d="M1 0 L-12 -7 L-12 7 Z"/>
+<circle cx="1084" cy="351" r="36" fill="#112F46" stroke="none" stroke-width="0"/>
+<text x="1084" y="362" fill="#FFFFFF" font-size="37" font-weight="700" text-anchor="middle">−</text>
+<circle cx="1084" cy="427" r="24" fill="#006E64" stroke="none" stroke-width="0"/>
+<text x="1084" y="435" fill="#FFFFFF" font-size="21" font-weight="700" text-anchor="middle">× λ</text>
+<text x="1084" y="216" fill="#AB420D" font-size="20" font-weight="700" text-anchor="middle">Keep</text>
+<text x="1084" y="501" fill="#006E64" font-size="20" font-weight="700" text-anchor="middle">Gate</text>
+<path d="M1120 351 H1161" stroke="#112F46" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path transform="translate(1161 351) rotate(0)" fill="#112F46" d="M1 0 L-12 -7 L-12 7 Z"/>
+<path d="M35 546 H1165" stroke="#C9D5D5" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="35" y="583" fill="#112F46" font-size="21" font-weight="700" text-anchor="start">Output before projection</text>
+<text x="35" y="612" fill="#506676" font-size="20" font-weight="400" text-anchor="start">The gate λ starts at 0.25.</text>
+<rect x="428" y="565" width="737" height="52" rx="9" fill="#112F46" stroke="none" stroke-width="1.6"/>
+<text x="796" y="599" fill="#FFFFFF" font-size="25" font-weight="700" text-anchor="middle">(Message attention  −  λ × Reference attention)  /  0.75</text>
+</g></svg>

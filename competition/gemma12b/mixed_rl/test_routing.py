@@ -6,11 +6,16 @@ from collections import Counter
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+
 from competition.gemma12b.mixed_rl import oprd100, pool
 from competition.gemma12b.mixed_rl.pool import DOMAINS, actor_rows, draw, group_digest, rollout_seeds, verify_group
 from competition.gemma12b.mixed_rl.rewards import grade_phase
 from competition.gemma12b.mixed_rl.routing import (
+    DORY_ROUTING,
+    DORY_ROUTING_02,
     LEVELS,
+    RANDOM_DEPTH_ROUTING,
     SCREEN_VERSION,
     RouteLabels,
     assign_depths,
@@ -18,6 +23,95 @@ from competition.gemma12b.mixed_rl.routing import (
     quotas,
 )
 from competition.gemma12b.mixed_rl.routing_scores import MODEL, MODEL_REVISION, RoutingScores
+
+
+def test_agent_only_no_swe_draw_rotates_32_groups():
+    domains = pool.AGENT_DOMAINS
+    rows = [{"id": f"{domain}-{i}", "domain": domain} for domain in domains for i in range(11)]
+    levels = RouteLabels.from_levels(rows, {row["id"]: "medium" for row in rows})
+    total = Counter()
+    for step in range(3):
+        manifest = draw(
+            "release", rows, "policy", step, each=8, no_swe=True, difficulty=levels,
+            depth_counts={"1": 12, "2": 20, "3": 0},
+        )
+        groups = manifest["groups"]
+        counts = Counter(group["domain"] for group in groups)
+        assert counts == manifest["domain_counts"]
+        assert sorted(counts.values()) == [10, 11, 11]
+        assert set(counts) == set(domains)
+        assert len({group["id"] for group in groups}) == 32
+        assert Counter(group["loop_num_passes"] for group in groups) == {1: 12, 2: 20}
+        total.update(counts)
+    assert total == dict.fromkeys(domains, 32)
+
+
+def test_random_depth_draw_ignores_labels_and_scores_and_preserves_the_screen_filter():
+    rows = [{"id": f"{domain}-{i}", "domain": domain} for domain in pool.NON_SWE_DOMAINS for i in range(9)]
+    blocked = {f"{domain}-0" for domain in pool.NON_SWE_DOMAINS}
+    scores = {row["id"]: i / len(rows) for i, row in enumerate(rows)}
+
+    def sample(level, raw_scores, *, step=0, seed=42):
+        labels = RouteLabels.from_levels(rows, dict.fromkeys(scores, level))
+        sheet = SimpleNamespace(scores=raw_scores, excluded=blocked, sha256=pool.digest(pool.canonical(raw_scores)))
+        manifest = draw(
+            "release",
+            rows,
+            "policy",
+            step,
+            seed=seed,
+            each=8,
+            no_swe=True,
+            difficulty=labels,
+            routing_scores=sheet,
+            exclude_zero_of_eight=True,
+            depth_counts={"1": 16, "2": 16, "3": 0},
+            random_depth_routing=True,
+        )
+        assert manifest["routing"]["strategy"] == RANDOM_DEPTH_ROUTING
+        assert manifest["routing"]["scores_sha256"] == sheet.sha256
+        for group in manifest["groups"]:
+            assert "q" not in group and "routing_score" not in group
+            verify_group(manifest, group)
+        return {g["id"]: g["loop_num_passes"] for g in manifest["groups"]}
+
+    baseline = sample("easy", scores)
+    assert set(baseline) == scores.keys() - blocked
+    assert Counter(baseline.values()) == {1: 16, 2: 16}
+    assert sample("hard", {key: 1 - value for key, value in scores.items()}) == baseline
+    assert sample("easy", scores, step=1) != baseline
+    assert sample("easy", scores, seed=43) != baseline
+
+
+def test_depth_difficulty_weight_preserves_noise_and_owns_resumed_draw():
+    rows = [{"id": f"{domain}-{i}", "domain": domain} for domain in pool.NON_SWE_DOMAINS for i in range(9)]
+    scores = {row["id"]: i / len(rows) for i, row in enumerate(rows)}
+    options = {
+        "each": 8,
+        "no_swe": True,
+        "difficulty": RouteLabels.from_levels(rows, dict.fromkeys(scores, "medium")),
+        "routing_scores": SimpleNamespace(scores=scores, sha256=pool.digest(pool.canonical(scores))),
+        "depth_counts": {"1": 12, "2": 20, "3": 0},
+    }
+    args = ("release", rows, "policy", 4)
+    default = draw(*args, **options)
+    assert draw(*args, **options, depth_difficulty_weight=0.3) == default
+    experiment = draw(*args, **options, depth_difficulty_weight=0.2)
+    assert default["routing"]["strategy"] == DORY_ROUTING
+    assert experiment["routing"]["strategy"] == DORY_ROUTING_02
+    assert {g["id"] for g in default["groups"]} == {g["id"] for g in experiment["groups"]}
+    ranked = sorted(experiment["groups"], key=lambda group: (group["routing_score"], group["id"]))
+    assert [g["loop_num_passes"] for g in ranked] == [2] * 20 + [1] * 12
+    for group in ranked:
+        fingerprint = pool.digest(pool.canonical([42, 4, group["id"], DORY_ROUTING]))
+        noise = int(fingerprint[:13], 16) / 16**13
+        assert group["routing_score"] == 0.2 * group["q"] + 0.7 * noise
+        verify_group(experiment, group)
+    assert draw(*args, **options, previous_routing=experiment["routing"]) == experiment
+    with pytest.raises(ValueError, match="different depth routing strategy"):
+        draw(*args, **options, previous_routing=experiment["routing"], depth_difficulty_weight=0.3)
+    with pytest.raises(ValueError, match="mixed-depth scored draw"):
+        draw(*args, **options, random_depth_routing=True, depth_difficulty_weight=0.2)
 
 
 def test_score_sheet_uses_native_rewards_and_respects_measured_denominators():
@@ -38,6 +132,9 @@ def test_score_sheet_uses_native_rewards_and_respects_measured_denominators():
 
     rows = [
         {"id": "fractional", "domain": "app", "source": "tasksync", "metadata": measurement([0.2] + [0] * 7)},
+        {"id": "exact", "domain": "app", "source": "tasksync", "metadata": measurement([0.2] * 5 + [0] * 3)},
+        {"id": "above", "domain": "app", "source": "tasksync", "metadata": measurement([0.25] * 8)},
+        {"id": "incomplete", "domain": "app", "source": "tasksync", "metadata": measurement([0.1])},
         {"id": "zero", "domain": "app", "source": "tasksync", "metadata": measurement([0] * 8)},
         {"id": "partial", "domain": "app", "source": "awm", "metadata": measurement([0])},
         {"id": "gym-low", "domain": "software", "source": "swe_gym"},
@@ -53,8 +150,12 @@ def test_score_sheet_uses_native_rewards_and_respects_measured_denominators():
     }
     score_sheet = RoutingScores.from_rows("test-release", rows, labels, gym_measurements=gym)
     assert score_sheet.excluded == {"zero", "gym-low"}
+    assert score_sheet.tasksync_below_one == {"zero", "fractional"}
     assert score_sheet.scores == {
         "fractional": 0.025,
+        "exact": 0.125,
+        "above": 0.25,
+        "incomplete": 0.125,
         "zero": 0,
         "partial": 0.125,
         "gym-low": 0.25,
@@ -62,6 +163,34 @@ def test_score_sheet_uses_native_rewards_and_respects_measured_denominators():
         "gym-four": 0.5,
         "smith": 0.125,
     }
+
+
+def test_support_rescreen_routes_by_valid_grades_and_filters_all_zero():
+    rows = []
+    for uid, successes in (("mixed", 3), ("zero", 0)):
+        rows.append(
+            {
+                "id": uid,
+                "source": "areal-tau2",
+                "domain": "support",
+                "metadata": {
+                    "difficulty_measurement": {
+                        "model": MODEL,
+                        "revision": MODEL_REVISION,
+                        "attempts": 6,
+                        "successes": successes,
+                        "correct_by_seed": {str(seed): seed < 42 + successes for seed in range(42, 48)},
+                        "skipped_by_seed": {"48": "customer_length_limit", "49": "context_window_exceeded"},
+                        "customer_output_tokens": 32_768,
+                        "screen_report": "test-screen",
+                    }
+                },
+            }
+        )
+    labels = RouteLabels.from_levels(rows, {"mixed": "medium", "zero": "hard"})
+    scores = RoutingScores.from_rows("test-release", rows, labels)
+    assert scores.scores == {"mixed": 0.5, "zero": 0.0}
+    assert scores.excluded == {"zero"}
 
 
 def test_replacing_research_keeps_in_progress_draw_on_recorded_release(tmp_path, monkeypatch):

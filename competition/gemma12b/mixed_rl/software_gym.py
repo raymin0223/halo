@@ -23,6 +23,7 @@ from competition.gemma12b.mixed_rl.software_limits import (
     MODIN_PATCH_CPUS_SETUP,
     NATIVE_TEST_SECONDS,
     modin_patch_environment,
+    patch_cpus,
 )
 from competition.gemma12b.mixed_rl.software_reward import FIXTURE, ROOT, control_directory, digest, grading_binding
 
@@ -31,7 +32,40 @@ HREV = "242429c188fcfd06aad13fce9a54d450470bf0ac"
 HARN = ROOT / "private_record/sources/swe_gym_harness" / ("SWE-Bench-Fork-" + HREV)
 CRANE = FIXTURE / "bin/crane"
 REGISTRY = re.compile(r"[a-zA-Z0-9_.-]+__[a-zA-Z0-9_.-]+-\d+")
+PANDAS_EDITABLE_INSTALL = "python -m pip install -ve . --no-build-isolation -Ceditable-verbose=true"
 PANDAS_EDITABLE_CASE = ("pandas-dev__pandas-55933", "b2b27afc8a04b071661929d6247777ab8cd1bb84")
+PANDAS_MESON_CASES = {
+    "pandas-dev__pandas-50056": "80b3feea900e97c8184761c8835cd79fd8bdd465",
+    "pandas-dev__pandas-52620": "811610d1ab5c881a72aa907cdde21fa5e42d515f",
+    "pandas-dev__pandas-53161": "3827cafb2390824a05bc81d1bcc045c67e27606d",
+    "pandas-dev__pandas-53189": "45eb702c2a38216231ba7c02214e7659aa0eb5ef",
+    "pandas-dev__pandas-53220": "b033ca94e7ae6e1320c9d65a8163bd0a6049f40a",
+    "pandas-dev__pandas-53223": "3cfd8685ee7fddba819932c92884427ee9a78866",
+    "pandas-dev__pandas-54372": "e287acc1b80d032a7ee8b0bd195ff34678034b73",
+    "pandas-dev__pandas-54997": "8664572fe63dbcb865588d9d564b49a572c3351e",
+    "pandas-dev__pandas-55580": "00f10db680c6cf836fad80dda33849081e540230",
+    "pandas-dev__pandas-55586": "6f950c1c36eecce7aad3527b20da25943ebb028d",
+    "pandas-dev__pandas-55696": "c36e302c7b30bc7945119a77f255d0302307847e",
+    "pandas-dev__pandas-55761": "192a4e3e5964dcf991db5225bfc4a468e6ea90ed",
+    "pandas-dev__pandas-56149": "a869a73869ba8cc62830fedbfbac138559880602",
+    "pandas-dev__pandas-56352": "f2b37958ebe4b1d5775395ae331051a526aa3012",
+    "pandas-dev__pandas-56688": "d711b1d2ff9ee2c3faf0e118535d3d6218886a9d",
+    "pandas-dev__pandas-56772": "99db9aff1441383e9832ad4ce20e37a1ea3f13c7",
+    "pandas-dev__pandas-57439": "b2b1aae329e7fa3913c082aa32cf466ce58a41e2",
+    "pandas-dev__pandas-57485": "ab8541ce51b70a8be728e8a15d78f7a5f82b62de",
+    "pandas-dev__pandas-57553": "cfe191db8b5e556a5e5995e7aa1305534122f972",
+    "pandas-dev__pandas-58084": "41f3c2ecfa19ae7cd3b9eb374773569cefb78b1d",
+    "pandas-dev__pandas-58148": "f4232e7cdefcc33afe184891f833aec9c3c9bac2",
+    "pandas-dev__pandas-58254": "cf0014ad9f7bfccac3cfb87cb66556825dba0bea",
+    "pandas-dev__pandas-58301": "a99fb7d054ee0831f1c00d8bea1b54e383185802",
+    "pandas-dev__pandas-58335": "e9b0a3c914088ce1f89cde16c61f61807ccc6730",
+    "pandas-dev__pandas-58724": "986074b4901511a4e87a99854fc62f8c24bdbb71",
+}
+PANDAS_CYTHON_CASES = {
+    ("pandas-dev__pandas-53672", "f8ece0e7bddd6d03505ec4ac3a4c786523b60fed"),
+    ("pandas-dev__pandas-53681", "af83376640ec7d86cb3166d0e01052dc6648bfdf"),
+}
+PANDAS_CYTHON_SETUP = "stock-meson-safe-python-path-v1"
 PYDANTIC_OFFLINE_CASE = ("pydantic__pydantic-4911", "f55515820a407c5d31c45a7b0307925eecf21f34")
 MONAI_GRID_SAMPLE_CASE = ("Project-MONAI__MONAI-7000", "5a644e4edcc37e5c963e52fda6fab4c85b3ff02e")
 MONAI_RAND_AFFINE_CASE = ("Project-MONAI__MONAI-6774", "e2fa53b614f1257df6034f6a2e5de288e8d85ba8")
@@ -82,6 +116,18 @@ TYPED_LOCAL_FAILURES = {
     ("pandas-dev__pandas-47794", "6db95e79297a4dcefff53ca151324949b0c956c3"): (
         "OutOfBoundsDatetime",
         "pandas._libs.tslibs.np_datetime.OutOfBoundsDatetime",
+    ),
+    ("pandas-dev__pandas-48178", "ae47909f030f1ff900888a64b8d12d81a763e14d"): (
+        "InvalidIndexError",
+        "pandas.errors.InvalidIndexError",
+    ),
+    ("pandas-dev__pandas-53672", "f8ece0e7bddd6d03505ec4ac3a4c786523b60fed"): (
+        "OverflowError",
+        "builtins.OverflowError",
+    ),
+    ("pydantic__pydantic-9287", "77b0e1ccd775c101be28b5dfa56bc36f1eed7eca"): (
+        "PydanticUserError",
+        "pydantic.errors.PydanticUserError",
     ),
 }
 RUNTIME_FAILURE_WITNESSES = {
@@ -202,6 +248,10 @@ def source(iid):
     case = (iid, pin["base_commit"])
     if case == PANDAS_EDITABLE_CASE:
         pin["runtime_setup"] = "stock-meson-editable-extensions-v1"
+    elif PANDAS_MESON_CASES.get(iid) == pin["base_commit"]:
+        pin["runtime_setup"] = "stock-meson-editable-extensions-v2"
+    elif case in PANDAS_CYTHON_CASES:
+        pin["runtime_setup"] = PANDAS_CYTHON_SETUP
     elif case == PYDANTIC_OFFLINE_CASE:
         pin["runtime_setup"] = "stock-pydantic-test-dependencies-v1"
     elif case in (MONAI_GRID_SAMPLE_CASE, MONAI_RAND_AFFINE_CASE):
@@ -223,6 +273,9 @@ def container_environment(image_env, pin, *, offline):
         environment["ATEN_CPU_CAPABILITY"] = "default"
     if pin.get("runtime_setup") == MODIN_PATCH_CPUS_SETUP:
         environment.update(modin_patch_environment(image_env))
+    if pin.get("runtime_setup") == PANDAS_CYTHON_SETUP:
+        # Meson runs Python inside pandas/, where an empty path entry can shadow the stdlib io module.
+        environment["PYTHONPATH"] = ":".join(part for part in environment["PYTHONPATH"].split(":") if part)
     return environment
 
 
@@ -300,9 +353,11 @@ def observed_monai_ngc_wrong_path(text):
 
 def reuse_pandas_extensions(commands, row, model_patch):
     """Use the image's native extensions for Python-only edits to its exact pandas checkout."""
-    install = "python -m pip install -ve . --no-build-isolation -Ceditable-verbose=true"
     if row["repo"].lower() != "pandas-dev/pandas" or not re.fullmatch(r"[0-9a-f]{40}", row["base_commit"]):
         return commands
+    bound_meson = PANDAS_MESON_CASES.get(row.get("instance_id")) == row["base_commit"]
+    python_packages = rb"core|tests|io|plotting" if bound_meson else rb"core|tests"
+    python_edits = rb"pandas/(" + python_packages + rb")/[-./\w]+\.py|doc/[-./\w]+\.rst"
     if model_patch:
         if re.search(rb"(?m)^(rename|copy) (from|to) ", model_patch):
             return commands
@@ -321,14 +376,11 @@ def reuse_pandas_extensions(commands, row, model_patch):
             return commands
         for record in records:
             match = re.fullmatch(rb"[0-9]+\t[0-9]+\t([^\t]+)", record)
-            if not match or not (
-                match[1] in new_scripts
-                or re.fullmatch(rb"pandas/(core|tests)/[-./\w]+\.py|doc/[-./\w]+\.rst", match[1])
-            ):
+            if not match or not (match[1] in new_scripts or re.fullmatch(python_edits, match[1])):
                 return commands
     # The pinned Meson image stores its own editable extensions in the checkout's build tree.
     extension_check = 'assert extension == root / "_libs"'
-    if (row.get("instance_id"), row["base_commit"]) == PANDAS_EDITABLE_CASE:
+    if bound_meson or (row.get("instance_id"), row["base_commit"]) == PANDAS_EDITABLE_CASE:
         extension_check += (
             ' or (extension.is_relative_to(root.parent / "build") and extension.parts[-2:] == ("pandas", "_libs"))'
         )
@@ -339,6 +391,7 @@ def reuse_pandas_extensions(commands, row, model_patch):
         'extension=Path(ext.__file__).resolve().parent; '
         f"{extension_check}, extension'"
     )
+    install = PANDAS_EDITABLE_INSTALL
     return [s.replace(install, f"{{ {probe} || {{ {install}; }}; }}") for s in commands]
 
 
@@ -566,7 +619,14 @@ def run(iid, model_patch, dest, calibrating=False):
         row["test_patch"],
     )
     patch_data = model_patch.read_bytes()
-    commands = reuse_pandas_extensions(commands, row, patch_data)
+    if pin.get("runtime_setup") == PANDAS_CYTHON_SETUP:
+        install = PANDAS_EDITABLE_INSTALL
+        stock = f"python -m pip install 'numpy<2'; {install}; pip uninstall pytest-qt -y;"
+        if commands.count(stock) != 1:
+            raise ValueError("Unexpected native pandas Cython build command")
+        commands[commands.index(stock)] = stock.replace(install, f"{install} -Ccompile-args=-j{patch_cpus()}", 1)
+    else:
+        commands = reuse_pandas_extensions(commands, row, patch_data)
     commands = use_preinstalled_pydantic(commands, row)
     commands = use_historical_monai_torch(commands, row)
     spec = TestSpec(
@@ -606,9 +666,18 @@ def run(iid, model_patch, dest, calibrating=False):
 
     def run_test(container, command, timeout):
         nonlocal timed_out
-        result = original_test(container, command, timeout)
-        timed_out = result[1] is True
-        return result
+        output, expired, elapsed = original_test(container, command, timeout)
+        timed_out = expired is True
+        if (
+            calibrating
+            and not timed_out
+            and pin.get("runtime_setup") == PANDAS_CYTHON_SETUP
+            and "metadata-generation-failed" in output
+        ):
+            detail = container.exec_run(["tail", "-n", "120", "/testbed/build/cp310/meson-logs/meson-log.txt"])
+            if detail.exit_code == 0:
+                output += "\nMeson build log\n" + detail.output.decode(errors="replace")
+        return output, expired, elapsed
 
     def cleanup(client, container, *args, **kwargs):
         try:

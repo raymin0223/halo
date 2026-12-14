@@ -13,47 +13,15 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from answer_scoring import correct
+from answer_scoring import final_text as final_text
+from answer_scoring import mmlu_pro_answer as mmlu_pro_answer
 from fetch import SOURCES, directory
 from panel import OUT, SEED, digest, lines, read_lines
 
 BUDGET = dict.fromkeys(("aime", "mmlu", "screenspot"), 32_768)
 AGENT_TASK_COUNTS = {"swe": 48, "support": 48, "research": 64, "app": 48}
 AGENT_PRIMARY_METRICS = {"swe": "resolved_rate", "support": "macro_success_at_1", "research": "accuracy", "app": "tgc"}
-
-
-def final_text(decoded):
-    if "<|channel>thought" in decoded and "<channel|>" not in decoded:
-        return ""
-    return re.split(r"<turn\|>|<eos>", decoded.rsplit("<channel|>", 1)[-1], maxsplit=1)[0].strip()
-
-
-def mmlu_pro_answer(output):
-    final = final_text(output)
-    for pattern in (r"(?i:\banswer is)\s*\(?([A-J])\b", r"(?i:\banswer:)\s*\(?([A-J])\b"):
-        match = re.search(pattern, final)
-        if match:
-            return match.group(1)
-    letters = re.findall(r"\b[A-J]\b", final)
-    return letters[-1] if letters else None
-
-
-def correct(source, output, reference, mmlu_pro_extraction=False):
-    if source == "mmlu" and mmlu_pro_extraction:
-        return mmlu_pro_answer(output) == reference
-    final = final_text(output).splitlines()
-    if not final:
-        return False
-    answer = re.sub(r"^Answer:\s*", "", final[-1].strip(), flags=re.I).strip()
-    if source == "aime":
-        return bool(re.fullmatch(r"[0-9]{1,3}", answer) and int(answer) == reference)
-    if source == "mmlu":
-        return bool(re.fullmatch(r"[A-J]", answer.upper()) and answer.upper() == reference)
-    match = re.fullmatch(r"\(\s*(\d{1,4})\s*,\s*(\d{1,4})\s*\)", answer)
-    if not match:
-        return False
-    x, y = map(int, match.groups())
-    left, top, right, bottom = reference
-    return left <= x <= right and top <= y <= bottom
 
 
 def make_input(row, processor):
@@ -146,7 +114,9 @@ def run_locked(args, out):
         "attention": "sdpa",
         "dtype": "bfloat16",
         "gpu": torch.cuda.get_device_name(0),
-        "evaluator": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        "evaluator": hashlib.sha256(
+            Path(__file__).read_bytes() + Path(__file__).with_name("answer_scoring.py").read_bytes()
+        ).hexdigest(),
     }
     protocol["references"] = hashlib.sha256((OUT / "references.jsonl").read_bytes()).hexdigest()
     if protocol["include_nll"]:
@@ -236,7 +206,13 @@ def compare(before, after):
     for r in rows:
         key, source = r["id"], r["source"]
         x, y = [
-            correct(source, run["predictions"][key], refs[key], a["protocol"].get("mmlu_pro_extraction", False))
+            correct(
+                source,
+                run["predictions"][key],
+                refs[key],
+                a["protocol"].get("mmlu_pro_extraction", False),
+                finish_reason="length" if run.get("token_usage", {}).get(key, {}).get("hit_output_limit") else "stop",
+            )
             for run in (a, b)
         ]
         tally = totals.setdefault(source, Counter(n=0, before=0, after=0, gained=0, lost=0))

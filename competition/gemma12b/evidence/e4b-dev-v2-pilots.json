@@ -1,0 +1,103 @@
+{
+  "scope": "Exploratory Dev v2.0 comparison of non-looped E4B IT models, one attempt per task. Stock and GRPO used the earlier support prompt. OPD used v5. Hardware and training histories also differ. These are not submission scores.",
+  "seed": 42,
+  "metric": "pass@1",
+  "panel_sha256": "a9819301bafda333b7ef8967dde505718a54e527d1b24ee01cae992881d0bd63",
+  "sampling": {
+    "thinking": true,
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 64,
+    "max_new_tokens": 32768
+  },
+  "ordered_task_ids_sha256": {
+    "support": "f2917c0c4095f732ef00dfeba613572fddd51f7c5421ef9b5e0741a3e9fb53af",
+    "research": "0f734b0d60e269109a70823cecc5c6b97d02ad69e56dbcee56c1d3b19aa960f0",
+    "app": "584c91f5b74f279e2ddca9846fda920fe95106a1cb7010726c353c6898982ee2",
+    "aime": "3338ded54bd7b073d483d8dc49fdba90a47c76cfff46b15ec989f432b1633682",
+    "mmlu": "d46c874bf7f5b92e5dcb521cd86d1d14548d84e4bd8a2790c33290a26c4598c0"
+  },
+  "arms": {
+    "stock": {
+      "plan_sha256": "be9b0b66e87becf63629e7f00c690e48b656fc3b6d4125daa4b1ce2da0948444",
+      "summary_sha256": "466dc8a9038b0afbc7703b982b69ff3d9ecc96fbb818e1a398a37e1c630ef065",
+      "weights_sha256": "93bc1cfd4d0b203aaa461ec033a2dfd31d2c44765d1598f51f9eca2e8d697e86",
+      "scores": {
+        "support": {
+          "correct": 28,
+          "tasks": 55
+        },
+        "research": {
+          "correct": 15,
+          "tasks": 101
+        },
+        "app": {
+          "correct": 6,
+          "tasks": 58
+        },
+        "aime": {
+          "correct": 16,
+          "tasks": 30
+        },
+        "mmlu": {
+          "correct": 77,
+          "tasks": 120
+        }
+      }
+    },
+    "grpo_20": {
+      "plan_sha256": "6656e94aef65c235452f5e11501c1a10c7a72629be0173ed2f20825d0df639cd",
+      "summary_sha256": "0bbf9e525afbacffec08c81e29bcbca00717dc44e39c3e95136217cd5efd7b04",
+      "weights_sha256": "4acbe2800ebbf38c5b0b88c9614d052d8aa3e0c0f888c76b174982da6748b9bd",
+      "scores": {
+        "support": {
+          "correct": 30,
+          "tasks": 55
+        },
+        "research": {
+          "correct": 15,
+          "tasks": 101
+        },
+        "app": {
+          "correct": 7,
+          "tasks": 58
+        },
+        "aime": {
+          "correct": 15,
+          "tasks": 30
+        },
+        "mmlu": {
+          "correct": 76,
+          "tasks": 120
+        }
+      }
+    },
+    "opd_20": {
+      "plan_sha256": "d5f6e505a40fa0f80d23d45399f82bbcfd7cf5e3adb5baac1d2a2484e58634da",
+      "summary_sha256": "68903b8ad23f1371c7438c846f16fcaf95ea1d7667d966ba7aebfd0e10b1664f",
+      "weights_sha256": "88fbc0ffe1b7ef5b7e220a30c3ce597f99dbed49297cf732f9bf4317e39eda8b",
+      "scores": {
+        "support": {
+          "correct": 38,
+          "tasks": 55
+        },
+        "research": {
+          "correct": 29,
+          "tasks": 101
+        },
+        "app": {
+          "correct": 16,
+          "tasks": 58
+        },
+        "aime": {
+          "correct": 10,
+          "tasks": 30
+        },
+        "mmlu": {
+          "correct": 80,
+          "tasks": 120
+        }
+      }
+    }
+  }
+}

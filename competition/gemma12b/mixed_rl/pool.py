@@ -17,7 +17,8 @@ ROOT = Path(__file__).resolve().parents[3]
 BASE = ROOT / "private_record/phase1/mixed-rl"
 DOMAINS = ("software", "support", "research", "app")
 MATH_SCIENCE_DOMAIN = "math_science"
-NON_SWE_DOMAINS = (*DOMAINS[1:], MATH_SCIENCE_DOMAIN)
+AGENT_DOMAINS = DOMAINS[1:]
+NON_SWE_DOMAINS = (*AGENT_DOMAINS, MATH_SCIENCE_DOMAIN)
 
 
 def digest(data):
@@ -507,27 +508,44 @@ def catalog(key=None):
 
 
 def group_digest(manifest, group):
+    from competition.gemma12b.mixed_rl.routing import FIXED_DEPTH_ROUTING, RANDOM_DEPTH_ROUTING
+
     identity = [
         manifest[k] for k in ("release", "policy", "step", "seed", "each", "generations", "verified_only", "routing")
     ]
     if "domain_counts" in manifest:
         identity.append(manifest["domain_counts"])
     fields = [identity, group["id"], group["domain"], group["difficulty"], group["loop_num_passes"]]
-    if "scores_sha256" in manifest["routing"]:
+    if "scores_sha256" in manifest["routing"] and manifest["routing"].get("strategy") not in (
+        FIXED_DEPTH_ROUTING,
+        RANDOM_DEPTH_ROUTING,
+    ):
         fields.extend((group["q"], group["routing_score"]))
     return digest(canonical(fields))
 
 
 def verify_group(manifest, group):
     """Reject edited routing fields or rollout seeds before admitting receipts."""
-    from competition.gemma12b.mixed_rl.routing import LEGACY_VERSION, LEVELS, SCREEN_VERSION, VERSION
+    from competition.gemma12b.mixed_rl.routing import (
+        FIXED_DEPTH_ROUTING,
+        LEGACY_VERSION,
+        LEVELS,
+        SCREEN_VERSION,
+        VERSION,
+        fixed_depth,
+    )
 
     depth = group.get("loop_num_passes")
+    routing = manifest["routing"]
     if (
         type(depth) is not int
         or depth not in (1, 2, 3)
         or group.get("difficulty") not in LEVELS
-        or manifest["routing"]["version"] not in (VERSION, LEGACY_VERSION, SCREEN_VERSION)
+        or routing["version"] not in (VERSION, LEGACY_VERSION, SCREEN_VERSION)
+        or (
+            routing.get("strategy") == FIXED_DEPTH_ROUTING
+            and depth != fixed_depth(routing.get("depth_counts"))
+        )
         or (manifest.get("phase") == "screen" and depth != 1)
         or (manifest.get("phase") == "reroll" and depth == 1)
         or group_digest(manifest, group) != group["group"]
@@ -559,6 +577,18 @@ def sample_swe_epoch(rng, members, count, state):
     return selected, {"number": number, "used_ids": sorted(used)}
 
 
+def no_swe_domains(available):
+    return AGENT_DOMAINS if set(available) == set(AGENT_DOMAINS) else NON_SWE_DOMAINS
+
+
+def domain_quotas(domains, groups_per_round, step):
+    base, extras = divmod(groups_per_round, len(domains))
+    quotas = dict.fromkeys(domains, base)
+    for offset in range(extras):
+        quotas[domains[(step * extras + offset) % len(domains)]] += 1
+    return quotas
+
+
 def draw(
     key,
     rows,
@@ -573,16 +603,25 @@ def draw(
     previous_routing=None,
     routing_scores=None,
     exclude_zero_of_eight=False,
+    tasksync_min_one_from_round=None,
     swe_epoch=None,
     no_swe=False,
+    depth_counts=None,
+    random_depth_routing=False,
+    depth_difficulty_weight=None,
 ):
-    """Draw equal domain quotas and assign depth before generation."""
+    """Draw balanced domain quotas and assign depth before generation."""
     from competition.gemma12b.mixed_rl.routing import (
+        DEPTH_DIFFICULTY_ROUTING,
         DORY_ROUTING,
+        DORY_ROUTING_02,
+        FIXED_DEPTH_ROUTING,
+        RANDOM_DEPTH_ROUTING,
         VERSION,
         RouteLabels,
         assign_depths,
         e4b_depth_counts,
+        fixed_depth,
     )
 
     if not policy.strip() or step < 0 or each <= 0 or generations <= 0:
@@ -590,7 +629,15 @@ def draw(
     if exclude_zero_of_eight and routing_scores is None:
         raise ValueError("Excluding low recorded scores requires an E4B routing score snapshot")
     if no_swe and (verified_only or swe_epoch is not None or each != 8):
-        raise ValueError("The no-SWE draw requires eight problems per domain and no SWE options")
+        raise ValueError("The no-SWE draw requires 32 problems and no SWE options")
+    previous_strategy = (previous_routing or {}).get("strategy")
+    scored_strategy = previous_strategy if previous_strategy in DEPTH_DIFFICULTY_ROUTING.values() else DORY_ROUTING
+    if depth_difficulty_weight is not None:
+        if type(depth_difficulty_weight) not in (int, float) or depth_difficulty_weight not in DEPTH_DIFFICULTY_ROUTING:
+            raise ValueError("The depth difficulty weight must be 0.2 or 0.3")
+        scored_strategy = DEPTH_DIFFICULTY_ROUTING[depth_difficulty_weight]
+        if previous_routing is not None and previous_strategy != scored_strategy:
+            raise ValueError("Cannot resume with a different depth routing strategy")
     if verified_only:
         from competition.gemma12b.mixed_rl.software_reward import is_ready
     if difficulty is None:
@@ -606,28 +653,46 @@ def draw(
         "phase": "rollout",
         "routing": {"version": VERSION, "labels_sha256": difficulty.sha256},
     }
-    quotas = dict.fromkeys(NON_SWE_DOMAINS if no_swe else DOMAINS, each)
+    quotas = dict.fromkeys(DOMAINS, each)
     if no_swe or any(row["domain"] == MATH_SCIENCE_DOMAIN for row in rows):
         if each not in (4, 8):
-            raise ValueError("The five-domain draw requires 16 or 32 groups")
-        domains = NON_SWE_DOMAINS if no_swe else (*DOMAINS, MATH_SCIENCE_DOMAIN)
+            raise ValueError("The balanced draw requires 16 or 32 groups")
+        domains = no_swe_domains(row["domain"] for row in rows) if no_swe else (*DOMAINS, MATH_SCIENCE_DOMAIN)
         groups_per_round = each * len(DOMAINS)
-        base, extras = divmod(groups_per_round, len(domains))
-        quotas = dict.fromkeys(domains, base)
-        for offset in range(extras):
-            quotas[domains[(step * extras + offset) % len(domains)]] += 1
+        quotas = domain_quotas(domains, groups_per_round, step)
         manifest["domain_counts"] = quotas
-        if previous_routing is None:
+        if previous_routing is None and depth_counts is None:
             manifest["routing"]["depth_counts"] = e4b_depth_counts(groups_per_round)
-    if previous_routing is not None and "depth_counts" in previous_routing:
+    if depth_counts is not None:
+        manifest["routing"]["depth_counts"] = depth_counts
+    elif previous_routing is not None and "depth_counts" in previous_routing:
         manifest["routing"]["depth_counts"] = previous_routing["depth_counts"]
+    random_depth_routing = random_depth_routing or previous_strategy == RANDOM_DEPTH_ROUTING
+    recorded_counts = manifest["routing"].get("depth_counts")
+    if (depth_difficulty_weight is not None or scored_strategy == DORY_ROUTING_02) and (
+        routing_scores is None or random_depth_routing or fixed_depth(recorded_counts) is not None
+    ):
+        raise ValueError("A depth difficulty weight requires frozen routing scores and a mixed-depth scored draw")
     excluded = frozenset()
     if routing_scores is not None:
         manifest["routing"].update(
-            strategy=DORY_ROUTING, scores_sha256=routing_scores.sha256, exclude_zero_of_eight=exclude_zero_of_eight
+            strategy=scored_strategy, scores_sha256=routing_scores.sha256, exclude_zero_of_eight=exclude_zero_of_eight
         )
         if exclude_zero_of_eight:
             excluded = routing_scores.excluded
+            if tasksync_min_one_from_round and step + 1 >= tasksync_min_one_from_round:
+                excluded = excluded | routing_scores.tasksync_below_one
+                # Record the sampling policy outside routing to preserve unrelated rollout seeds.
+                manifest["tasksync_min_one_from_round"] = tasksync_min_one_from_round
+    if random_depth_routing:
+        manifest["routing"]["strategy"] = RANDOM_DEPTH_ROUTING
+    elif fixed_depth(recorded_counts) is not None and (
+        (previous_routing is None and depth_counts is not None)
+        or previous_strategy == FIXED_DEPTH_ROUTING
+    ):
+        manifest["routing"]["strategy"] = FIXED_DEPTH_ROUTING
+    if previous_strategy is not None and previous_strategy != manifest["routing"].get("strategy"):
+        raise ValueError("Cannot resume with a different depth routing strategy")
     groups = []
     for domain, count in quotas.items():
         members = sorted(

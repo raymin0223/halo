@@ -1,5 +1,13 @@
 # AgentHop research evaluation
 
+## Section lookup
+
+`agents/research.py run`, `oprd_quick_eval.py` and [Dev v3.0 evaluation](../reproduce/EVALUATION.md) default to `--research-section-mode label`. The adapter tries the original lookup first. If it fails, a complete label such as `(A) Introduction` also works when the alias and exact title identify the same section of the requested paper. Trajectories retain the model's original arguments. The prompt, tool costs, budgets and answer grading stay the same.
+
+Use `--research-section-mode strict` to reproduce the upstream lookup. Keep separate output directories and identify the mode when reporting results. The adapter records `section_mode` in the protocol and scores. Modified runs write `label-report.json`. Strict runs write `official-report.json`. The historical 64-question comparisons in `agent_eval.py`, `run_selected_evals.py` and `oprd_mean_eval.py` retain strict lookup.
+
+## Original 64-question study
+
 The development panel contains 32 single-target and 32 multi-target questions. Another 32 of each are reserved for the final comparison. The selection ranks source IDs deterministically with seed 42 and reserves the seed, gold-target, and bridge paper identifiers of each accepted question. The panels share zero such papers. Both use the authors' published corpus and citation graph.
 
 The adapter calls the pinned upstream `run_sample` and `build_evaluation` functions. The agent receives the original direct prompt, its starting paper, question, choices, and seven tool schemas. It can navigate references, search and read paper sections, deliberate, and submit one A/B/C/D answer. The primary metric is correct submissions divided by all 64 questions. A budget or turn timeout counts as incorrect. The report also includes the share that called `submit_answer`, generated tokens, and the authors' retrieval and tool-use breakdown. An endpoint failure interrupts the run for repair and resumption. [Official harness and resource caps](https://github.com/JohnnyNLP/agenthop/tree/419407e1b06f95f6baa0a6d2c12da43fc53045c2#resource-caps) · [Pinned data](https://huggingface.co/datasets/nlpai-lab/agenthop/tree/24e7076425ead02de2f858d8963846dc981ef9e3)
@@ -30,6 +38,7 @@ Setup checks the SHA-256 of each harness module and the dataset, including the r
 
 ```bash
 "$ENV/bin/python" competition/gemma12b/agents/research.py run \
+    --research-section-mode strict \
     --model "$MODEL" --workers 16 --base-url http://127.0.0.1:18760/v1 \
     --output private_record/phase1/runs/base-agents/research
 ```

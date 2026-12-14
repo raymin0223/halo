@@ -1,4 +1,6 @@
-# Looped Gemma 4 12B IT
+# Looped Gemma 4
+
+The [E4B section](#gemma-4-e4b-it) covers the agent experiments, including [v5](#inkling-architecture-v50) and [v6](#inkling-architecture-v60). The first section describes the earlier 12B checkpoint.
 
 ## Inkling-style checkpoint
 
@@ -61,23 +63,7 @@ BF16 cached decoding and full recomputation use different kernel shapes. After t
 
 A separate 1,371-token prompt crossed the 1,024-token sliding window. At the two-token decode boundary, each sliding cache held 1,023 keys and each global cache held 1,373. All three depths still matched stock prefill and cached decode logits exactly.
 
-## Dory-style Gemma and backward depth
-
-The Dory variant keeps Gemma's tokenizer, multimodal frontend and 12–24–12 split. New Dory checkpoints set `loop_boundary="l2"`. For every token, let `x` be the native output of layer 12 and `F` the shared layers 13–36. Initialize `h=x`. Each pass, including the first, computes:
-
-```text
-u = unit(x + h)
-h = unit(F(u))
-```
-
-The final 12 layers receive the unit-normalized state. The boundary sum and L2 normalization use FP32, epsilon 1e-12 and a cast back to Gemma's activation dtype. This reproduces the loop-boundary formula from NVIDIA Dory; the backbone still uses Gemma weights and its internal norms. The anchor retains Gemma's native magnitude, which can affect the relative contributions of the anchor and the unit-length feedback on later passes. The first pass changes stock logits. Historical Dory checkpoints without the boundary setting use the older anchor-scaled rule. [Dory §3.2](https://arxiv.org/html/2611.03998v1#S3.SS2)
-
-```bash
-python competition/gemma12b/looped/convert.py --variant dory
-python competition/gemma12b/looped/verify.py \
-    private_record/models/gemma-4-12B-it private_record/models/dory-gemma-4-12B-it \
-    --output private_record/dory-parity.json
-```
+## Backward depth
 
 Use `loop_num_passes=k` for the selected group's forward depth. `loop_backprop_passes=0` tracks every pass; positive values track that many final shared-core invocations, up to `k`. Input and output blocks remain trainable. The settings can be passed per call, or persisted through `set_loop_passes(k)` and `set_loop_backprop_passes(n)`. Reuse a cache only with its original forward depth.
 
@@ -88,17 +74,13 @@ output = model(**batch, loop_num_passes=k, use_cache=False)
 # The GRPO or distillation objective consumes this depth's logits.
 ```
 
-Inkling defaults to full backpropagation so the final loss can teach earlier passes what to write once the readers' gains open. The last-two option preserves the pass-2-to-pass-3 message gradient in a three-pass forward. With last-pass-only, the last reader still learns to use the preceding messages and its parameters are shared, but the loss has no derivative through the earlier invocation that produced them. At the zero-gain initialization even full backpropagation cannot carry a nonzero gradient along a closed message path. Dory defaults to last-pass-only; injecting the live prefix anchor into the final pass preserves a direct gradient to the first 12 layers. NVIDIA describes depth-one truncation in pretraining and SFT. [Dory §§3.3 and 4.1](https://arxiv.org/html/2611.03998v1#S3.SS3)
+Inkling defaults to full backpropagation so the final loss can teach earlier passes what to write once the readers' gains open. The last-two option preserves the pass-2-to-pass-3 message gradient in a three-pass forward. With last-pass-only, the last reader still learns to use the preceding messages and its parameters are shared, but the loss has no derivative through the earlier invocation that produced them. At the zero-gain initialization even full backpropagation cannot carry a nonzero gradient along a closed message path.
 
 Thinking Machines reports three-pass RL for its variable-loop research checkpoint, after midtraining at depths one through five. The Transformers implementation passes prior-loop states to its message readers with an intact autograd graph. The release does not specify the private RL trainer's backward depth. [Inkling release](https://thinkingmachines.ai/news/inkling-2-mini/) · [Transformers loop forward](https://github.com/huggingface/transformers/blob/main/src/transformers/models/inkling2_loop/modeling_inkling2_loop.py)
 
-On one B200 the current L2-boundary Dory checkpoint produced finite, distinct logits from stock at all three depths in text and image full forwards, cached prefills and cached decoding. One-pass prefill maximum absolute differences were 49.625 for text and 50.625 for the image prompt. Native vLLM also completed a two-token, three-pass BF16 generation on the updated checkpoint. The three-pass backward probe recorded identical forward logits for budgets 1, 2 and full. All three yielded finite, nonzero gradients in the prefix, core and suffix. A separate reference-formula test observes the actual core inputs and suffix input at every depth. Results are in `private_record/phase1/jobs/looped-gemma12b/dory-l2-hf.json`.
-
-The earlier one-pass parity and BF16/FP32 serving comparisons in `dory-hf-parity.json` and `private_record/phase1/jobs/dory-vllm/` used the historical anchor-scaled variant. Multi-depth task scores and rollout-to-trainer log-probability agreement for the L2-boundary variant remain unmeasured.
-
 ## Gemma 4 E4B IT
 
-### Inkling-style checkpoint
+### Inkling architecture v1.0
 
 The E4B conversion uses the 42 physical text layers from [the pinned E4B release](e4b_source.json). Layers 1–12 produce a common anchor. On each pass, layers 13–18 and 19–24 run from that anchor as two consecutive blocks. Each block sums the post-norm attention and FFN residual contributions into one FP32 message. Beginning with pass two, the next pass's readers consume both messages. Layers 25–42 run once on the final state. Selecting one, two or three passes executes 42, 54 or 66 decoder layers.
 
@@ -117,7 +99,57 @@ On a B200, the converted BF16 checkpoint matched the stock full-vocabulary logit
 
 The local BF16 vLLM 0.26.0 server also matched stock E4B at three passes for two text prompts with four greedy decode tokens each. All eight selected token IDs and log probabilities matched. The comparison is recorded in `private_record/phase1/jobs/looped-e4b/vllm-step0.json`.
 
-### Dory-style E4B checkpoint
+### Inkling architecture v2.0
+
+Layers 1–6 form the anchor, layers 7–24 run twice, and layers 25–42 run once. On the first pass, layers 7–15 and 16–24 each sum their residual updates into one message. All 18 core layers have Q, K, V and MLP readers for both messages on the second pass. The suffix reads the final visit's shared K/V from layers 23 and 24. Two passes execute 60 layer visits and use 42 independent KV slots.
+
+Convert the original E4B snapshot with `--inkling-arch-version 2.0` to create `private_record/models/looped-gemma-4-E4B-it-arch-v2`. The checkpoint defaults to two passes and supports a one-pass override. In OPRD, `--student-model e4b-inkling-arch-v2` defaults to assigning every group to two passes. Use `--depth-counts 16 16 0` to train and evaluate at both depths.
+
+### Inkling architecture v3.0
+
+Layers 7–24 share their Q, K, V and output projections, FFNs, and attention/FFN norms. The second visit has its own PLE token lookup, input projection and RMSNorm, and its own PLE gate, output projection and output RMSNorm per layer. Conversion copies the corresponding pretrained slices into 1,243,395,328 independent parameters. The two messages and their readers use the v2.0 layout, with zero gain and forget heads at initialization.
+
+```bash
+private_record/.venv-b200/bin/python competition/gemma12b/looped/convert.py --model e4b --inkling-arch-version 3.0
+```
+
+The output is `private_record/models/looped-gemma-4-E4B-it-arch-v3`. Select it in OPRD with `--student-model e4b-inkling-arch-v3`, and use `--depth-counts 12 20 0` to assign groups to both depths. The vLLM launcher takes the depth as its last argument. The `inkling_pass_specific_ple` checkpoint flag selects this layout and a separate `arch-v3-ple` run directory. Earlier v3.0 checkpoints still use their saved second-pass attention projections.
+
+### Inkling architecture v4.0
+
+v4.0 adds pass-specific Q/K/V/O projections and six RMSNorm scales to the v3.0 PLE architecture. In layers 7–24, the second visit's attention input norm, Q/K head norms, post-attention norm, and pre/post-FFN norms are copied from the first visit and train independently. Both visits use the same FFN projections. The PLE banks and readers initialize as in v3.0.
+
+Convert with `--model e4b --inkling-arch-version 4.0` to create `private_record/models/looped-gemma-4-E4B-it-arch-v4`. Select it in OPRD with `--student-model e4b-inkling-arch-v4`.
+
+### Inkling architecture v5.0
+
+Layers 7–24 share the FFN and PLE across visits. The second visit reads the first visit's messages and has its own Q/K/V/O projections and all six attention and block RMSNorm scales. Its attention weights and RMSNorm scales start as copies of the corresponding first-visit parameters.
+
+Convert with `--model e4b --inkling-arch-version 5.0` to create `private_record/models/looped-gemma-4-E4B-it-arch-v5`. Select it in OPRD with `--student-model e4b-inkling-arch-v5`.
+
+### Inkling architecture v6.0
+
+On the second visit to layers 7–24, v6 pairs each reader-conditioned query with a reference query from this visit's pre-reader residual. The reference uses the original input norm, Q projection and Q norm. Interleaving the two sets of heads before RoPE lets one 16Q/2KV attention call serve both reads. The two heads in a pair see the same mask and the same second-visit K/V. The suffix continues to read the final visit's native slots.
+
+Each layer computes `lambda = sigmoid(lambda_proj(input_norm2(residual)) - log(3))`. The eight-head output projection takes the FP32 combination `(new - lambda * reference) / 0.75` after conversion back to the model dtype. vLLM fuses the sigmoid and subtraction into the output cast. The 18 zero-initialized projections add 368,640 weights to v5 with the same 42 active KV slots at two passes. Training uses full backpropagation through both visits, including the original Q weights.
+
+CUDA Flash SDPA may select different split-KV reductions for 8 and 16 heads. On an unmasked sliding prefill in eager PyTorch, when the normalized queries match exactly and the gate logits are all zero, the model evaluates their common value once at the native 8-head width. The expression `q2 + (q2 - qref) / 3` preserves the two local query gradients at that point. Both branches still contribute to the gate derivative. Distinct queries take the interleaved path. The vLLM and packed replay paths use 16 heads directly.
+
+From the checkout root, convert the pinned E4B IT snapshot once. Use an empty destination path. The parity check takes the original and converted checkpoints in the Gemma training environment.
+
+```bash
+python competition/gemma12b/looped/convert.py --model e4b --inkling-arch-version 6.0
+model=private_record/models/looped-gemma-4-E4B-it-arch-v6
+python -m competition.gemma12b.looped.verify_e4b private_record/models/gemma-4-E4B-it "$model" \
+  --output private_record/phase1/jobs/inkling-e4b-arch-v6/hf-parity.json
+bash competition/gemma12b/looped/vllm_serve.sh "$model" inkling-v6 8100 0 2
+```
+
+Set the last serving argument to `1` for the original-depth path. Use a fresh cache for each depth. In OPRD, select `--student-model e4b-inkling-arch-v6`. Preview the 50-update run with `bash competition/gemma12b/mixed_rl/run_inkling_e4b_arch_v6_agent_12_20.sh --plan`. Running the same launcher without `--plan` starts or resumes training in a separate v6 checkpoint directory. Each round uses 12 one-pass and 20 two-pass problems with eight attempts each. OPRD guidance drops linearly from 0.5 at update 1 to zero at update 30. The launcher enables [shared rollout](../docs/SHARED-ROLLOUT.md) by default. On the auxiliary host, run the same launcher with `--worker`.
+
+Run `python -m competition.gemma12b.looped.benchmark_differential` on one idle GPU to compare two SDPA calls, one interleaved call, and one interleaved call with the serving Triton kernel. The JSON reports BF16 output differences, CUDA event timings and peak extra tensor memory for distinct queries. It covers head packing, attention and output combination. It excludes linear projections, reader costs, paged KV access and generation overhead.
+
+### Dory E4B v1.0 checkpoint
 
 The Dory E4B checkpoint uses the same 12–12–18 split, tied core visits and native PLE and shared K/V. It adds a single trainable scalar `g` initialized to zero. For each token, `x` is the raw prefix output, `r` is its L2 length, and `unit` divides by the L2 length.
 
@@ -129,7 +161,7 @@ pass 3 input: r * unit(x + (0.5 * tanh(g)) * r * unit(pass_2_raw_output))
 
 The boundary calculation runs in FP32 and cancels the anchor's normalization round-trip error at zero gate. The first-pass input keeps its native scale. Later inputs use the same per-token L2 length as the anchor. The suffix receives the last visit's raw output and that visit's native shared K/V.
 
-`loop_backprop_passes=0` is the checkpoint default and tracks every executed pass. Set `loop_backprop_passes=1` for Dory's last-pass truncation with E4B's gated forward. Earlier visits run under `torch.no_grad()` and provide the previous state to the next visit's input. The final mix uses the live prefix anchor, and the suffix uses the final visit's live shared K/V. Positive values track up to that many final visits. Use `model.set_loop_backprop_passes(1)` to store the choice in the model config.
+`loop_backprop_passes=0` is the checkpoint default and tracks every executed pass. Set `loop_backprop_passes=1` to backpropagate through the last core pass. Earlier visits run under `torch.no_grad()` and provide the previous state to the next visit's input. The final mix uses the live prefix anchor, and the suffix uses the final visit's live shared K/V. Positive values track up to that many final visits. Use `model.set_loop_backprop_passes(1)` to store the choice in the model config.
 
 Load an existing checkpoint with the repository model class to use the new forward option with its saved weights.
 

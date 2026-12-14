@@ -16,9 +16,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from agent_eval import AGENTS, MODEL_PORT, OPENHANDS, USER_PORT, python_for, server
+from agents.serving import selected_eval_lock_path
 from evaluate import correct, save, selected, weights_digest
 from fetch import ASSETS, HERE, directory
 from panel import OUT, digest, lines, read_lines
+from panel_http import evaluator_digest
 from swe_grading import WORKERS_ENV, add_grade_workers, grade_workers
 
 RUNS = OUT / "runs"
@@ -72,7 +74,9 @@ def panel_scores(name, weights):
     protocol = record["protocol"]
     baseline = read(RUNS / f"{BASE}-extended.json")["protocol"]
     require(
-        record["weights_sha256"] == weights and protocol == baseline, f"Different panel weights or settings in {path}"
+        record["weights_sha256"] == weights
+        and (protocol == baseline or protocol == {**baseline, "evaluator": evaluator_digest()}),
+        f"Different panel weights or settings in {path}",
     )
     require(
         protocol["questions"] == digest(lines(rows)) and protocol["references"] == sha(ref),
@@ -91,7 +95,13 @@ def panel_scores(name, weights):
     for row in rows:
         key = row["id"]
         scores[row["source"]][key] = int(
-            correct(row["source"], record["predictions"][key], answers[key], mmlu_pro_extraction=True)
+            correct(
+                row["source"],
+                record["predictions"][key],
+                answers[key],
+                mmlu_pro_extraction=True,
+                finish_reason="length" if record["token_usage"][key]["hit_output_limit"] else "stop",
+            )
         )
     return scores
 
@@ -106,6 +116,11 @@ def verify_protocol(folder, key, weights, checkpoint):
         "support": "checkpoint_sha256",
     }[key]
     require(active[ident] == weights and baseline[ident] == BASE_WEIGHTS, f"Wrong {key} weights")
+    if key == "research":
+        require(
+            active.pop("section_mode", "strict") == baseline.pop("section_mode", "strict") == "strict",
+            "The archived AgentHop comparison requires strict section lookup",
+        )
     if key in ("support", "research"):
         # These two harnesses record pool size alongside their model settings.
         require(
@@ -150,6 +165,8 @@ def verify_protocol(folder, key, weights, checkpoint):
             {
                 "2e22c689a09439e8d9a7ae6a9cd8c483ebf1b3006e74e0baba7d99993a2d7982",
                 "3cbe3e6885f9ee223141a618c5f5083213ecf41aebb6d050824f46c4a5eb94a0",
+                "59755a70d20beceed3d007c7d8a24d00a6eb9266b95955de35b16a36f1ed4a23",
+                "fad06199ecac1e470d3a7bc13b88345212aa8da84f906fac30f63b64fa32a135",
             },
             "1113a976873f0acc1144a6ba2ea16b22ed036cc1f489f839bb3dfc622d4e96d9",
         ),
@@ -159,6 +176,10 @@ def verify_protocol(folder, key, weights, checkpoint):
         if active[field] in current:
             active[field] = previous
     if key == "app":
+        require(
+            active.pop("appworld_mode", "original") == baseline.pop("appworld_mode", "original") == "original",
+            "The archived AppWorld comparison requires the original demonstration and kernel",
+        )
         compatible = {
             "run_app_react.py": (
                 "1a773f238907c56e030dd50c8a7e9c6a2d7129a3b7b303ab17d7c8f8a6f7424d",
@@ -294,6 +315,8 @@ def stage_commands(model, alias, weights, name, folders):
                 workers = read(protocol)["workers"]
                 require(workers in (16, STAGE_WORKERS[key]), f"Unexpected saved {key} worker count")
         commands[key] = [py, script, "run", *common, "--output", folders[key], "--workers", str(workers)]
+        if key == "research":
+            commands[key].extend(["--research-section-mode", "strict"])
     commands["app"] = [
         python_for("app"),
         AGENTS / "run_app_react.py",
@@ -306,6 +329,8 @@ def stage_commands(model, alias, weights, name, folders):
         folders["app"],
         "--stage",
         "full",
+        "--appworld-mode",
+        "original",
         "--workers",
         str(STAGE_WORKERS["app"]),
     ]
@@ -491,7 +516,7 @@ def run(args):
         @contextmanager
         def serving():
             # One shared lock for these fixed-port, four-GPU evaluations across run names.
-            with (RUNS / ".selected-eval-resources.lock").open("a") as lease, ExitStack() as servers:
+            with selected_eval_lock_path(RUNS).open("a") as lease, ExitStack() as servers:
                 fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 devices = subprocess.check_output(
                     ["nvidia-smi", "--query-gpu=index,name", "--format=csv,noheader"], text=True

@@ -8,6 +8,7 @@ import io
 import json
 import os
 import re
+import shlex
 import sys
 import tarfile
 import time
@@ -26,9 +27,11 @@ from competition.gemma12b.mixed_rl.software_limits import (
 from competition.gemma12b.mixed_rl.software_reward import (
     BIGCACHE_RESET_CASE,
     BIGCACHE_RESET_TEST,
+    DVC_CELERY_SETUP,
     FAMILY,
     FIXTURE,
     FIXTURE_ID,
+    PYDANTIC_UV_SETUP,
     ROOT,
     adjudicate,
     asset_dir,
@@ -58,6 +61,44 @@ def unique_pytest_files(get_test_cmd, prefix, instance, f2p_only=False):
         return command, paths
     unique = list(dict.fromkeys(paths))
     return prefix + " " + " ".join(map(str, unique)), unique
+
+
+def pydantic_test_command(get_test_cmd, prefix, instance, f2p_only=False):
+    """Reuse the pinned image's editable environment when its lock and project are unchanged."""
+    command, paths = unique_pytest_files(get_test_cmd, prefix, instance, f2p_only=f2p_only)
+    uv_run = "/root/.local/bin/uv run "
+    if not command.startswith(uv_run + "pytest "):
+        raise ValueError("Expected the pinned Smith Pydantic test command")
+    pyproject = "'98e2375e16620845f948837d8f51fd89f6518b47b7bf2a0b5119d6d8fe682e2f  pyproject.toml'"
+    lock = "'dce9a72079fc7affe3fb3a17bfeaefecce2096b8861030cd80856abdd7e352d6  uv.lock'"
+    check = shlex.quote(
+        "from importlib.metadata import version; from importlib.util import find_spec; from pathlib import Path; "
+        "assert version('pydantic-core') == '2.30.0'; "
+        "assert Path(find_spec('pydantic').origin).resolve().parent == Path('/testbed/pydantic')"
+    )
+    offline = command.replace(uv_run, uv_run + "--no-sync --offline ", 1)
+    return (
+        f"if printf '%s\\n' {pyproject} {lock} | sha256sum --check --status; then\n"
+        f"  /testbed/.venv/bin/python -c {check} || "
+        "{ echo 'Pydantic stock environment requirements are not satisfied' >&2; exit 1; }\n"
+        f"  {offline}\n"
+        f"else\n  {command}\nfi",
+        paths,
+    )
+
+
+def dvc_celery_test_command(get_test_cmd, prefix, instance, f2p_only=False):
+    """Keep the native selectors and capture the exception from the failed control."""
+    command, paths = unique_pytest_files(get_test_cmd, prefix, instance, f2p_only=f2p_only)
+    return command.replace(" --tb=no", " --tb=long", 1), paths
+
+
+def smith_python_path(observer_paths, image_path, runtime_setup):
+    paths = [*observer_paths, *image_path.split(":")]
+    if runtime_setup == DVC_CELERY_SETUP:
+        # DVC invokes its CLI from a temporary repo containing a test script named copy.py.
+        paths = [part for part in paths if part]
+    return ":".join(paths)
 
 
 def go_reset_control_command(get_test_cmd, instance, f2p_only=False):
@@ -127,6 +168,10 @@ def run(iid, patch_path, output_path, *, control_run=False, select_required=Fals
         if isolated_go_control
         else partial(unique_pytest_files, profile.get_test_cmd, profile.test_cmd)
     )
+    if expected.get("runtime_setup") == PYDANTIC_UV_SETUP:
+        test_command = partial(pydantic_test_command, profile.get_test_cmd, profile.test_cmd)
+    elif control_run and expected.get("runtime_setup") == DVC_CELERY_SETUP:
+        test_command = partial(dvc_celery_test_command, profile.get_test_cmd, profile.test_cmd)
     upstream_timeout = profile.timeout
     profile.timeout = NATIVE_TEST_SECONDS
     if profile.image_name.split("/", 1)[-1] != image_name.split("/", 1)[-1] or profile._is_repo_private():
@@ -181,7 +226,7 @@ def run(iid, patch_path, output_path, *, control_run=False, select_required=Fals
             + (" -p software_pytest_offline" if offline else "")
             + (" -p software_pytest_required" if select_required else "")
             + (" --hypothesis-profile=ci" if expected.get("hypothesis_profile") == "ci" else ""),
-            "PYTHONPATH": ":".join([*python_paths, original_env.get("PYTHONPATH", "")]),
+            "PYTHONPATH": smith_python_path(python_paths, original_env.get("PYTHONPATH", ""), expected.get("runtime_setup")),
             "HALO_SWE_GATE_SPEC": "/opt/halo-swe-gate-spec.json",
             "HALO_SWE_GATE_REPORT": "/tmp/halo-swe-gate-result.json",
         }

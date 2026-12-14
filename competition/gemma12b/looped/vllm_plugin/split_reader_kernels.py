@@ -1,9 +1,33 @@
 """Batched Inkling message reads and controller gates for Gemma attention inputs."""
 
+import math
+
 import torch
 import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
+
+
+@triton.jit
+def _differential_heads(CONTEXT, LOGITS, OUTPUT, DIM: tl.constexpr, PRIOR: tl.constexpr):
+    head = tl.program_id(0)
+    channels = tl.arange(0, DIM)
+    start = head * 2 * DIM
+    new = tl.load(CONTEXT + start + channels).to(tl.float32)
+    reference = tl.load(CONTEXT + start + DIM + channels).to(tl.float32)
+    # Match the FP32 sigmoid and separate multiply/subtract rounding in HF.
+    logit = tl.load(LOGITS + head).to(tl.float32)
+    gain = libdevice.rcp_rn(1.0 + libdevice.exp(PRIOR - logit))
+    tl.store(OUTPUT + head * DIM + channels, (new - gain * reference) / 0.75)
+
+
+def serve_differential_output(context, logits, head_dim):
+    """Fuse the sigmoid and FP32 difference directly into WO's native-width input."""
+    result = context.new_empty((context.shape[0], logits.shape[-1] * head_dim))
+    _differential_heads[(logits.numel(),)](
+        context.contiguous(), logits.contiguous(), result, head_dim, math.log(3.0), enable_fp_fusion=False
+    )
+    return result
 
 
 @triton.jit(do_not_specialize=["rows"], do_not_specialize_on_alignment=["rows"])

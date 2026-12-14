@@ -16,8 +16,15 @@ from competition.gemma12b.agents import support as frozen
 from competition.gemma12b.mixed_rl.pool import canonical
 from competition.gemma12b.mixed_rl.support_assets import SNAPSHOT_DIGESTS
 from competition.gemma12b.mixed_rl.support_limits import check_customer_message
+from competition.gemma12b.mixed_rl.support_prompt import (
+    SUPPORT_ROLE_GUIDANCE_VERSION,
+    guidance_evidence,
+    support_agent_policy,
+)
+from competition.gemma12b.mixed_rl.support_prompt import TELECOM_TOOL_ROLE_GUIDANCE as TELECOM_TOOL_ROLE_GUIDANCE
 
 OUT = frozen.PHASE / "mixed-rl/support"
+SIERRA_SOURCE = "sierra-tau2"
 os.environ.setdefault("TAU2_DATA_DIR", str(frozen.UPSTREAM / "data"))
 os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 os.environ.setdefault("PYTHON_DOTENV_DISABLED", "1")
@@ -65,6 +72,39 @@ def environment(raw):
     return module.get_environment(db=db_type.load(str(snapshot)))
 
 
+@lru_cache(maxsize=4)
+def sierra_tasks(domain, split):
+    if domain not in ("airline", "retail", "telecom") or (
+        split != "train" and (domain, split) != ("telecom", "full")
+    ):
+        raise ValueError("Unexpected Sierra training split")
+    folder = frozen.UPSTREAM / "data/tau2/domains" / domain
+    splits = frozen.read(folder / "split_tasks.json")
+    ids = set(splits[split]) - set(splits["test"])
+    if split == "full":
+        ids -= set(splits["train"])
+    name = "tasks_full.json" if split == "full" else "tasks.json"
+    rows = {raw["id"]: raw for raw in frozen.read(folder / name) if raw["id"] in ids}
+    if rows.keys() != ids:
+        raise ValueError(f"Sierra {domain}/{split} task data is incomplete")
+    return rows
+
+
+def sierra_task(row):
+    raw = sierra_tasks(row["subdomain"], row["source_split"])[row["source_id"]]
+    if row["revision"] != frozen.REV or row["private"]["task_sha256"] != frozen.sha(raw):
+        raise ValueError("Sierra task differs from the prepared fixture")
+    return native_task(raw)
+
+
+def task_environment(row):
+    if row.get("source") == SIERRA_SOURCE:
+        module = importlib.import_module(f"tau2.domains.{row['subdomain']}.environment")
+        return sierra_task(row), module.get_environment()
+    raw = source()[row["source_id"]]
+    return native_task(raw), environment(raw)
+
+
 def initialize(env, task, messages=None):
     s = task.initial_state
     env.set_state(
@@ -76,14 +116,14 @@ def initialize(env, task, messages=None):
 
 def start_support(row):
     """Return the private simulator task and initialized environment. Only expose agent tools/policy to the actor."""
-    raw = source()[row["source_id"]]
-    task = native_task(raw)
-    env = environment(raw)
+    task, env = task_environment(row)
     initialize(env, task)
     return task, env
 
 
-def orchestrator(row, student, customer, seed, *, customer_max_tokens=None):
+def orchestrator(
+    row, student, customer, seed, *, customer_max_tokens=None, telecom_role_guidance=False, support_role_guidance=None
+):
     """Construct an unevaluated training episode using the frozen evaluation customer's instructions.
 
     Each model argument is (served_name, local OpenAI-compatible base_url).
@@ -127,13 +167,17 @@ def orchestrator(row, student, customer, seed, *, customer_max_tokens=None):
     for _, url in (student, customer):
         if urlsplit(url).hostname not in {"127.0.0.1", "localhost", "::1"}:
             raise ValueError("Expected a local model server")
-    raw = source()[row["source_id"]]
-    task, env = native_task(raw), environment(raw)
+    task, env = task_environment(row)
     shared = {"api_key": "local", "max_tokens": frozen.MAX_TOKENS, "num_retries": 0}
     thinking = {"chat_template_kwargs": {"enable_thinking": True}}
+    tools = env.get_tools()
+    domain = row["subdomain"]
+    if support_role_guidance is None:
+        support_role_guidance = telecom_role_guidance if domain == "telecom" else False
+    policy = support_agent_policy(env.get_policy(), tools, domain, support_role_guidance)
     student_agent = TrainingStudent(
-        tools=env.get_tools(),
-        domain_policy=env.get_policy(),
+        tools=tools,
+        domain_policy=policy,
         llm=f"openai/{student[0]}",
         llm_args={
             **shared,
@@ -183,7 +227,16 @@ def simulation_evidence(simulation):
     }
 
 
-def run_support(row, student, customer, seed, *, logprobs_mode, customer_max_tokens=None):
+def run_support(
+    row,
+    student,
+    customer,
+    seed,
+    *,
+    logprobs_mode,
+    customer_max_tokens=None,
+    support_role_guidance=SUPPORT_ROLE_GUIDANCE_VERSION,
+):
     """Run the native support episode and capture only the student's actual vLLM responses.
 
     The student samples the full vocabulary and records the served policy probabilities.
@@ -194,7 +247,14 @@ def run_support(row, student, customer, seed, *, logprobs_mode, customer_max_tok
 
     if logprobs_mode != "processed_logprobs":
         raise ValueError("Support rollout capture requires vLLM --logprobs-mode processed_logprobs")
-    episode = orchestrator(row, student, customer, seed, customer_max_tokens=customer_max_tokens)
+    episode = orchestrator(
+        row,
+        student,
+        customer,
+        seed,
+        customer_max_tokens=customer_max_tokens,
+        support_role_guidance=support_role_guidance,
+    )
     turns = []
 
     def capture(response):
@@ -229,6 +289,8 @@ def run_support(row, student, customer, seed, *, logprobs_mode, customer_max_tok
         **simulation_evidence(simulation),
         "student_turns": turns,
         "assistant_output_tokens": [len(turn["token_ids"]) for turn in turns],
+        "customer_max_tokens": customer_max_tokens,
+        **guidance_evidence(support_role_guidance),
     }
 
 
@@ -304,6 +366,13 @@ def grade(row, evidence):
         raise ValueError("Customer or model backend error")
     if reason not in {"agent_stop", "user_stop"}:
         return 0.0
+    if row.get("source") == SIERRA_SOURCE:
+        from tau2.evaluator.evaluator import EvaluationType, evaluate_simulation
+
+        reward = evaluate_simulation(
+            simulation, sierra_task(row), EvaluationType.ALL, solo_mode=False, domain=row["subdomain"]
+        ).reward
+        return float(reward == 1.0)
     task, env = native_task(source()[row["source_id"]]), environment(source()[row["source_id"]])
     initialize(env, task, simulation.messages)
     spec = row["private"]

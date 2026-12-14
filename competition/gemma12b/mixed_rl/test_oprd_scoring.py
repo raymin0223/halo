@@ -1,6 +1,7 @@
 """Native Gemma forward parity and vocabulary binding for the sparse teacher direction."""
 
 import json
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -8,12 +9,36 @@ from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from transformers import Gemma4UnifiedConfig, Gemma4UnifiedForConditionalGeneration, Gemma4UnifiedTextConfig
 
+from competition.gemma12b.looped.modeling_looped_e4b import LoopedGemma4E4BForConditionalGeneration
+from competition.gemma12b.mixed_rl.oprd_attention import BACKEND
 from competition.gemma12b.mixed_rl.oprd_scoring import (
     active_hidden,
+    load_gemma,
     project_logits,
     selected_logits,
     verify_vocabularies,
 )
+from competition.gemma12b.native_e4b import STOCK_E4B_ARCHITECTURE
+
+
+@pytest.mark.parametrize("backprop", ["full_loop_backprop", "last_pass_backprop"])
+def test_older_e4b_student_uses_current_reader_checkpointing(tmp_path, monkeypatch, backprop):
+    model_class = LoopedGemma4E4BForConditionalGeneration
+    (tmp_path / "config.json").write_text(json.dumps({"architectures": [model_class.__name__]}))
+    model = SimpleNamespace(
+        config=SimpleNamespace(model_type="gemma4", get_text_config=lambda: SimpleNamespace(vocab_size=16)),
+        get_output_embeddings=lambda: torch.nn.Linear(8, 16),
+        train=lambda: None,
+    )
+
+    def load_model(path, **kwargs):
+        assert path == str(tmp_path)
+        assert kwargs["model_class"] is model_class
+        assert kwargs["trust_remote_code"] is False
+        return model
+
+    monkeypatch.setattr("competition.gemma12b.mixed_rl.oprd_scoring.auto_load_model", load_model)
+    assert load_gemma(tmp_path, "cpu", frozen=False, **{backprop: True}) is model
 
 
 def test_sparse_projection_includes_native_softcap_and_causal_positions():
@@ -66,6 +91,30 @@ def test_output_token_mapping_rejects_reordered_ids_or_missing_output_rows(tmp_p
         verify_vocabularies(student, student, tmp_path / "reference")
     with pytest.raises(ValueError, match="every output column"):
         verify_vocabularies(student, tmp_path / "padded", student)
+
+
+def test_stock_e4b_replay_keeps_full_sequence_with_cumulative_offsets():
+    length = 1025
+    ids = torch.arange(length).unsqueeze(0)
+    positions = torch.tensor([2, length - 2])
+    hidden = ids.unsqueeze(-1)
+
+    def base_model(**kwargs):
+        torch.testing.assert_close(kwargs["logits_to_keep"], ids[0])
+        for offsets in kwargs["attention_mask"].values():
+            assert offsets.tolist() == [0, length]
+        assert "loop_num_passes" not in kwargs
+        return SimpleNamespace(last_hidden_state=hidden)
+
+    model = SimpleNamespace(
+        config=SimpleNamespace(
+            architectures=[STOCK_E4B_ARCHITECTURE],
+            get_text_config=lambda: SimpleNamespace(_attn_implementation=BACKEND),
+        ),
+        get_input_embeddings=lambda: SimpleNamespace(weight=torch.empty(1)),
+        base_model=base_model,
+    )
+    torch.testing.assert_close(active_hidden(model, {"input_ids": ids}, positions, depth=1), hidden[0, positions])
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Native sparse CUDA replay kernels")

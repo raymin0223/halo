@@ -1,0 +1,136 @@
+{
+  "device": "NVIDIA B200",
+  "dtype": "bfloat16",
+  "backend": {
+    "text_config": "sdpa",
+    "vision_config": "sdpa",
+    "audio_config": "eager"
+  },
+  "prompt_tokens": {
+    "text": 24,
+    "image": 283,
+    "audio": 47
+  },
+  "suffix_tokens": [
+    12067,
+    2918,
+    236761
+  ],
+  "max_abs_vs_stock": {
+    "text-1": {
+      "full": 0.0,
+      "prefill": 0.0,
+      "decode": 0.0
+    },
+    "image-1": {
+      "full": 0.0,
+      "prefill": 0.0,
+      "decode": 0.0
+    },
+    "audio-1": {
+      "full": 0.0,
+      "prefill": 0.0,
+      "decode": 0.0
+    },
+    "text-2": {
+      "full": 0.0,
+      "prefill": 0.0,
+      "decode": 0.0
+    },
+    "image-2": {
+      "full": 0.0,
+      "prefill": 0.0,
+      "decode": 0.0
+    },
+    "audio-2": {
+      "full": 0.0,
+      "prefill": 0.0,
+      "decode": 0.0
+    }
+  },
+  "reader_probe": {
+    "gradient_norm_ranges": {
+      "0": {
+        "gain": [
+          51.31017303466797,
+          7229.166015625
+        ],
+        "forget": [
+          0.8796256184577942,
+          35.155757904052734
+        ],
+        "query": [
+          0.0,
+          0.0
+        ],
+        "down": [
+          0.0,
+          0.0
+        ]
+      },
+      "1": {
+        "gain": [
+          176.69674682617188,
+          18526.3359375
+        ],
+        "forget": [
+          1.0429461002349854,
+          188.26210021972656
+        ],
+        "query": [
+          0.002036165911704302,
+          5.097787857055664
+        ],
+        "down": [
+          0.05312320217490196,
+          107.69332885742188
+        ]
+      }
+    },
+    "physical_gate_calls": [
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1
+    ],
+    "suffix_consumers_verified": 18
+  }
+}

@@ -19,7 +19,7 @@ from transformers.models.gemma4_unified.modeling_gemma4_unified import (
 from transformers.utils.generic import merge_with_config_defaults
 from transformers.utils.output_capturing import capture_outputs
 
-from .loop_readers import MessageReader, PackedMessageReaders, dory_loop_input, dory_unit
+from .loop_readers import MessageReader, PackedMessageReaders
 
 
 def _validate_passes(passes):
@@ -196,14 +196,7 @@ class LoopedGemmaTextModel(Gemma4UnifiedTextModel):
             # The untracked prefix of the recurrence retains no intermediate activations.
             grad_context = torch.no_grad() if backprop and p < passes - backprop else nullcontext()
             with grad_context:
-                if self.loop_variant == "dory":
-                    h = dory_loop_input(anchor, h, unit_boundary=self.unit_boundary, first=p == 0)
-                    for i in range(12, 36):
-                        h = self.layers[i](h, cache=pass_cache, **layer_args[self.config.layer_types[i]])
-                    if self.unit_boundary:
-                        h = dory_unit(h)
-                else:
-                    h, previous = self._inkling_pass(anchor, previous, p + 1 < passes, pass_cache, layer_args)
+                h, previous = self._inkling_pass(anchor, previous, p + 1 < passes, pass_cache, layer_args)
         for i in range(36, 48):
             h = self.layers[i](h, cache=cache, **layer_args[self.config.layer_types[i]])
         return Gemma4UnifiedTextModelOutputWithPast(
@@ -231,6 +224,12 @@ class LoopedGemmaForConditionalGeneration(Gemma4UnifiedForConditionalGeneration)
     _no_split_modules = ["Gemma4UnifiedTextDecoderLayer", "LoopedGemmaDecoderLayer"]
 
     def __init__(self, config):
+        variant = getattr(config, "loop_variant", "inkling")
+        if variant != "inkling":
+            raise ValueError(f"Gemma 4 12B requires loop_variant='inkling', got {variant!r}.")
+        layout = getattr(config, "loop_reader_layout", "shared")
+        if layout not in ("shared", "split_qkv"):
+            raise ValueError(f"Unknown loop_reader_layout: {layout}")
         super().__init__(config)
         text = self.model.language_model
         if len(text.layers) != 48 or text.config.num_kv_shared_layers or text.config.hidden_size_per_layer_input:
@@ -238,37 +237,23 @@ class LoopedGemmaForConditionalGeneration(Gemma4UnifiedForConditionalGeneration)
         # Retain every stock parameter, module hook and buffer produced by the native constructor.
         # Change the dispatch only on this model's text decoder and its 24 core blocks.
         text.__class__ = LoopedGemmaTextModel
-        variant = getattr(config, "loop_variant", "inkling")
-        if variant not in ("inkling", "dory"):
-            raise ValueError(f"Unknown loop_variant: {variant!r}")
-        legacy = hasattr(config, "loop_base_revision")
-        boundary = getattr(config, "loop_boundary", "anchor_scale_v1" if legacy else "l2")
-        if variant == "dory" and boundary not in ("l2", "anchor_scale_v1"):
-            raise ValueError(f"Unknown Dory loop boundary: {boundary}")
-        if variant == "dory":
-            config.loop_boundary = boundary
-        text.unit_boundary = variant == "dory" and boundary == "l2"
-        config.loop_variant = text.loop_variant = variant
-        if variant == "inkling":
-            layout = getattr(config, "loop_reader_layout", "shared")
-            if layout not in ("shared", "split_qkv"):
-                raise ValueError(f"Unknown loop_reader_layout: {layout}")
-            reader_args = {"rank": config.loop_gate_rank, "eps": text.config.rms_norm_eps}
-            for block in text.layers[12:36]:
-                block.__class__ = LoopedGemmaDecoderLayer
-                block.split_readers = layout == "split_qkv"
-                if block.split_readers:
-                    attention = block.self_attn
-                    if attention.is_sliding != (attention.v_proj is not None):
-                        raise ValueError("Split readers require separate sliding-window V and tied global K/V")
-                    attention.__class__ = SplitInputAttention
-                    streams = 3 if attention.is_sliding else 2
-                    block.attention_readers = PackedMessageReaders(text.config.hidden_size, streams, **reader_args)
-                else:
-                    block.attention_reader = MessageReader(text.config.hidden_size, **reader_args)
-                block.mlp_reader = MessageReader(text.config.hidden_size, **reader_args)
+        config.loop_variant = variant
+        reader_args = {"rank": config.loop_gate_rank, "eps": text.config.rms_norm_eps}
+        for block in text.layers[12:36]:
+            block.__class__ = LoopedGemmaDecoderLayer
+            block.split_readers = layout == "split_qkv"
+            if block.split_readers:
+                attention = block.self_attn
+                if attention.is_sliding != (attention.v_proj is not None):
+                    raise ValueError("Split readers require separate sliding-window V and tied global K/V")
+                attention.__class__ = SplitInputAttention
+                streams = 3 if attention.is_sliding else 2
+                block.attention_readers = PackedMessageReaders(text.config.hidden_size, streams, **reader_args)
+            else:
+                block.attention_reader = MessageReader(text.config.hidden_size, **reader_args)
+            block.mlp_reader = MessageReader(text.config.hidden_size, **reader_args)
         self.set_loop_passes(config.loop_num_passes)
-        self.set_loop_backprop_passes(getattr(config, "loop_backprop_passes", int(variant == "dory")))
+        self.set_loop_backprop_passes(getattr(config, "loop_backprop_passes", 0))
 
     def set_loop_passes(self, passes):
         self.config.loop_num_passes = self.model.language_model.loop_num_passes = _validate_passes(passes)

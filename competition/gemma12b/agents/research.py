@@ -7,10 +7,12 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import sys
 from dataclasses import asdict
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from types import FunctionType
 from urllib.parse import urlsplit
 from urllib.request import urlopen
 
@@ -29,6 +31,12 @@ CODE_FILES = {
     "testbed/pricing.py": "0fabfd7dd3726e1cf80bc9b7a7f30559047f6e779f936d8306d7688a8cb70edd",
 }
 LABEL_HASH = "59489c34fe4e3a870f4424edbfe33aba2914b05b484f3eb6c1fbaa465883f13a"
+DEFAULT_TOOL_BUDGET = 30
+SECTION_MODES = ("label", "strict")
+DEFAULT_SECTION_MODE = "label"
+LEGACY_STRICT_ADAPTER = "59755a70d20beceed3d007c7d8a24d00a6eb9266b95955de35b16a36f1ed4a23"
+# This adapter used the same requests and grading with a fixed 30-point budget.
+FIXED_BUDGET_ADAPTER = "3cbe3e6885f9ee223141a618c5f5083213ecf41aebb6d050824f46c4a5eb94a0"
 
 
 def sha(path):
@@ -104,14 +112,64 @@ def save(path, obj):
             tmp.unlink(missing_ok=True)
 
 
-async def run(output, model, base_url, workers=16, *, panel=None, seed=42):
+def resolve_section(section, sections, tools):
+    """Preserve native matches. Only translate a complete label from this paper's own list."""
+    match = re.fullmatch(r"\(([A-Z]{1,3})\) (.+)", section) if isinstance(section, str) else None
+    if match:
+        alias, header = match.groups()
+        index = tools._alias_to_index(alias)
+        if (
+            0 <= index < len(sections)
+            and sections[index].get("header") == header
+            and tools._match_section(section, sections) is None
+            and tools._match_section(alias, sections) == index
+        ):
+            return alias
+    return section
+
+
+def sample_runner(harness, tools, chat, section_mode):
+    """Bind the pinned runner's two dependencies locally so parallel trials cannot affect one another."""
+    if section_mode not in SECTION_MODES:
+        raise ValueError(f"Unknown AgentHop section mode: {section_mode}")
+
+    class DisplayLabelTools(tools.AgentHopTools):
+        def read_section(self, paper_id, section):
+            sections = (self._get_content(paper_id) or {}).get("sections", [])
+            return super().read_section(paper_id, resolve_section(section, sections, tools))
+
+    # The pinned harness looks these up as module globals. Keep its tool dispatch,
+    # raw call arguments, point charges, stopping rules and answer grading intact.
+    native = harness.run_sample
+    scope = dict(native.__globals__, call_openai_async=chat)
+    if section_mode == "label":
+        scope["AgentHopTools"] = DisplayLabelTools
+    return FunctionType(native.__code__, scope, native.__name__, native.__defaults__, native.__closure__)
+
+
+async def run(
+    output,
+    model,
+    base_url,
+    workers=16,
+    *,
+    panel=None,
+    seed=42,
+    tool_budget=DEFAULT_TOOL_BUDGET,
+    section_mode=DEFAULT_SECTION_MODE,
+):
     from openai import AsyncOpenAI
 
+    if section_mode not in SECTION_MODES:
+        raise ValueError(f"Unknown AgentHop section mode: {section_mode}")
+    if type(tool_budget) is not int or tool_budget < 1:
+        raise ValueError("Research tool budget must be a positive integer.")
     endpoint = urlsplit(base_url)
     if endpoint.hostname not in ("localhost", "127.0.0.1", "::1") or endpoint.scheme not in ("http", "https"):
         raise ValueError("Supply the loopback OpenAI-compatible model endpoint.")
     setup()
     sys.path[:0] = [str(CODE), str(CODE / "testbed")]
+    import tools
     from data_loader import load_agenthop
     from testbed import evaluate, harness
 
@@ -125,7 +183,7 @@ async def run(output, model, base_url, workers=16, *, panel=None, seed=42):
         top_p=0.95,
         top_k=64,
         max_tokens=32768,
-        budget=30,
+        budget=tool_budget,
         max_turns=20,
         max_total_tokens=200000,
     )
@@ -139,6 +197,7 @@ async def run(output, model, base_url, workers=16, *, panel=None, seed=42):
         dataset=DATA_REV,
         harness=CODE_REV,
         adapter=sha(Path(__file__)),
+        section_mode=section_mode,
     )
     if not protocol["checkpoint"]:
         raise ValueError("Set HALO_EVAL_CHECKPOINT_SHA256 to the identity of the served checkpoint.")
@@ -148,24 +207,38 @@ async def run(output, model, base_url, workers=16, *, panel=None, seed=42):
             raise ValueError(f"Endpoint does not serve {model}")
         protocol["served_context_tokens"] = getattr(info, "max_model_len", None)
     config_path = output / "protocol.json"
+    item_dir = output / "trajectories"
     if config_path.exists():
         saved = json.loads(config_path.read_text())
+        if saved.setdefault("section_mode", "strict") != section_mode:
+            raise ValueError("AgentHop section mode changed. Choose a fresh output directory.")
         if saved != protocol:
             review = output / "recovery/compatible-adapters.json"
             approved = json.loads(review.read_text()) if review.exists() else {}
-            if (
-                approved.get("recorded_sha256") != saved.get("adapter")
-                or approved.get("resumed_sha256") != protocol["adapter"]
-                or saved != {**protocol, "adapter": saved.get("adapter")}
-            ):
+            saved_adapter = saved.get("adapter")
+            fixed_budget_compatible = tool_budget == DEFAULT_TOOL_BUDGET and (
+                saved_adapter == FIXED_BUDGET_ADAPTER
+                or (
+                    approved.get("recorded_sha256") == saved_adapter
+                    and approved.get("resumed_sha256") == FIXED_BUDGET_ADAPTER
+                )
+            )
+            explicitly_approved = (
+                approved.get("recorded_sha256") == saved_adapter
+                and approved.get("resumed_sha256") == protocol["adapter"]
+            )
+            legacy = section_mode == "strict" and saved_adapter == LEGACY_STRICT_ADAPTER
+            compatible = fixed_budget_compatible or explicitly_approved or legacy
+            if not compatible or saved != {**protocol, "adapter": saved_adapter}:
                 raise ValueError("Existing AgentHop run uses different settings, weights, or questions.")
     else:
+        if any(item_dir.glob("*.json")):
+            raise ValueError("Existing AgentHop trajectories require their original protocol.")
         save(config_path, protocol)
     samples = {s["id"]: s for s in load_agenthop(DATA) if s["id"] in protocol["ids"]}
     labels = evaluate.load_recall_labels(DATA)
     if len(samples) != len(compare) or set(samples) - labels.keys():
         raise ValueError("Incomplete AgentHop sample or annotation coverage")
-    item_dir = output / "trajectories"
     item_dir.mkdir(exist_ok=True)
     gate = asyncio.Semaphore(workers)
     done = 0
@@ -184,14 +257,15 @@ async def run(output, model, base_url, workers=16, *, panel=None, seed=42):
                 extra_body={"top_k": config.top_k, "chat_template_kwargs": {"enable_thinking": True}},
             )
 
-        harness.call_openai_async = local_chat
+        run_sample = sample_runner(harness, tools, local_chat, section_mode)
 
         async def episode(task):
             nonlocal done
             item = task["id"]
             path = item_dir / f"{item}.json"
             failed = item_dir / f"{item}.error.json"
-            if path.exists():
+            cached = path.exists()
+            if cached:
                 trajectory = json.loads(path.read_text())
             else:
                 trajectory = json.loads(failed.read_text()) if failed.exists() else {}
@@ -199,17 +273,20 @@ async def run(output, model, base_url, workers=16, *, panel=None, seed=42):
                 completed = {"answer", "max_turns", "budget", "token_limit"}
                 if trajectory.get("terminated_by") not in completed:
                     async with gate:
-                        trajectory = asdict(await harness.run_sample(samples[item], cfg))
+                        trajectory = asdict(await run_sample(samples[item], cfg))
                 if trajectory["terminated_by"] not in completed:
                     save(failed, trajectory)
                     raise RuntimeError(f"AgentHop endpoint failure at {item}. Inspect the .error.json and resume.")
-                if trajectory["sample_id"] != item or trajectory["model"] != model:
-                    raise ValueError(f"Mismatched AgentHop trajectory at {item}")
+            if (
+                trajectory["sample_id"] != item
+                or trajectory["model"] != model
+                or trajectory["budget_total"] != tool_budget
+            ):
+                raise ValueError(f"Mismatched AgentHop trajectory or tool budget: {path}")
+            if not cached:
                 save(path, trajectory)
             done += 1
             print(f"AgentHop {done}/{len(compare)} {item}", flush=True)
-            if trajectory["sample_id"] != item or trajectory["model"] != model:
-                raise ValueError(f"Mismatched AgentHop trajectory: {path}")
             return trajectory
 
         trajectories = await asyncio.gather(*(episode(task) for task in compare), return_exceptions=True)
@@ -221,7 +298,8 @@ async def run(output, model, base_url, workers=16, *, panel=None, seed=42):
         if failures:
             raise RuntimeError(f"Incomplete AgentHop tasks: {sorted(failures)}") from next(iter(failures.values()))
     report = evaluate.build_evaluation(trajectories, samples, labels, protocol, QA_HASH)
-    save(output / "official-report.json", report)
+    name = "official-report.json" if section_mode == "strict" else "label-report.json"
+    save(output / name, {**report, "section_mode": section_mode})
     total = len(trajectories)
     scores = {t["sample_id"]: int(t["is_correct"]) for t in trajectories}
     if sum(scores.values()) != report["correct"] or report["total"] != len(compare):
@@ -230,6 +308,7 @@ async def run(output, model, base_url, workers=16, *, panel=None, seed=42):
         output / "scores.json",
         {
             "scores": scores,
+            "section_mode": section_mode,
             "metrics": {
                 "accuracy": sum(scores.values()) / total,
                 "submission_rate": sum(t["terminated_by"] == "answer" for t in trajectories) / total,
@@ -245,6 +324,8 @@ if __name__ == "__main__":
     sub.add_parser("setup")
     cli = sub.add_parser("run")
     cli.add_argument("--workers", type=int, choices=range(1, 65), default=16, metavar="1..64")
+    cli.add_argument("--tool-budget", type=int, default=DEFAULT_TOOL_BUDGET, help="Tool points per AgentHop question")
+    cli.add_argument("--research-section-mode", choices=SECTION_MODES, default=DEFAULT_SECTION_MODE)
     cli.add_argument("--output", type=Path, required=True)
     cli.add_argument("--model", required=True)
     cli.add_argument("--base-url", required=True)
@@ -255,4 +336,13 @@ if __name__ == "__main__":
         args.output.mkdir(exist_ok=True, parents=True)
         with (args.output / ".lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            asyncio.run(run(args.output, args.model, args.base_url, args.workers))
+            asyncio.run(
+                run(
+                    args.output,
+                    args.model,
+                    args.base_url,
+                    args.workers,
+                    tool_budget=args.tool_budget,
+                    section_mode=args.research_section_mode,
+                )
+            )

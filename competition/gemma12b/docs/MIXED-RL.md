@@ -2,7 +2,7 @@
 
 ## Dataset snapshot
 
-The default E4B online sampler uses the five-domain release `ebca7e82239b26ff2f4fb60e20465429fdd3cc0ef663fbe7df894d44633623df`. It adds 851 screened Math·Science tasks to the 8,137 tasks in the four-domain release `4ac04ed55855bd400bdec9c757533ae411ada6d45c5f9bcc38e6f71c9b7b7212`. The SWE eligibility has the same 31 recent SWE-Gym exclusions as the four-domain release. Percentages use the number of tasks in each row.
+The five-domain E4B online sampler uses release `ebca7e82239b26ff2f4fb60e20465429fdd3cc0ef663fbe7df894d44633623df`. It adds 851 screened Math·Science tasks to the 8,137 tasks in the four-domain release `4ac04ed55855bd400bdec9c757533ae411ada6d45c5f9bcc38e6f71c9b7b7212`. The SWE eligibility has the same 31 recent SWE-Gym exclusions as the four-domain release. Percentages use the number of tasks in each row.
 
 | Domain | Sources | Tasks | Easy | Medium | Hard |
 |---|---|---:|---:|---:|---:|
@@ -105,6 +105,61 @@ The Medium and Hard screen made 19,192 attempts across 2,399 tasks. Each run all
 
 The screen held out 89 tasks with 137 ungraded episodes. Fixture repairs followed by a new eight-seed evaluation restored 19 tasks to the pool. One other repaired task scored 8/8 and was excluded, and 69 tasks remained out awaiting repair. The current App catalog has 3,105 tasks. Its counts combine the measured labels with the prior Easy labels of surviving tasks from the early-stopping screen.
 
+### Full App Easy and Support rescreen
+
+The shared queue covers 796 surviving tasks from the original App Easy screen and 1,722 Support tasks. It includes the 119 historical Support customer-length holds and tasks whose earlier screens stopped after one zero reward. Published 8/8 exclusions and incompatible App fixtures stay outside the queue. Stock E4B uses thinking, temperature 1.0, top-p 1.0 and disabled top-k. Student and frozen greedy 12B customer calls both allow 32,768 output tokens.
+
+From the shared checkout, prepare once and run the same worker command on each host. The default worker places the student on GPUs 0–2 and the customer on GPU 3. Every claimed task launches all outstanding seeds 42–49 concurrently. A task claim is an OS file lock on the shared filesystem. A process exit releases the claim, and a new worker can pick up missing seeds while keeping saved grades.
+
+```bash
+./competition/gemma12b/mixed_rl/run_e4b_relabel.sh prepare
+./competition/gemma12b/mixed_rl/run_e4b_relabel.sh work
+./competition/gemma12b/mixed_rl/run_e4b_relabel.sh report
+```
+
+The default queue is `private_record/phase1/mixed-rl/e4b-app-easy-support-full-p8/`. Use `work --attempt 2` to retry missing grades after reviewing the per-seed error receipts. The retry skips customer output-limit and model context-limit failures. A task needs at least six valid grades and a result for every seed that has no such limit failure. Tasks with three or more skipped seeds are excluded. A retry that still fails with a grading or infrastructure error also excludes the task. The report uses the valid grades as the denominator, with Hard at up to one third correct, Easy at two thirds or more, and Medium in between. It marks all-zero and all-success outcomes using their actual denominator. This queue produces `by-task.jsonl` and `summary.json`, plus the raw per-seed receipts.
+
+The finished rescreen on December 7 classified all 2,518 tasks. It dropped 110 with full reward on every valid grade, 20 with too few valid grades, and one with an unresolved retry. Running `./competition/gemma12b/mixed_rl/run_e4b_relabel.sh publish` creates the no-SWE training release `2c54e317e57c5d0c293fc1b300e11853085b1367e8bcfd72f51b35ec66aecbe4`, which is the default for new no-SWE E4B runs. It incorporates the original App Medium and Hard measurements and the frozen Research and Math·Science measurements. The published Support scores use the valid 6–8 grades and retain a reason for each skipped seed. The `--exclude-zero-of-eight` option filters zero measured reward, including zero across six or seven valid Support grades. App TaskSync uses the sum of its native fractional rewards to identify all-zero rows.
+
+### RL data pool v1.0
+
+Version 1.0 identifies the full No-SWE catalog in immutable release `2c54e317e57c5d0c293fc1b300e11853085b1367e8bcfd72f51b35ec66aecbe4`. The Dory and Inkling E4B training runs sample v1.0 with `--exclude-zero-of-eight` enabled.
+
+| Domain | Full catalog | Easy / Medium / Hard | With zero filter | Easy / Medium / Hard |
+|---|---:|---:|---:|---:|
+| Support | 1,592 | 236 / 260 / 1,096 | 823 | 236 / 260 / 327 |
+| Research | 912 | 93 / 144 / 675 | 401 | 93 / 144 / 164 |
+| App | 3,104 | 27 / 232 / 2,845 | 934 | 27 / 232 / 675 |
+| Math·Science | 851 | 204 / 168 / 479 | 496 | 204 / 168 / 124 |
+| **Total** | **6,459** | **560 / 804 / 5,095** | **2,654** | **560 / 804 / 1,290** |
+
+### RL data pool v2.0
+
+Version 2.0 is immutable No-SWE release `97ef1fe52d952a35fb2b2df8dc40f5b9e5548c4ec4dbc78e18f31fdaff206f83`. It replaces the v1.0 Math and Science labels with the 32K E4B screen and includes 962 screened QASPER and HotpotQA Research tasks. Both additions retain 0/8 rows in the catalog and exclude 8/8 rows. The new Research tasks use ordered answer spans and the required evidence reads from the same reference annotation. The release builder replays all 8,000 Research grades against the training scorer.
+
+| Domain | Full catalog | Easy / Medium / Hard | With zero filter | Easy / Medium / Hard |
+|---|---:|---:|---:|---:|
+| Support | 1,592 | 236 / 260 / 1,096 | 823 | 236 / 260 / 327 |
+| Research | 1,874 | 152 / 284 / 1,438 | 736 | 152 / 284 / 300 |
+| App | 3,104 | 27 / 232 / 2,845 | 934 | 27 / 232 / 675 |
+| Math | 733 | 272 / 176 / 285 | 569 | 272 / 176 / 121 |
+| Science | 730 | 204 / 154 / 372 | 477 | 204 / 154 / 119 |
+| **Total** | **8,033** | **891 / 1,106 / 6,036** | **3,539** | **891 / 1,106 / 1,542** |
+
+The v2.0 launchers read the current release from `private_record/phase1/mixed-rl/rl-pool-v2.0.json` when starting a fresh run. To resume an older run, pass its `--run-dir`. The launcher uses the release in its first saved round. Pass a release SHA-256 explicitly to reproduce a specific data revision. Use `--exclude-zero-of-eight` or `--no-exclude-zero-of-eight` to choose the sampler.
+
+### Native AppWorld and Sierra prescreen
+
+The audited shortlist contains 90 official AppWorld train tasks and 386 Sierra τ² tasks. Both run eight seeds with stock E4B and the training sampler. Sierra uses the frozen greedy 12B customer and the official τ² verifier. AppWorld uses the Python ReAct environment and its official task tests. The worker retries transient grading failures, archives seed receipts, and publishes an immutable successor to v2.0 after the prescreen finishes. It advances the version record only after validating the measured routing scores and keeps the original release available by hash.
+
+Run from the checkout root. Optional arguments name local tmux evaluation sessions to wait for before acquiring the four GPUs.
+
+```bash
+bash competition/gemma12b/mixed_rl/run_native_prescreen.sh
+```
+
+Progress, grading errors, and the published release record are stored under `private_record/phase1/mixed-rl/native-appworld-tau2-prescreen-97ef1fe5/e4b-screen/`.
+
 ### Math·Science
 
 DeepScaleR supplied 600 Math candidates sampled without replacement with seed 42 from 1,379 eligible rows. Eligible tasks had self-contained prompts and integer answers from 0 through 999 confirmed by the source solution's final boxed answer. Duplicate, near-duplicate and held-out matches were excluded before sampling.
@@ -122,6 +177,8 @@ The reviewed Science pilot excluded 11 questions after four correct responses ea
 | **Retained** | **461** | **392** | **853** |
 
 The final candidate labels use all eight recorded scores per retained task. For Math the Easy, Medium and Hard counts are 88, 72 and 301. For Science the candidate counts are 116, 96 and 180. The E4B training release holds out two Hard Science prompts with missing diagrams, leaving 390 Science tasks. It uses the screened labels and gives each Math·Science rollout one student call of up to 32,768 generated tokens.
+
+The [additional candidate archive](MATH-SCIENCE-ADDITIONAL-CANDIDATES.md) records 600 Math and 600 Science questions for later screening.
 
 ### Release evidence
 
@@ -145,13 +202,15 @@ All eight trajectories for a problem use the same policy revision and forward de
 
 For E4B, the private release score sheet records the mean of eight native rewards when available, Qwen's eight-attempt success rate for measured SWE-Gym tasks, and label midpoints of 0.125, 0.5 and 0.8125 for Hard, Medium and Easy on other tasks. It includes a catalog-wide quantile for inspection. Within each fresh draw, recompute the midpoint quantile `q` over the drawn problems, then compute `0.3q + 0.7u` with a uniform draw `u` keyed to the seed, round and task ID. Fill slots in ascending score order at depths three, two and one. A 32-problem E4B round uses six three-pass, six two-pass and 20 one-pass groups. A 16-problem E4B round uses three three-pass, three two-pass and ten one-pass groups. Four-domain 12B rounds rank the Hard, Medium and Easy labels and use two three-pass, two two-pass and twelve one-pass groups. Each problem uses its assigned depth for all eight samples.
 
-New E4B runs apply `--exclude-zero-of-eight` before sampling. It excludes complete native screens with eight zero rewards and SWE-Gym public Qwen screens with at most two wins in eight attempts. Any positive TaskSync partial reward retains the task. Incomplete screens and SWE-smith remain eligible. Use `--no-exclude-zero-of-eight` for the full candidate pool. The draw manifest binds the score-sheet hash and filter state to replay.
+New E4B runs apply `--exclude-zero-of-eight` before sampling. It excludes complete native screens with eight zero rewards and SWE-Gym public Qwen screens with at most two wins in eight attempts. Incomplete screens and SWE-smith remain eligible. Use `--no-exclude-zero-of-eight` for the full candidate pool. The draw manifest binds the score-sheet hash and filter state to replay.
+
+The [fresh v6 reproduction](../reproduce/README.md#select-the-tasksync-schedule) sets `--tasksync-min-one-from-round 1`. The lower-level v6 launcher defaults to the original schedule of `--tasksync-min-one-from-round 19` when called directly. Rounds 1–18 retain any positive TaskSync score. Starting with round 19 (`round-18` on disk), a complete TaskSync screen must sum to at least 1 across its eight frozen E4B rewards. This leaves 28 of 128 previously eligible TaskSync problems and 875 App problems in v3.0. The rule only affects sampling with `--exclude-zero-of-eight`. Live grading still awards partial credit. Use `--tasksync-min-one-from-round 1` to start immediately or `0` to retain the original filter. Saved draws keep their recorded filter on retry.
 
 With `--verified-swe-only`, each new E4B round refreshes the eligible SWE pool and samples issues without replacement within the SWE epoch. Newly verified issues join the current epoch. When the remaining issues cannot fill the SWE quota, the draw uses them first and fills the remaining slots from a new epoch without duplicating an issue in that round. Each round manifest records the SWE epoch and its used issues. An in-progress round resumes with its saved membership and score snapshot, even while verification workers update the active pool.
 
-Admit groups with at least two graded rollouts and differing native task scores and training rewards. A grader error, inconclusive timeout or missing receipt leaves that individual rollout ungraded. For example, with six grades and two errors, center advantages over the six graded rewards and replay their sampled tokens. The grader records the other outcomes as errors. The replay verifies the policy, task, forward depth, seed and token evidence for each admitted rollout. Groups without relative reward signal drop out at their original depth without replacement. `by_depth` records group counts, and the update is skipped when no groups survive. The GRPO step uses one update on the same policy's rollouts, asymmetric clipping 0.20/0.28, centering without standard-deviation normalization and a reference KL coefficient of zero. The OPRD teacher reference defines a gradient direction independently of the GRPO KL coefficient.
+Admit groups with at least four graded rollouts and differing native task scores and training rewards. A grader error, inconclusive timeout or missing receipt leaves that individual rollout ungraded. For example, with four grades and four errors, center advantages over the four graded rewards and replay their sampled tokens. Three or fewer grades exclude a group from the update. The grader records the number of valid grades and the other outcomes as errors. The replay verifies the policy, task, forward depth, seed and token evidence for each admitted rollout. Groups without relative reward signal drop out at their original depth without replacement. `by_depth` records group counts, and the update is skipped when no groups survive. The GRPO step uses one update on the same policy's rollouts, asymmetric clipping 0.20/0.28, centering without standard-deviation normalization and a reference KL coefficient of zero. The OPRD teacher reference defines a gradient direction independently of the GRPO KL coefficient.
 
-NVIDIA profiled eight one-pass responses per candidate before RLVR and retained intermediate mean rewards. It used four depths with 4:1:1:1 prompt quotas, difficulty weight 0.3, and a common depth for the 16 responses in a prompt group. [Dory §4.2](https://arxiv.org/html/2611.03998v1#S4.SS2)
+NVIDIA profiled eight one-pass responses per candidate before RLVR and retained intermediate mean rewards. It used four depths with 4:1:1:1 prompt quotas, difficulty weight 0.3, and a common depth for the 16 responses in a prompt group. [Dory section 4.2](https://arxiv.org/html/2611.03998v1#S4.SS2)
 
 ## Using a round
 
@@ -174,10 +233,10 @@ research="$base/research/proposed-31b-difficulty"
 
 The importer verifies the archive checksums, binds each label to the original task statement and source, validates its reward inputs, and checks the frozen evaluation panels again. It carries forward the other domain rows and their routing labels. Historical draws load their recorded release. The older calibration workflow accepts E4B success and attempt counts when no difficulty archive is supplied.
 
-The actor file has one row per drawn problem with a text `prompt` and controller routing columns `id`, `domain`, `group`, `release` and `loop_num_passes`. These match Halo’s `prompt_field` and `context_fields` convention. The episode environment owns the tool schema and system message. Supply the actual immutable policy revision when collecting training data. Fixture preparation checks the selected SWE issues on CPU and can pull sizable images on first use. The preflight records failing controls with their task IDs. The unprepared catalog and the live calibrated fixture set are distinct. Every model rollout receives only its public prompt and tool interface. The trainer's controller retains task records, answers, reference patches and local filesystem paths.
+The actor file has one row per drawn problem with a text `prompt` and controller routing columns `id`, `domain`, `group`, `release` and `loop_num_passes`. These match Halo's `prompt_field` and `context_fields` convention. The episode environment owns the tool schema and system message. Supply the actual immutable policy revision when collecting training data. Fixture preparation checks the selected SWE issues on CPU and can pull sizable images on first use. The preflight records failing controls with their task IDs. The unprepared catalog and the live calibrated fixture set are distinct. Every model rollout receives only its public prompt and tool interface. The trainer's controller retains task records, answers, reference patches and local filesystem paths.
 
 * Support exposes `support.orchestrator(row, student, customer, seed)` and the native simulator. Pass local served model names and URLs as pairs. App provides `start_app`, `app_program` and `grade_app`. Research uses `PaperSearch` for original rows and `CitationSearch` for calibrated rows. Software workers take the final diff from the OpenHands workspace and support same-issue batches.
-* Each controller receipt carries `release`, `policy`, `step`, `id`, `group`, `index`, `seed`, the actual student worker’s `loop_num_passes`, and `evidence`. Each valid trajectory supplies server-recorded `assistant_output_tokens` in its evidence. Software also supplies the `patch`. An already verified native receipt can also supply `report` and `patch_sha256`. Support uses a native `simulation`, research uses `final_answer` with `section_reads` on calibrated rows, and app uses the dedicated `episode_dir` and `final_answer`. Controller failures may set `infrastructure_error` instead.
+* Each controller receipt carries `release`, `policy`, `step`, `id`, `group`, `index`, `seed`, the actual student worker's `loop_num_passes`, and `evidence`. Each valid trajectory supplies server-recorded `assistant_output_tokens` in its evidence. Software also supplies the `patch`. An already verified native receipt can also supply `report` and `patch_sha256`. Support uses a native `simulation`, research uses `final_answer` with `section_reads` on calibrated rows, and app uses the dedicated `episode_dir` and `final_answer`. Controller failures may set `infrastructure_error` instead.
 * The grader defaults to eight CPU workers. It can consume receipts while rollouts finish. For a software issue, collection keeps the actor VM running through final patch grading. Each distinct patch is tested in a clean container inside that VM. On a resume with only saved trajectories, uncached patches share a newly started guest. For each group with relative reward signal, the output records the graded rollouts' raw rewards, training rewards and mean-centered advantages alongside any individual errors. The OPRD updater consumes the graded peers. A domain-wide grader outage pauses the update for a retry.
 
 ```bash
@@ -189,7 +248,7 @@ tau=private_record/phase1/agent-envs/tau2-venv/bin/python
 
 The selected 100-update recipe uses top-100 support, a decaying positive branch and a fixed zero negative branch. The general updater defaults below remain available for other experiments. [OPRD100 experiment](OPRD100.md)
 
-Each student call replays its exact prompt and sampled token IDs at the assigned 1/2/3-pass depth. Each frozen scorer processes that exact token sequence once per call. At each student action, select the union of the sampled vocabulary ID and the student's top ten. Subtract reference logits from teacher logits on this support, mean-center over the unique IDs and divide by the L2 norm (floor 1e-8). Given the GRPO **ascent** gradient `g` on student logits, backpropagate the negative of `g + lambda * (g · d) * d` for minimization. Positive alignment receives the full configured strength. Opposing alignment ramps linearly from zero to that strength over the configured optimizer updates. Centering and branch signs follow the authors' released implementation. Equal teacher/reference scores give the ordinary GRPO gradient. [OPRD paper](https://arxiv.org/html/2609.08798v2#S2.SS2) · [Authors’ reference implementation](https://github.com/raymin0223/on_policy_reverse_distillation/blob/5351073/oprd/geometry.py)
+Each student call replays its exact prompt and sampled token IDs at the assigned 1/2/3-pass depth. Each frozen scorer processes that exact token sequence once per call. At each student action, select the union of the sampled vocabulary ID and the student's top ten. Subtract reference logits from teacher logits on this support, mean-center over the unique IDs and divide by the L2 norm (floor 1e-8). Given the GRPO **ascent** gradient `g` on student logits, backpropagate the negative of `g + lambda * (g · d) * d` for minimization. Positive alignment receives the full configured strength. Opposing alignment ramps linearly from zero to that strength over the configured optimizer updates. Centering and branch signs follow the authors' released implementation. Equal teacher/reference scores give the ordinary GRPO gradient. [OPRD paper](https://arxiv.org/html/2609.08798v2#S2.SS2) · [Authors' reference implementation](https://github.com/raymin0223/on_policy_reverse_distillation/blob/5351073/oprd/geometry.py)
 
 Pass a local teacher checkpoint and its reference from before the training stage being distilled through `--teacher` and `--reference`. For an RL-trained teacher the paired reference is normally its pre-RL checkpoint. Replacing it with another reference changes the measured direction. Both scorers must name the same token IDs as the student. The local Gemma 4 12B and 31B IT vocabularies passed the 262,144-column mapping check. Choosing these two sizes alone does not identify a teacher's pre-RL policy. One pair applies to the selected round. Set `--strength 0` for a verifier-only control without loading either frozen scorer.
 

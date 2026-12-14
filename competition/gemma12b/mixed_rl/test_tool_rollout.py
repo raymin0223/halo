@@ -6,15 +6,70 @@ import sys
 import httpx
 import pytest
 
+from competition.gemma12b.mixed_rl import app_program as app_broker
 from competition.gemma12b.mixed_rl import tool_rollout as rollout
 from competition.gemma12b.mixed_rl.app_reward import worker as app_worker
-from competition.gemma12b.mixed_rl.research import CITATION_MODE, score
+from competition.gemma12b.mixed_rl.research import CITATION_MODE, GROUNDED_SPAN_MODE, score
 
 
 def test_app_python_exit_returns_cell_output(monkeypatch, tmp_path):
     monkeypatch.setenv("HALO_APP_RL_PYTHON", sys.executable)
     result = rollout.app_program({"source": "awm"}, tmp_path, "print('done')\nraise SystemExit(0)")
     assert result == "done\nSystemExit: 0\n"
+
+
+def test_app_cell_wall_timeout_allows_the_next_rollout_turn(monkeypatch, tmp_path):
+    monkeypatch.setenv("HALO_APP_RL_PYTHON", sys.executable)
+    monkeypatch.setattr(rollout, "start_app", lambda _, path: path.mkdir())
+    monkeypatch.setattr(
+        rollout, "app_program", lambda row, path, code: app_broker.app_program(row, path, code, wall_seconds=0.5)
+    )
+
+    def student_chat(client, student, messages, tools, seed, **kwargs):
+        if messages[-1]["role"] == "tool":
+            assert json.loads(messages[-1]["content"])["error"] == app_broker.WALL_LIMIT_ERROR
+            return {"role": "assistant", "content": "continued"}, "stop", {"token_ids": [5]}
+        call = {"id": "t1", "function": {"name": "python", "arguments": '{"code":"while True: pass"}'}}
+        return {"role": "assistant", "tool_calls": [call]}, "tool_calls", {"token_ids": [4]}
+
+    monkeypatch.setattr(rollout, "student_chat", student_chat)
+    evidence = rollout.run_tool_domain(
+        {"source": "awm", "domain": "app", "prompt": "Public request"},
+        ("student-p2", "http://localhost:8000/v1"),
+        456,
+        tmp_path / "episode",
+    )
+    assert evidence["final_answer"] == "continued"
+    assert evidence["assistant_output_tokens"] == [1, 1]
+
+
+@pytest.mark.parametrize(
+    ("worker_code", "exception", "message"),
+    [
+        ("raise SystemExit(7)", RuntimeError, r"exit status 7.*worker fixture failed"),
+        ("os.kill(os.getpid(), signal.SIGXCPU)", ValueError, "exceeded its CPU time limit"),
+        ("print('not JSON')", RuntimeError, "returned an invalid JSON frame"),
+    ],
+)
+def test_app_cell_distinguishes_cpu_limit_from_worker_errors(monkeypatch, tmp_path, worker_code, exception, message):
+    worker = tmp_path / "worker.py"
+    worker.write_text(
+        "import os, resource, signal, sys\n"
+        "resource.setrlimit(resource.RLIMIT_CORE, (0, 0))\n"
+        "sys.stdin.readline()\n"
+        f"print('worker fixture failed', file=sys.stderr, flush=True)\n{worker_code}\n"
+    )
+    monkeypatch.setenv("HALO_APP_RL_PYTHON", sys.executable)
+    monkeypatch.setattr(app_broker, "WORKER", worker)
+    with pytest.raises(exception, match=message):
+        app_broker.app_program({"source": "awm"}, tmp_path, "pass")
+
+
+def test_app_cell_oversized_response_is_a_tool_error(monkeypatch, tmp_path):
+    monkeypatch.setenv("HALO_APP_RL_PYTHON", sys.executable)
+    monkeypatch.setattr(app_broker, "FRAME_BYTES", 1024)
+    with pytest.raises(ValueError, match="oversized response"):
+        app_broker.app_program({"source": "awm"}, tmp_path, "print('x' * 4096)")
 
 
 def test_awm_endpoint_exception_returns_http_response(tmp_path):
@@ -153,6 +208,34 @@ def test_two_turn_observations_and_exact_rollout_evidence(monkeypatch, tmp_path,
     )
 
 
+@pytest.mark.parametrize("finish", ["length", "tool_calls", "stop"])
+def test_tasksync_budget_counts_output_across_turns(monkeypatch, tmp_path, finish):
+    budgets, executed = [], []
+    call = {"id": "t", "function": {"name": "python", "arguments": '{"code": "write()"}'}}
+
+    def student_chat(client, student, messages, tools, seed, *, max_tokens, count_prompt_cache):
+        budgets.append(max_tokens)
+        reason = "tool_calls" if len(budgets) == 1 else finish
+        message = {"role": "assistant", "content": "done", "tool_calls": [call] if reason == "tool_calls" else []}
+        return message, reason, {"prompt_token_ids": [1] * 40_000, "token_ids": [2] * max_tokens}
+
+    monkeypatch.setattr(rollout, "student_chat", student_chat)
+    monkeypatch.setattr(rollout, "start_app", lambda _, path: path.mkdir())
+    monkeypatch.setattr(rollout, "app_program", lambda _, __, code: executed.append(code))
+    result = rollout.run_tool_domain(
+        {"domain": "app", "source": "tasksync", "prompt": "Write."},
+        ("student-p3", "http://localhost:8000/v1"),
+        456,
+        tmp_path / "episode",
+        tasksync_max_episode_output_tokens=rollout.TASKSYNC_MAX_EPISODE_OUTPUT_TOKENS,
+    )
+    assert budgets == result["assistant_output_tokens"] == [32_768, 31_232]
+    assert result["max_episode_output_tokens"] == 64_000
+    assert executed == ["write()"] * (2 if finish == "tool_calls" else 1)
+    assert result["stop_reason"] == ("answered" if finish == "stop" else "episode_token_limit")
+    assert result["final_answer"] == ("done" if finish == "stop" else "")
+
+
 def test_student_alias_checked_before_admitting_a_reply():
     transport = httpx.MockTransport(
         lambda _: httpx.Response(200, json=native_response({"content": "wrong checkpoint"}))
@@ -240,3 +323,44 @@ def test_citation_reward_requires_the_answer_and_observed_evidence(monkeypatch, 
         assert evidence["assistant_output_tokens"] == [2, 2]
         if stop == "episode_token_limit":
             assert evidence["final_answer"] == ""
+
+
+def test_grounded_spans_rollout_requires_the_matching_evidence(monkeypatch, tmp_path):
+    papers = {
+        "d0": {"title": "First benchmark", "abstract": "", "sections": {"text": "The first method was Alpha."}},
+        "d1": {"title": "Second benchmark", "abstract": "", "sections": {"text": "The second method was Beta."}},
+    }
+    task = {
+        "domain": "research",
+        "prompt": "Which two methods were tested?",
+        "metadata": {"reward_mode": GROUNDED_SPAN_MODE},
+        "private": {
+            "citation_fixture": {"papers": papers},
+            "span_references": [{"spans": ["Alpha", "Beta"], "evidence_sections": [["d0", "text"], ["d1", "text"]]}],
+        },
+    }
+    responses = iter((
+        ("read_section", {"paper_id": "d0", "section": "text"}),
+        ("read_section", {"paper_id": "d1", "section": "text"}),
+        ("submit_answer", {"spans": ["The Alpha and Beta"]}),
+    ))
+
+    def server(request):
+        payload = json.loads(request.content)
+        assert payload["tools"] == rollout.GROUNDED_SPAN_TOOLS
+        assert payload["max_tokens"] == 32_768
+        name, args = next(responses)
+        call = {"id": name, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+        return httpx.Response(200, json=native_response({"tool_calls": [call]}, finish="tool_calls"))
+
+    client = httpx.Client(transport=httpx.MockTransport(server))
+    monkeypatch.setattr(rollout.httpx, "Client", lambda **_: client)
+    evidence = rollout.run_tool_domain(
+        task, ("student-p2", "http://127.0.0.1/v1"), 42, tmp_path, citation_total_tokens=200_000
+    )
+    assert evidence["stop_reason"] == "submitted"
+    assert evidence["final_answer"] == ["The Alpha and Beta"]
+    assert evidence["section_reads"] == [("d0", "text"), ("d1", "text")]
+    assert score(task, evidence["final_answer"], evidence["section_reads"]) == 1
+    assert score(task, evidence["final_answer"], evidence["section_reads"][:1]) == 0
+    assert score(task, ["Beta", "Alpha"], evidence["section_reads"]) == 0

@@ -11,6 +11,7 @@ import importlib
 import importlib.util
 import io
 import json
+import math
 import os
 import random
 import resource
@@ -156,6 +157,9 @@ def _kernel():
     sink = sys.stdout.buffer
     first = json.loads(source.readline(FRAME_LIMIT + 1))
     freeze_time(first["datetime"]).start()
+    if first["preload_strptime"]:
+        # datetime loads _strptime lazily, after filesystem access has been closed.
+        importlib.import_module("_strptime")
     pendulum.now()
     pendulum.parse("2023-01-01")
     random.seed(first["seed"])
@@ -271,7 +275,7 @@ def _clock():
 
 
 class IsolatedWorld:
-    def __init__(self, world, directory):
+    def __init__(self, world, directory, *, preload_strptime=True):
         self._world = world
         self.prompt_data = {
             "instruction": world.task.instruction,
@@ -313,6 +317,7 @@ class IsolatedWorld:
             self._write(
                 {
                     "datetime": world.task.datetime.isoformat(),
+                    "preload_strptime": preload_strptime,
                     "seed": world.random_seed,
                     "apis": {app: list(apis) for app, apis in self._docs.items()},
                 },
@@ -359,6 +364,24 @@ class IsolatedWorld:
         declared = {p["name"] for p in doc["parameters"]}
         if not params.keys() <= declared:
             return False, "Unknown API parameter. Check the public API documentation."
+        # The phone endpoint accepts an omitted email in its request schema,
+        # but the contact model requires it before inserting a record.
+        if app == "phone" and api == "add_contact" and params.get("email") is None:
+            return False, "An email address is required to add a phone contact."
+        if app == "splitwise" and api == "record_expense" and params.get("access_token"):
+            # The pinned API saves the expense before validating each share.
+            # Let incomplete requests reach the usual API validation first.
+            amounts = params.get("debt_amounts")
+            debtors = params.get("debtor_emails")
+            if isinstance(amounts, list) and isinstance(debtors, list) and len(amounts) == len(debtors):
+                try:
+                    shares = [float(amount) for amount in amounts]
+                    paid = round(float(params.get("paid_amount")), 2)
+                except (TypeError, ValueError, OverflowError):
+                    pass  # Let the upstream request schema report malformed types.
+                else:
+                    if math.isclose(sum(shares), paid, abs_tol=0.1) and any(round(share, 2) <= 0 for share in shares):
+                        return False, "Each debt amount must be greater than zero."
         for name, value in params.items():
             if "{" + name + "}" in doc["path"]:
                 segment = str(value)
@@ -440,7 +463,7 @@ class IsolatedWorld:
 
 
 @contextlib.contextmanager
-def begin(task_id, root):
+def begin(task_id, root, *, preload_strptime=True):
     """Start one official task and its independent, stateful Python kernel in this process."""
     if __package__:
         from .app import world_runtime
@@ -451,7 +474,7 @@ def begin(task_id, root):
     root.mkdir(parents=True, exist_ok=True)
     factory = world_runtime(root)
     with factory(task_id, experiment_name="halo") as official, tempfile.TemporaryDirectory() as empty:
-        adapter = IsolatedWorld(official, empty)
+        adapter = IsolatedWorld(official, empty, preload_strptime=preload_strptime)
         try:
             yield adapter
         finally:

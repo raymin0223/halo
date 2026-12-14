@@ -5,6 +5,7 @@ import json
 import httpx
 import pytest
 
+from competition.gemma12b.answer_scoring import correct
 from competition.gemma12b.mixed_rl import math_science
 from competition.gemma12b.mixed_rl.test_tool_rollout import native_response
 
@@ -41,6 +42,22 @@ def test_score(task, answer, finish_reason, expected):
 
 def test_oversized_integer_is_incorrect():
     assert math_science.score(MATH, "9" * 32768, "stop") == 0
+
+
+@pytest.mark.parametrize(
+    ("answer", "finish_reason", "expected"),
+    [
+        ("Working\nAnswer: 071", "stop", True),
+        (r"Therefore $\boxed{071}$.", "stop", True),
+        (r"$\fbox{71}$", "stop", True),
+        ("The greatest integer is 71.", "stop", False),
+        ("$29+42=71$.", "stop", False),
+        (r"\boxed{71}", "length", False),
+    ],
+)
+def test_aime_and_training_use_the_same_integer_rule(answer, finish_reason, expected):
+    assert correct("aime", answer, 71, finish_reason=finish_reason) is expected
+    assert math_science.score(MATH, answer, finish_reason) == int(expected)
 
 
 def test_one_user_only_call_uses_standard_sampling_and_keeps_native_evidence(monkeypatch, tmp_path):

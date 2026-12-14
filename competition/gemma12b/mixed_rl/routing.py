@@ -11,6 +11,10 @@ LEGACY_VERSION = "difficulty-quota-6-2-2-v1"
 SCREEN_VERSION = "post-screen-6-2-2-v2"
 VERSION = "preassigned-2-deep-2-middle-v3"
 DORY_ROUTING = "dory-midrank-0.3-v1"
+DORY_ROUTING_02 = "dory-midrank-0.2-v1"
+DEPTH_DIFFICULTY_ROUTING = {0.3: DORY_ROUTING, 0.2: DORY_ROUTING_02}
+FIXED_DEPTH_ROUTING = "fixed-depth"
+RANDOM_DEPTH_ROUTING = "seeded-random-v1"
 
 
 def measurement_level(measurement):
@@ -127,34 +131,55 @@ def e4b_depth_counts(groups_per_round):
     return {"1": groups_per_round - 2 * deep, "2": deep, "3": deep}
 
 
+def fixed_depth(counts):
+    active = [depth for depth in (1, 2, 3) if counts and counts.get(str(depth))]
+    return active[0] if len(active) == 1 else None
+
+
 def assign_depths(groups, manifest, *, scores=None):
-    """Rank the frozen draw by legacy labels or Dory's seeded midpoint rule."""
-
-    def rank(group):
-        tie = digest(canonical([manifest["seed"], manifest["step"], group["id"]]))
-        return -LEVELS[group["difficulty"]], tie
-
-    if scores is None:
-        ranked = sorted(groups, key=rank)
-    else:
-        from competition.gemma12b.mixed_rl.routing_scores import midpoint_quantiles  # noqa: PLC0415
-
-        quantiles = midpoint_quantiles({g["id"]: scores[g["id"]] for g in groups})
-        for group in groups:
-            uid = group["id"]
-            seed = digest(canonical([manifest["seed"], manifest["step"], uid, DORY_ROUTING]))
-            uniform = int(seed[:13], 16) / 16**13
-            group["q"] = quantiles[uid]
-            group["routing_score"] = 0.3 * group["q"] + 0.7 * uniform
-        ranked = sorted(groups, key=lambda g: (g["routing_score"], g["id"]))
-
+    """Assign the frozen draw to rollout depths using its routing strategy."""
     counts = manifest["routing"].get("depth_counts")
+    strategy = manifest["routing"].get("strategy")
     if counts is not None and (
         counts.keys() != {"1", "2", "3"}
         or any(type(count) is not int or count < 0 for count in counts.values())
         or sum(counts.values()) != len(groups)
     ):
         raise ValueError("The depth counts must account for every drawn group")
+    if strategy == FIXED_DEPTH_ROUTING:
+        depth = fixed_depth(counts)
+        if depth is None:
+            raise ValueError("Fixed-depth routing requires one occupied depth")
+        for group in groups:
+            group["loop_num_passes"] = depth
+        return
+
+    def rank(group):
+        tie = digest(canonical([manifest["seed"], manifest["step"], group["id"]]))
+        return -LEVELS[group["difficulty"]], tie
+
+    if strategy == RANDOM_DEPTH_ROUTING:
+        if counts is None or fixed_depth(counts) is not None:
+            raise ValueError("Random depth routing requires counts for multiple depths")
+        seed = [manifest["seed"], manifest["step"], RANDOM_DEPTH_ROUTING]
+        ranked = sorted(groups, key=lambda group: digest(canonical([*seed, group["id"]])))
+    elif scores is None:
+        if strategy in DEPTH_DIFFICULTY_ROUTING.values():
+            raise ValueError("Difficulty-weighted depth routing requires the frozen routing scores")
+        ranked = sorted(groups, key=rank)
+    else:
+        from competition.gemma12b.mixed_rl.routing_scores import midpoint_quantiles  # noqa: PLC0415
+
+        difficulty_weight = 0.2 if strategy == DORY_ROUTING_02 else 0.3
+        quantiles = midpoint_quantiles({g["id"]: scores[g["id"]] for g in groups})
+        for group in groups:
+            uid = group["id"]
+            seed = digest(canonical([manifest["seed"], manifest["step"], uid, DORY_ROUTING]))
+            uniform = int(seed[:13], 16) / 16**13
+            group["q"] = quantiles[uid]
+            group["routing_score"] = difficulty_weight * group["q"] + 0.7 * uniform
+        ranked = sorted(groups, key=lambda g: (g["routing_score"], g["id"]))
+
     deep, middle = (counts["3"], counts["2"]) if counts is not None else (2, 2)
     for i, group in enumerate(ranked):
         group["loop_num_passes"] = 3 if i < deep else 2 if i < deep + middle else 1

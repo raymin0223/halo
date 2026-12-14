@@ -45,15 +45,51 @@ Each round uses a distinct student checkpoint for serving and policy verificatio
 
 Resume with the same `--run-dir` and student model. Keep the run's `rounds/` and `checkpoints/history/` alongside the model and optimizer, as well as the catalog, labels and score snapshots referenced by those rounds. Keep episode workspaces on the shared path for native regrading. A pending round uses its stored release and seeds. When options are omitted, the next draw inherits the recorded batch size, score filter and verified SWE mode. The training launcher retries unfinished evaluations for completed milestones before drawing another round or exiting at the update limit.
 
-The grader appends each ungraded rollout to `<run-dir>/grading-errors.jsonl` with its timestamp, attempt, task ID, domain, round, rollout index, seed, depth and source artifact paths. The journal includes the error reason and available Python stack frames. A standalone grading invocation writes the journal next to its round manifest. Each invocation starts a fresh grader process, so local grader fixes take effect the next time the same run grades a round. A domain-wide outage archives the grade as `graded.outage-*.json`. Resuming the same run grades the stored receipts again. Published updates are bound to their original round.
+The grader appends each ungraded rollout to `<run-dir>/grading-errors.jsonl` with its timestamp, attempt, worker host and PID, task ID, dataset source, round, rollout index, seed, depth, and source artifact paths. The journal includes the failure stage, receipt line, bounded exception message and any immediate cause, and available Python stack frames. A standalone grading invocation writes the journal next to its round manifest. Each invocation starts a fresh grader process, so local grader fixes take effect the next time the same run grades a round. A domain-wide outage archives the grade as `graded.outage-*.json`. Resuming the same run grades the stored receipts again. Published updates are bound to their original round.
 
 At updates 20, 40, 60, 80 and 100, evaluate the trained checkpoint at depths 1, 2 and 3. Each depth evaluates 24 τ², 32 AgentHop, 24 AppWorld, 15 AIME 2026 and 56 MMLU-Pro items at pass@1. The runner ranks each benchmark's original development IDs by a seeded hash and takes half. Every milestone and depth uses the same IDs, recorded in `plan.json`. AIME and MMLU-Pro keep the regular panel's per-item seeds and scorers. The candidate uses thinking, temperature 1.0, top-p 0.95, top-k 64 and up to 32,768 output tokens. The τ² customer uses the fixed original weights and greedy decoding.
 
-Each milestone scores 453 episodes plus AppWorld wiring checks. The three depths run in parallel with the τ² customer on the fourth GPU. A milestone waits for any evaluation holding the shared GPU lease before it starts.
+Each milestone scores 453 episodes plus AppWorld wiring checks. The three depths run in parallel with the τ² customer on the fourth GPU. The evaluation lease is scoped to the current GPU host.
+
+The 12/10/10 Inkling E4B v2.0 launcher uses `--evaluation-panel dev-v2.0` at updates 20, 40, 60, 80 and 100. It scores the same 364 questions at each depth, for 1,092 episodes per checkpoint. The panel includes all 30 AIME 2026 problems and a fixed draw of 55 τ² tasks, 101 AgentHop questions, 58 AppWorld tasks and 120 MMLU-Pro questions using sampling seed 43. Evaluation uses seed 42. AppWorld includes 17 Test-Normal tasks and 41 Test-Challenge tasks. Use the manifest's `appworld_test_holdout` IDs for a disjoint AppWorld test.
+
+Run `competition/gemma12b/mixed_rl/run_inkling_e4b_v2_fixed_p3_full_backprop.sh` for the fixed-three-pass experiment. The launcher samples from the same four-domain pool, assigns all 32 problems to depth three, and backpropagates through all three passes. Its checkpoints save three as the default depth. It evaluates those checkpoints at depth three on the same 364 items, using three data-parallel student replicas and a fourth GPU for the frozen τ² customer.
+
+Both Inkling launchers run 100 updates with a 10-update learning-rate warmup and an OPRD coefficient that reaches zero at update 50. They retain a full checkpoint with the optimizer for the latest update and every evaluation update. They archive model weights every ten updates. When an archive from update 10, 30, 50, 70 or 90 is superseded, the ledger removes its optimizer file. To compare on a specific catalog version, pass the same `--no-swe-release` SHA-256 to both launchers.
+
+AppWorld dev v2.0 allows 50 turns, up to 32,768 generated tokens per turn and up to 80,000 generated tokens over the whole task. Both Inkling launchers use the same limits for official AppWorld training rollouts. Training and evaluation execute the final decoded action and grade the resulting state with the official evaluator, including when the episode exhausts its token budget.
+
+Both Inkling launchers and dev v2.0 evaluation limit the frozen τ² customer to 8,192 generated tokens per call. The agent has 32,768 tokens per call and each simulation allows 200 steps and 10 tool errors.
+
+Dev v2.0 serves up to 32 concurrent requests on each depth's model replica and runs up to 32 AgentHop episodes per depth. AgentHop allows 20 turns, 200,000 cumulative tokens and a tool budget of 30 per episode.
+
+MMLU-Pro subject quotas follow the full 12,032-question test split. Each subject draws from its deduplicated questions. From the checkout root, regenerate the pinned manifest with `private_record/.venv-b200/bin/python competition/gemma12b/dev_dataset.py`. The manifest records the v2.0 training catalog used for the overlap checks. Milestone reports record the manifest SHA-256 and the exact task IDs.
 
 At each evaluation milestone, inspect the accepted group counts at each depth alongside the paired task scores. A deep group with uniform reward contributes no verifier gradient. One additional successful trial moves a four-task binary benchmark by 25 percentage points at that depth.
 
 ## Four-GPU online run
+
+Use `--update-trainer halo` to apply a verified receipt round through
+`DistributedAsyncEnvironmentalGRPOTrainer`. The mixed-domain controller owns rollout routing, the frozen customer,
+native grading and checkpoint reloads. Halo owns gradient accumulation, clipping and the optimizer step. The receipt
+adapter supplies the captured behavior log-probabilities directly as the old policy. It selects the token-normalized
+TRL `dapo` loss with `beta=0`, `scale_rewards=none`, `epsilon=0.20` and `epsilon_high=0.28`. One step counts every
+admitted sampled action in its denominator, including actions from zero-advantage trajectories.
+
+The stock E4B recipes select Halo automatically. The original 12B recipe uses the standalone updater for
+logit-delta guidance against its separate frozen reference. The standalone updater also supports manual replay of
+temperature-one top-k or top-p rollouts.
+
+The OPRD scorer preserves the student top-100 plus sampled-action support and projects the loss gradient against the
+detached-student reverse-KL direction. It recomputes head chunks for backward and reuses causal prefixes. The Inkling run
+keeps the legacy head precision after OPRD reaches zero. The stock E4B control uses Halo's vocabulary-tiled log-probability
+kernel. The trainer balances replay work across student replicas. With four GPUs, guidance uses three students and one
+frozen teacher. Pure GRPO uses all four for students. The replicas accumulate once per round and merge their gradients
+onto the primary student before Halo clips and steps its single AdamWBF16 optimizer. Adaptive replay can retain long
+checkpoints on GPUs without Adam state and retries an affected shard with host offload if needed.
+
+Resume on the same run directory and keep the original draw and evaluation flags. The first unfinished milestone runs
+before the controller draws another round. The model and AdamWBF16 state come from the last published checkpoint.
 
 From the repository root, use the local controller environment:
 
@@ -71,11 +107,51 @@ Update 1 replayed 1,335 calls and 821,606 sampled actions in 2 h 17 min. GPU 0 f
 
 A full-weight three-pass BF16 probe on B200 with a 32,768-token total sequence and 32 supervised actions completed a guided AdamW step in 35.50 seconds. Peaks were 137.32 GiB (student), 66.09 GiB (31B teacher) and 26.44 GiB (12B reference). This measures single-call replay with warmed optimizer state. A whole 128-episode round and a 32,768-action response have different head-projection and backbone costs. Measurements are in `private_record/phase1/jobs/oprd-b200-preflight/`.
 
+## Split rollouts across two containers
+
+See [shared rollouts on two hosts](SHARED-ROLLOUT.md) for queue setup and GPU assignment. The [replay guide](SHARED-REPLAY.md) covers both local training and the optional second host.
+
+Use one queue directory per training run. Both containers need the same checkout, checkpoint, catalog and episode paths on the shared filesystem. The trainer owns sampling, grading, replay and checkpoint publication. The auxiliary container runs one CPU watcher and launches localhost vLLM replicas only for an active round.
+
+Start the watcher from the repository root on the auxiliary host. The default policy observes 60 seconds of continuous idle time before admission.
+
+```bash
+tmux new-session -d -s halo-rollout 'private_record/phase1/agent-envs/tau2-venv/bin/python -u -m competition.gemma12b.mixed_rl.rollout_worker --queue private_record/phase1/queues/agent'
+```
+
+On the trainer, the v6 agent launcher uses `private_record/phase1/queues/agent` by default. It stops after 50 updates and linearly reduces OPRD guidance from 0.5 at update 1 to zero at update 30. Use `--local-only` to skip the queue or `--rollout-queue PATH` to select a different one. The v5 launcher still requires an explicit `--rollout-queue PATH` for shared collection.
+
+For a single-host reproduction, run `bash competition/gemma12b/mixed_rl/run_inkling_e4b_arch_v6_agent_12_20.sh --local-only` with a fresh `--run-dir`. It requires no helper, replay queue or network connection to another trainer. Shared backward is off by default even during shared rollout. The [optional replay protocol](SHARED-REPLAY.md) covers the full-round numerical and timing check in `--shared-replay balanced`, the bytewise comparison in `verify`, disk space, failure recovery and the limits of numerical reproducibility.
+
+```bash
+bash competition/gemma12b/mixed_rl/run_inkling_e4b_arch_v6_agent_12_20.sh
+```
+
+The trainer offers the checkpoint while its own replicas start. Both hosts prioritize two-pass App and Support, including TaskSync, AppWorld and airline. The trainer initially favors even draw indices locally and odd indices on the auxiliary host. Open slots take remaining work dynamically. A loading worker gets up to 90 seconds from local dispatch to take its first long draws. Each episode stays with one host for all tool calls. The trainer streams receipts into CPU grading for agent-only runs. SWE guests stay on the trainer, which finishes warming their patch caches before grading a mixed SWE round.
+
+The v6 agent launcher enables [`--rollout-tail-cutoff`](SHARED-ROLLOUT.md#limit-the-wait-for-the-final-v6-rollouts) for both shared and local training. Once six or fewer draws remain across both hosts, the trainer waits 180 seconds. It can then stop one- and two-pass draws across all training domains in this no-SWE run if each affected group has at least four successful verifier results. It records the decision in `tail-cutoff.json` and excludes `timeout_ungraded` outcomes from reward centering and replay. Pass `--no-rollout-tail-cutoff` to wait for every draw. Evaluations do not use the cutoff.
+
+Inspect `worker.json` in the queue for idle, loading or ready status, and `active.json` for the current assignments. The trainer reclaims unfinished work on withdrawal or after 45 seconds without a heartbeat. An auxiliary restart gets a new staging directory. Keep the round's `auxiliary/` tree with the canonical episode files for native regrading. The next round loads its published checkpoint and verifies its policy hash. If the worker is offline the trainer handles all draws.
+
+### Change GPU availability during a run
+
+The watcher reads `control.json` inside the queue every three seconds by default. To pause and release its GPUs, run from the repository root on either host
+
+```bash
+queue=private_record/phase1/queues/agent
+printf '%s\n' '{"enabled":false}' > "$queue/control.tmp"
+mv "$queue/control.tmp" "$queue/control.json"
+```
+
+Replace the JSON with `{"mode":"exclusive"}` to resume whole-container idle checks. To use a subset, set `{"mode":"idle_gpus","allowed_gpus":[1,3]}`. One available GPU can serve an actor, and a Support episode also needs a customer replica. For an explicit sharing budget, one example is `{"mode":"shared","allowed_gpus":[1,3],"gpu_memory_utilization":0.35,"reserve_mib":8192}`. The fraction sets the vLLM target per GPU. The model and its required context must fit within that budget.
+
+With the default exclusive policy, a foreign GPU process, an unverifiable owner or a failed GPU query withdraws the auxiliary session. Checks use polling, so competing allocations can occur between checks. The watcher keeps running after a pause. Stop the watcher with Ctrl-C in `tmux attach -t halo-rollout`.
+
 ## Detached student reference
 
 Use `--reference-source student` on the online launcher or before any `oprd100` subcommand. The default path for this mode is `private_record/phase1/mixed-rl/inkling-oprd100-split-qkv-student-ref`. Its checkpoint ledger records a distinct recipe. Each guided update also records its reference source in `oprd_update.json`.
 
-The updater reuses the active student forward at the trajectory's sampled depth. For the sampled action and the student top 100, it gathers the final student logits with gradients detached. It projects the GRPO gradient along the centered and normalized teacher-minus-student logit difference. The reverse-KL OPD gradient adds student-probability weighting to this difference. See [OPRD §2.1 and Appendix I](https://arxiv.org/html/2609.08798v2#A9).
+The updater reuses the active student forward at the trajectory's sampled depth. For the sampled action and the student top 100, it gathers the final student logits with gradients detached. It projects the GRPO gradient along the centered and normalized teacher-minus-student logit difference. The reverse-KL OPD gradient adds student-probability weighting to this difference. See [OPRD section 2.1 and Appendix I](https://arxiv.org/html/2609.08798v2#A9).
 
 Guided replay uses the 31B on one GPU and up to three student replicas. The two secondary student replicas divide host-offloaded calls beyond 32,768 input tokens. The primary holds the optimizer. From update 45 the zero guidance coefficient skips the teacher as well.
 
@@ -194,7 +270,7 @@ The participant stopped this experiment during the redrawn fourth rollout round.
 
 ## Dory E4B run
 
-Run each E4B variant on its own four-GPU server. Both launchers enable verified SWE sampling. They share the five-domain pool, rollout limits, full-loop backpropagation, reverse-KL guidance and optimizer schedule. [Dory uses a gated anchor recurrence](../looped/README.md#dory-style-e4b-checkpoint).
+Run each E4B variant on its own four-GPU server. Both launchers enable verified SWE sampling. They share the five-domain pool, rollout limits, full-loop backpropagation, reverse-KL guidance and optimizer schedule. [Dory uses a gated anchor recurrence](../looped/README.md#dory-e4b-v10-checkpoint).
 
 ```bash
 ./competition/gemma12b/mixed_rl/run_inkling_e4b.sh
@@ -210,10 +286,14 @@ Default run directories under `private_record/phase1/mixed-rl/` are `inkling-e4b
 ./competition/gemma12b/mixed_rl/run_e4b_no_swe.sh --student-model e4b
 ```
 
-The launcher starts Dory E4B from the converted base checkpoint. The `e4b` model selection starts Inkling E4B in its own run directory. These 100-update runs use eight problems apiece from Support, Research, App and Math·Science with eight rollouts per problem. Samples are distinct within a round. The frozen E4B zero-of-eight filter runs before drawing. The existing routing assigns 20 problems to one pass, six to two and six to three. All attempts for a problem share its assigned depth. Valid peers in a partially graded group keep their centered advantages when their rewards vary. Individual errors are appended to `grading-errors.jsonl` in the run directory.
+The launcher starts Dory E4B from the converted base checkpoint. The `e4b` model selection starts Inkling E4B in its own run directory. These 100-update runs use eight problems apiece from Support, Research, App and Math·Science with eight rollouts per problem. Samples are distinct within a round. The frozen E4B zero-of-eight filter runs before drawing. Routing assigns 20 problems to one pass, six to two and six to three. All attempts for a problem share its assigned depth. A partially graded group contributes only when it has at least four valid grades with varying rewards. Advantages are centered over those valid rewards. Individual errors are appended to `grading-errors.jsonl` in the run directory.
 
 `--last-pass-backprop` selects `loop_backprop_passes=1` for both model variants. Earlier Dory state or Inkling block messages enter the final pass as values. Gradients flow through the final pass, including its gate or readers, and the live prefix and suffix. The updater loads the repository forward for older E4B checkpoints and saves that implementation with new weights. The existing E4B optimizer, rollout caps and reverse-KL guidance schedule apply.
 
 The controller starts one student replica per depth and a frozen customer on the fourth GPU. It reassigns the customer GPU to a student depth when Support finishes and moves idle student capacity to outstanding depths. In the four-domain run, Support and the single-call Math·Science queue each use 24 rollout workers. Research and App each use 16. The serving endpoints enforce their own per-replica sequence limits.
 
 The latest checkpoint is available for rollout and resume. A rolling recovery checkpoint is retained every five optimizer updates. Evaluation runs at updates 20, 40, 60, 80 and 100 on fixed half panels for Support, Research, App, AIME and MMLU-Pro at depths one through three. A milestone checkpoint can be rotated out once its evaluation is complete and a newer recovery checkpoint has been published. The per-round history and evaluation reports remain available.
+
+### Inkling E4B ten-update experiment
+
+Run `./competition/gemma12b/mixed_rl/run_inkling_e4b_v2_full.sh` to start from the original converted Inkling E4B checkpoint and backpropagate through every executed pass. The launcher pins [RL data v2.0](MIXED-RL.md#rl-data-pool-v20) with 0/8 exclusion and uses a constant learning rate of `1e-6`. It uses the 45-update OPRD coefficient schedule and evaluates the fixed half panels at all three depths after update 10.

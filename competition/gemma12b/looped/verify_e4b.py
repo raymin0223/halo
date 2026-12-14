@@ -11,8 +11,18 @@ from PIL import Image
 from torch.nn import functional as F
 from transformers import AutoProcessor
 
+from competition.gemma12b.looped.inkling_layout import e4b_loop_layout
 from competition.gemma12b.looped.verify import extended_inputs, inputs_for, max_abs, reader_grad_norms
 from halo.model_loading.model_preparation import auto_load_model
+
+
+def model_loop_layout(model):
+    config = model.config
+    return e4b_loop_layout(
+        getattr(config, "inkling_arch_version", "1.0"),
+        getattr(config, "loop_variant", "inkling"),
+        pass_specific_ple=getattr(config, "inkling_pass_specific_ple", False),
+    )
 
 
 @torch.no_grad()
@@ -20,7 +30,7 @@ def readouts(model, prompt, suffix, passes):
     full = model(**extended_inputs(prompt, suffix), use_cache=False).logits
     prefill = model(**prompt, use_cache=True)
     cache = prefill.cache
-    expected_slots = 42 + 12 * (passes - 1)
+    expected_slots = 42 + model_loop_layout(model).core_layers * (passes - 1)
     assert len(cache.layers) == expected_slots
     decoded = []
     length = prompt["input_ids"].shape[1]
@@ -47,7 +57,12 @@ def readouts(model, prompt, suffix, passes):
 @torch.no_grad()
 def observe_shared_kv(model, prompt):
     """Record native suffix inputs with recurrent feedback active and the cache populated."""
-    layers = model.model.language_model.layers
+    text = model.model.language_model
+    layers = text.layers
+    layout = model_loop_layout(model)
+    core_start = layout.core_start
+    passes = model.config.loop_num_passes
+    separate_ple = layout.pass_specific_ple and passes == 2
     stored = {"sliding_attention": [], "full_attention": []}
     visits = [0] * len(layers)
     consumed = []
@@ -61,7 +76,7 @@ def observe_shared_kv(model, prompt):
     def consume(attention, args, kwargs):
         kind = attention.layer_type
         states = kwargs["shared_kv_states"][kind]
-        assert len(stored[kind]) == 3
+        assert len(stored[kind]) == passes
         for actual, final in zip(states, stored[kind][-1], strict=True):
             assert actual.data_ptr() == final.data_ptr()
         consumed.append(attention.layer_idx)
@@ -77,29 +92,31 @@ def observe_shared_kv(model, prompt):
                 visits[index] += 1
 
             hooks.enter_context(layer.per_layer_input_gate.register_forward_hook(bump))
+            if separate_ple and core_start <= i < 24:
+                hooks.enter_context(layer.second_pass_ple.per_layer_input_gate.register_forward_hook(bump))
         for i in (22, 23):
             hooks.enter_context(layers[i].self_attn.register_forward_hook(record_kv, with_kwargs=True))
         for layer in layers[24:]:
             hooks.enter_context(layer.self_attn.register_forward_pre_hook(consume, with_kwargs=True))
         hooks.enter_context(layers[13].register_forward_pre_hook(observe_input, with_kwargs=True))
-        hooks.enter_context(
-            layers[13].per_layer_input_gate.register_forward_pre_hook(
-                lambda _module, args: gate_inputs.append(args[0])
-            )
-        )
-        hooks.enter_context(
-            model.model.language_model.per_layer_model_projection.register_forward_hook(
-                lambda _module, _args, _output: projected.append(1)
-            )
-        )
-        model(**prompt, use_cache=True, loop_num_passes=3)
-    assert visits == [1] * 12 + [3] * 12 + [1] * 18
+        gates = [layers[13].per_layer_input_gate]
+        projections = [text.per_layer_model_projection]
+        if separate_ple:
+            gates.append(layers[13].second_pass_ple.per_layer_input_gate)
+            projections.append(text.second_pass_per_layer_model_projection)
+        for gate in gates:
+            hooks.enter_context(gate.register_forward_pre_hook(lambda _module, args: gate_inputs.append(args[0])))
+        for projection in projections:
+            hooks.enter_context(projection.register_forward_hook(lambda _module, _args, _output: projected.append(1)))
+        model(**prompt, use_cache=True)
+    assert visits == [1] * core_start + [passes] * (24 - core_start) + [1] * 18
     assert consumed == list(range(24, 42))
-    assert len({v.data_ptr() for v in ple_vectors}) == 1 and len(ple_vectors) == 3
-    assert len(projected) == 1 and len(gate_inputs) == 3
+    ple_banks = 2 if separate_ple else 1
+    assert len({v.data_ptr() for v in ple_vectors}) == ple_banks and len(ple_vectors) == passes
+    assert len(projected) == ple_banks and len(gate_inputs) == passes
     assert not torch.equal(gate_inputs[0], gate_inputs[-1])
     for pairs in stored.values():
-        assert len(pairs) == 3
+        assert len(pairs) == passes
         for stream in (0, 1):
             assert not torch.equal(pairs[0][stream], pairs[-1][stream])
     return {"physical_gate_calls": visits, "suffix_consumers_verified": len(consumed)}
@@ -107,7 +124,8 @@ def observe_shared_kv(model, prompt):
 
 def reader_probe(model, prompt, suffix):
     model.eval().requires_grad_(False)
-    core = model.model.language_model.layers[12:24]
+    text = model.model.language_model
+    core = text.layers[model_loop_layout(model).core_start : 24]
     readers = [reader for layer in core for reader in (layer.attention_readers, layer.mlp_reader)]
     for reader in readers:
         reader.requires_grad_(True)
@@ -122,15 +140,15 @@ def reader_probe(model, prompt, suffix):
     for iteration in (0, 1):
         reader_outputs.clear()
         with core[0].attention_readers.register_forward_hook(keep_output):
-            output = model(**prompt, loop_num_passes=3, use_cache=False, logits_to_keep=1)
+            output = model(**prompt, use_cache=False, logits_to_keep=1)
             F.cross_entropy(output.logits[:, -1].float(), suffix[:, 0]).backward()
-        assert len(reader_outputs) == 2
+        assert len(reader_outputs) == model.config.loop_num_passes - 1
         if iteration == 1:
             assert all(t.grad is not None and t.grad.abs().max() > 0 for t in reader_outputs)
         gradients[iteration] = {}
         for name in ("gain", "forget", "query", "down"):
             norms = reader_grad_norms(readers, name)
-            assert len(norms) == 48
+            assert len(norms) == 4 * text.loop_layout.core_layers
             if iteration == 0 and name in ("query", "down"):
                 assert max(norms) == 0
             else:
@@ -156,6 +174,9 @@ def dory_probe(model, prompt, suffix):
 
 
 def verify(base, checkpoint):
+    config = json.loads((Path(checkpoint) / "config.json").read_bytes())
+    if config.get("loop_variant") == "dory" and config.get("loop_boundary", "anchor_gated") != "anchor_gated":
+        raise ValueError("E4B Dory requires the anchor_gated loop boundary.")
     processor = AutoProcessor.from_pretrained(base, local_files_only=True)
     cases = {"text": inputs_for(processor), "image": inputs_for(processor, Image.new("RGB", (96, 64), "red"))}
     audio_prompt = processor.apply_chat_template(
@@ -182,7 +203,7 @@ def verify(base, checkpoint):
     del stock
     model = auto_load_model(str(checkpoint), trust_remote_code=True, **options).eval()
     errors = {}
-    for depth in (1, 2, 3):
+    for depth in range(1, model_loop_layout(model).max_passes + 1):
         model.set_loop_passes(depth)
         for name, prompt in cases.items():
             actual = readouts(model, prompt, suffix, depth)

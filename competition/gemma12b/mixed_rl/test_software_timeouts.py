@@ -150,10 +150,10 @@ def test_incomplete_native_batch_preserves_verified_peer_scores(tmp_path, monkey
         for rollout, patch in zip(group["rollouts"], diffs, strict=True)
     ]
     (graded,) = rewards.adjudicate(manifest, tasks, receipts, workers=1, round_folder=tmp_path / "round")
-    assert graded["status"] == "update"
+    assert graded["status"] == "invalid_group" and graded["graded_rollouts"] == 3
     bad, right, slow, wrong, missing, duplicate = graded["outcomes"]
-    assert right == duplicate == {"raw": 1, "reward": 1, "advantage": 1 - 2 / 3}
-    assert wrong == {"raw": 0, "reward": 0, "advantage": -2 / 3}
+    assert right == duplicate == {"raw": 1, "reward": 1}
+    assert wrong == {"raw": 0, "reward": 0}
     assert slow == {"error": SWE_TEST_TIMEOUT}
     assert bad == missing == {"error": "RuntimeError: Native SWE batch incomplete for issue (worker exit 1)"}
 

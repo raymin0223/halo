@@ -27,6 +27,10 @@ from competition.gemma12b.mixed_rl.software_limits import NATIVE_TEST_SECONDS, p
 SWE = pool.BASE / "software"
 DRIVER = SWE / "gold-preflight-20261205/run.py"
 DIFFICULTY = ("easy", "medium", "hard")
+# The original Korean TSV export fixes both the column names and the pending status.
+SNAPSHOT_TASK_ID = "\ubb38\ud56d ID"
+SNAPSHOT_STATUS = "\uac80\uc99d \uc0c1\ud0dc"
+SNAPSHOT_UNINSPECTED = "\uac80\uc0ac \uae30\ub85d \uc5c6\uc74c"
 
 
 def read(path):
@@ -38,7 +42,9 @@ def plan(queue, snapshot):
     tasks = {row["id"]: row for row in rows if row["domain"] == "software"}
     with snapshot.open(encoding="utf-8-sig", newline="") as stream:
         pending = [
-            row["문항 ID"] for row in csv.DictReader(stream, delimiter="\t") if row["검증 상태"] == "검사 기록 없음"
+            row[SNAPSHOT_TASK_ID]
+            for row in csv.DictReader(stream, delimiter="\t")
+            if row[SNAPSHOT_STATUS] == SNAPSHOT_UNINSPECTED
         ]
     if not pending or len(set(pending)) != len(pending) or set(pending) - tasks.keys():
         raise ValueError("Expected distinct uninspected IDs from the active SWE pool")

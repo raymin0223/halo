@@ -76,10 +76,19 @@ def evaluate(step):
         scores = {}
         for row in rows:
             source, uid = row["source"], row["id"]
+            hit_output_limit = data["token_usage"][uid]["hit_output_limit"]
             scores.setdefault(source, Counter()).update(
                 total=1,
-                correct=int(correct(source, data["predictions"][uid], refs[uid], mmlu_pro_extraction=True)),
-                output_limit=int(data["token_usage"][uid]["hit_output_limit"]),
+                correct=int(
+                    correct(
+                        source,
+                        data["predictions"][uid],
+                        refs[uid],
+                        mmlu_pro_extraction=True,
+                        finish_reason="length" if hit_output_limit else "stop",
+                    )
+                ),
+                output_limit=int(hit_output_limit),
             )
         report[label] = scores
     save(JOB / f"quick-comparison-{step}.json", report)

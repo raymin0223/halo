@@ -9,6 +9,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from competition.gemma12b.mixed_rl.pool import atomic, canonical, digest
+from competition.gemma12b.native_e4b import is_stock_e4b
 
 RECOVERY_UPDATE_INTERVAL = 2
 PERMANENT_UPDATE_INTERVAL = 20
@@ -20,6 +21,8 @@ def _read(path):
 
 def modeling_file(config):
     """Return the local model module declared by the checkpoint config."""
+    if is_stock_e4b(config):
+        return None
     target = config.get("auto_map", {}).get("AutoModelForImageTextToText", "")
     module, _, class_name = target.partition(".")
     if module not in {"modeling_looped_gemma", "modeling_looped_e4b"} or not class_name.isidentifier():
@@ -38,9 +41,15 @@ def _check_files(path):
         "tokenizer_config.json",
         "chat_template.jinja",
         "processor_config.json",
-        "loop_readers.py",
-        modeling_file(_read(config)),
     ]
+    metadata = _read(config)
+    module = modeling_file(metadata)
+    if module is not None:
+        files.extend(("loop_readers.py", module))
+        if module == "modeling_looped_e4b.py" and (
+            "inkling_arch_version" in metadata or (path / "inkling_layout.py").exists()
+        ):
+            files.append("inkling_layout.py")
     index = path / "model.safetensors.index.json"
     if index.exists():
         if index.is_symlink():
@@ -58,19 +67,48 @@ def _check_files(path):
 class CheckpointRun:
     """The caller holds the run lock from selecting the student through atomic checkpoint publication."""
 
-    def __init__(self, root, base, recipe_id, *, recovery_interval=RECOVERY_UPDATE_INTERVAL, milestone_evaluated=None):
+    def __init__(
+        self,
+        root,
+        base,
+        recipe_id,
+        *,
+        recovery_interval=RECOVERY_UPDATE_INTERVAL,
+        milestone_evaluated=None,
+        keep_eval_checkpoints=False,
+        archive_model_every=None,
+        latest_optimizer_only=False,
+    ):
         self.root, self.base = root, base
         self.recovery_interval = recovery_interval
         self.milestone_evaluated = milestone_evaluated
         owner = root / "owner.json"
-        if not owner.exists():
+        new_owner = not owner.exists()
+        if new_owner:
             if any(root.iterdir()):
                 raise ValueError(f"Checkpoint directory already contains unowned files: {root}")
-            atomic(owner, canonical({"recipe": recipe_id, "base": str(base), "id": uuid4().hex}))
-        info = _read(owner)
+            info = {"recipe": recipe_id, "base": str(base), "id": uuid4().hex}
+        else:
+            info = _read(owner)
         if (info["recipe"], info["base"]) != (recipe_id, str(base)):
             raise ValueError("Checkpoint run belongs to a different base or recipe")
+        enable_milestone_retention = keep_eval_checkpoints and not info.get("keep_eval_checkpoints", False)
+        if enable_milestone_retention:
+            info["keep_eval_checkpoints"] = True
+        if archive_model_every is not None and archive_model_every < 1:
+            raise ValueError("The model archive interval must be positive")
+        change_archive_interval = archive_model_every is not None and archive_model_every != info.get("archive_model_every")
+        if change_archive_interval:
+            info["archive_model_every"] = archive_model_every
+        enable_latest_optimizer_only = latest_optimizer_only and not info.get("latest_optimizer_only", False)
+        if enable_latest_optimizer_only:
+            info["latest_optimizer_only"] = True
+        if new_owner or enable_milestone_retention or change_archive_interval or enable_latest_optimizer_only:
+            atomic(owner, canonical(info))
         self.owner_id = info["id"]
+        self.keep_eval_checkpoints = info.get("keep_eval_checkpoints", False)
+        self.archive_model_every = info.get("archive_model_every")
+        self.latest_optimizer_only = info.get("latest_optimizer_only", False)
         self.history = root / "history"
         if self.history.is_symlink():
             raise ValueError("Unexpected symlink in checkpoint history")
@@ -178,13 +216,15 @@ class CheckpointRun:
             raise ValueError(f"Unrecognized checkpoint: {path}")
 
     def _prune(self):
-        recovery = self.update // self.recovery_interval * self.recovery_interval
+        recovery = None
+        if not self.keep_eval_checkpoints and not self.latest_optimizer_only:
+            recovery = self.update // self.recovery_interval * self.recovery_interval
         for r in self.records.values():
             n = r["next_update"]
             if not r["metrics"]["updated"] or n in (recovery, self.update):
                 continue
-            if n % PERMANENT_UPDATE_INTERVAL == 0 and (
-                self.milestone_evaluated is None or not self.milestone_evaluated(n)
+            if not self.latest_optimizer_only and n % PERMANENT_UPDATE_INTERVAL == 0 and (
+                self.keep_eval_checkpoints or self.milestone_evaluated is None or not self.milestone_evaluated(n)
             ):
                 continue
             path = self.path(n)
@@ -194,6 +234,9 @@ class CheckpointRun:
                     self._check_owned(path, r)
                 except (ValueError, OSError):
                     warnings.warn(f"Leaving a modified checkpoint at {path}", stacklevel=2)
+                    continue
+                if self.archive_model_every and n % self.archive_model_every == 0:
+                    (path / "optimizer.pt").unlink(missing_ok=True)
                     continue
                 if trash.exists() or trash.is_symlink():
                     warnings.warn(f"Leaving occupied retirement path {trash}", stacklevel=2)
@@ -205,7 +248,15 @@ class CheckpointRun:
 
 @contextmanager
 def checkpoint_run(
-    run_dir: Path, base: Path, recipe_id: str, *, recovery_interval=RECOVERY_UPDATE_INTERVAL, milestone_evaluated=None
+    run_dir: Path,
+    base: Path,
+    recipe_id: str,
+    *,
+    recovery_interval=RECOVERY_UPDATE_INTERVAL,
+    milestone_evaluated=None,
+    keep_eval_checkpoints=False,
+    archive_model_every=None,
+    latest_optimizer_only=False,
 ):
     """Open or resume the experiment's isolated checkpoint ledger; serialize duplicate invocations."""
     run_dir, base = run_dir.resolve(), base.resolve()
@@ -217,5 +268,12 @@ def checkpoint_run(
         fcntl.flock(lock, fcntl.LOCK_EX)
         root.mkdir(exist_ok=True)
         yield CheckpointRun(
-            root, base, recipe_id, recovery_interval=recovery_interval, milestone_evaluated=milestone_evaluated
+            root,
+            base,
+            recipe_id,
+            recovery_interval=recovery_interval,
+            milestone_evaluated=milestone_evaluated,
+            keep_eval_checkpoints=keep_eval_checkpoints,
+            archive_model_every=archive_model_every,
+            latest_optimizer_only=latest_optimizer_only,
         )

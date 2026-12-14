@@ -1,0 +1,16 @@
+{
+  "scope": "Descriptive replay of training inputs with the update 19 checkpoint. The episode selection differs from the development depth comparison.",
+  "selection": "One two-pass episode per two-pass task in training round 20. First two student calls and up to 128 response tokens per call.",
+  "episodes": 20,
+  "calls": 40,
+  "prediction_positions": 4272,
+  "layers_one_based": [
+    7,
+    24
+  ],
+  "heads_per_layer": 8,
+  "metric": "Mean total variation over positions, repeated layers and query heads. For each row, half the sum of absolute differences in attention probabilities.",
+  "message_vs_reference_in_pass_2": 0.00812158410364085,
+  "message_vs_actual_pass_1": 0.06390549490979096,
+  "source_summary_sha256": "6c05b8a44a83e3d133fa037e82e4b923e9324d06134ab7edfcd00576114de40e"
+}

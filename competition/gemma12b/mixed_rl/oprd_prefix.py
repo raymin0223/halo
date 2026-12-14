@@ -10,9 +10,9 @@ if TYPE_CHECKING:
     from competition.gemma12b.mixed_rl.oprd_replay import ReplayTurn
 
 
-def can_reuse_prefixes(model):
+def can_reuse_prefixes(model_or_config):
     """Check that plain-text Gemma predictors are causal and length-independent."""
-    config = getattr(model, "config", None)
+    config = getattr(model_or_config, "config", model_or_config)
     if getattr(config, "model_type", None) not in {"gemma4", "gemma4_unified"}:
         return False
     text = config.get_text_config()

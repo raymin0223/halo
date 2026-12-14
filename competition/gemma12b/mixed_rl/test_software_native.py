@@ -1,14 +1,24 @@
 """Regression checks for overlapping SWE-smith pytest file lists."""
 
 import json
+import os
+import subprocess
+import sys
 from contextlib import contextmanager
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
 
 from competition.gemma12b.mixed_rl import software_evidence, software_offline_data, software_reward
 from competition.gemma12b.mixed_rl.software_limits import MODIN_PATCH_CPUS_SETUP
-from competition.gemma12b.mixed_rl.software_native import go_reset_control_command, unique_pytest_files
+from competition.gemma12b.mixed_rl.software_native import (
+    dvc_celery_test_command,
+    go_reset_control_command,
+    pydantic_test_command,
+    smith_python_path,
+    unique_pytest_files,
+)
 from competition.gemma12b.mixed_rl.software_reward import (
     ARROW_NATIVE_ORDER_CASE,
     TENACITY_NATIVE_ORDER_CASE,
@@ -36,6 +46,41 @@ def test_custom_selector_is_preserved():
     prefix = "pytest -k"
     original = ('pytest -k "a or b"', ["a", "b"])
     assert unique_pytest_files(lambda *a, **kw: original, prefix, {}) == original
+
+
+def test_pydantic_reuses_only_the_matching_locked_environment():
+    prefix = "/root/.local/bin/uv run pytest --disable-warnings --color=no --tb=no --verbose"
+    original = prefix + " tests/test_types.py"
+    command, paths = pydantic_test_command(lambda *_a, **_kw: (original, ["tests/test_types.py"]), prefix, {})
+    assert paths == ["tests/test_types.py"]
+    assert "| sha256sum --check --status; then" in command
+    assert "/testbed/.venv/bin/python -c" in command
+    assert command.endswith(f"else\n  {original}\nfi")
+    assert original.replace("uv run ", "uv run --no-sync --offline ") in command
+    subprocess.run(["bash", "-n"], input=command, text=True, check=True)
+
+
+def test_dvc_trace_keeps_the_original_bound_command():
+    prefix = "pytest --verbose --tb=no"
+    profile = SimpleNamespace(get_test_cmd=lambda *_a, **_kw: (prefix + " test_queue.py", ["test_queue.py"]))
+    profile.get_test_cmd = partial(dvc_celery_test_command, profile.get_test_cmd, prefix)
+    assert profile.get_test_cmd({}) == ("pytest --verbose --tb=long test_queue.py", ["test_queue.py"])
+
+
+def test_dvc_cli_imports_stdlib_copy_from_a_temp_repo(tmp_path):
+    workspace = tmp_path / "dvc-repo"
+    workspace.mkdir()
+    (workspace / "copy.py").write_text("raise RuntimeError('DVC test script imported as stdlib')\n")
+    cli = tmp_path / "command.py"
+    cli.write_text("import logging.handlers\n")
+    python_path = smith_python_path(["/opt"], ":/vendor:", software_reward.DVC_CELERY_SETUP)
+    assert python_path == "/opt:/vendor"
+    subprocess.run(
+        [sys.executable, "-S", str(cli)],
+        cwd=workspace,
+        env={**os.environ, "PYTHONPATH": python_path},
+        check=True,
+    )
 
 
 def test_monai_bootstrap_stages_only_the_missing_pinned_wheels(tmp_path, monkeypatch):
@@ -147,8 +192,15 @@ def test_autograd_numpy_dispatch_is_bound_to_the_exact_fixture(monkeypatch, chan
 
 
 @pytest.mark.parametrize("changed", [None, "public_image", "image_id"])
-def test_modin_patch_cpu_setup_binds_the_exact_smith_image(monkeypatch, changed):
-    image, image_digest = software_reward.MODIN_RAY_IMAGE
+@pytest.mark.parametrize(
+    ("image_pin", "runtime_setup"),
+    [
+        (software_reward.MODIN_RAY_IMAGE, MODIN_PATCH_CPUS_SETUP),
+        (software_reward.PYDANTIC_UV_IMAGE, software_reward.PYDANTIC_UV_SETUP),
+    ],
+)
+def test_runtime_setup_binds_the_exact_smith_image(monkeypatch, changed, image_pin, runtime_setup):
+    image, image_digest = image_pin
     pin = {"public_image": image, "image_id": image_digest, "fixture_sha256": "fixture"}
     if changed is not None:
         pin[changed] = "different"
@@ -157,11 +209,11 @@ def test_modin_patch_cpu_setup_binds_the_exact_smith_image(monkeypatch, changed)
     monkeypatch.setattr(software_reward, "legacy_binding", dict)
     monkeypatch.setattr(software_reward, "fixture", lambda: (None, {"loaded_daemon_image_id": "default"}, None))
 
-    native_row, binding = software_reward.native_inputs("modin-case")
+    native_row, binding = software_reward.native_inputs("smith-case")
 
     assert native_row == row
     assert binding["gate_spec_sha256"] == digest(smith_gate_spec(row, pin))
-    assert binding.get("runtime_setup") == (MODIN_PATCH_CPUS_SETUP if changed is None else None)
+    assert binding.get("runtime_setup") == (runtime_setup if changed is None else None)
 
 
 def test_go_reset_control_runs_the_required_test_and_the_full_suite():

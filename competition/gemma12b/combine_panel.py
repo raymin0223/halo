@@ -15,6 +15,7 @@ from pathlib import Path
 from evaluate import BUDGET, correct, mmlu_pro_answer, save, selected
 from fetch import ROOT
 from panel import OUT, SEED, digest, lines, read_lines
+from panel_http import EVALUATOR_FILES, evaluator_digest
 
 HERE = Path(__file__).resolve().parent
 
@@ -33,24 +34,28 @@ def functions(source, names):
 
 
 def verify_code(original, replacement, old_ref):
-    """Compare the code that formed requests and interpreted answers at the two revisions."""
+    """Verify the original request code before rescoring both components together."""
     if re.fullmatch(r"[0-9a-f]{7,40}", old_ref) is None:
         raise ValueError("Supply the original run's hexadecimal Git commit.")
-    previous, current = [], []
-    for name, names in (
-        ("panel_http.py", {"post_item"}),
-        ("evaluate.py", {"correct", "final_text", "mmlu_pro_answer"}),
-    ):
+    scorer_path = (HERE / "answer_scoring.py").relative_to(ROOT)
+    has_shared_scorer = subprocess.check_output(
+        ["git", "-C", str(ROOT), "ls-tree", "--name-only", old_ref, "--", str(scorer_path)],
+        text=True,
+    ).strip()
+    previous = []
+    for name in EVALUATOR_FILES:
         path = HERE / name
+        if name == "answer_scoring.py" and not has_shared_scorer:
+            continue
         old = subprocess.check_output(
             ["git", "-C", str(ROOT), "show", f"{old_ref}:{path.relative_to(ROOT)}"], text=True
         )
-        new = path.read_text()
-        if functions(old, names) != functions(new, names) or functions(old, names).keys() != names:
-            raise ValueError(f"Request generation or scoring code differs between runs: {name}")
+        if name == "panel_http.py":
+            old_post = functions(old, {"post_item"})
+            if not old_post or old_post != functions(path.read_text(), {"post_item"}):
+                raise ValueError("Request generation differs between runs.")
         previous.append(old)
-        current.append(new)
-    if digest("".join(previous)) != original["evaluator"] or digest("".join(current)) != replacement["evaluator"]:
+    if digest("".join(previous)) != original["evaluator"] or evaluator_digest() != replacement["evaluator"]:
         raise ValueError("Evaluator hashes do not match the supplied original and current code.")
 
 
@@ -124,7 +129,7 @@ def combine(original_path, replacement_path, output, original_code_ref):
         result["token_usage"][key] = usage
         totals[dataset].update(
             n=1,
-            correct=int(correct(dataset, raw["answer"], refs[key], True)),
+            correct=int(correct(dataset, raw["answer"], refs[key], True, finish_reason=raw["finish_reason"])),
             output_limit=int(usage["hit_output_limit"]),
         )
         if dataset == "mmlu":

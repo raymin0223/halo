@@ -1,0 +1,27 @@
+{
+  "update": 43,
+  "files": [
+    "modeling_looped_e4b.py",
+    "loop_readers.py",
+    "inkling_layout.py",
+    "config.json",
+    "generation_config.json",
+    "processor_config.json",
+    "chat_template.jinja",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "model.safetensors"
+  ],
+  "sha256": {
+    "modeling_looped_e4b.py": "ef3fdf8bfd508a3d28f88fc017b47b9fc393d7963570da2eea81ed61c814e483",
+    "loop_readers.py": "07c6dc204805d04f3022c2b05af1a9d4fa1d79c8512e41851175a8877b52d715",
+    "inkling_layout.py": "ccad0abf40739a5bc828e47acf708e2a2b20b8606620a9a12dff6cb890601cfc",
+    "config.json": "f1ef2de8ff681363884d4fd720b7c81b2a8fd0730fd98e1c431f90a289b5a7cb",
+    "generation_config.json": "e594bf1dd6c1066b9f15f20944129283f5592888616237a4766b4b896421ea4b",
+    "processor_config.json": "32bdf45d2ad4cc29a0822ddd157a182de76644f0419a6228d151495256e9813c",
+    "chat_template.jinja": "0a2c8073c878ab1da004bee933a998606537bbb62016310352c7285c3f01c5b5",
+    "tokenizer.json": "91d9cf86906f78e197021fda88214d448e5c120665d0243a8e776e046986c6bc",
+    "tokenizer_config.json": "9f4fec4b1dc6ecddf8f4a92e9caea5971c0e67d81309f3f9066a2bee8c362633",
+    "model.safetensors": "c0622d713e32a0d14fa42ea89afcc72269d51ba37f2a60b700558a9dbb4a6d8d"
+  }
+}

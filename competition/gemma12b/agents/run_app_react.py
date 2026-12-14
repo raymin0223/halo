@@ -14,8 +14,8 @@ from tempfile import mkdtemp
 from urllib.parse import urlparse
 
 import requests
-from app import APPWORLD, BUNDLE, OUTPUT, STORE, checksum, prepare, save
-from app_react import MAX_STEPS, PROMPT_SHA256, REVISION, prepare_prompt, run_episode
+from app import APPWORLD, BUNDLE, OUTPUT, STORE, checksum, prepare, save, split_ids
+from app_react import APPWORLD_PROMPTS, DEFAULT_APPWORLD_MODE, MAX_STEPS, REVISION, episode_prompt, run_episode
 from serving import checkpoint_context
 
 HERE = Path(__file__).resolve().parent
@@ -80,6 +80,7 @@ class RecordedSession(requests.Session):
 def evaluate_task(args, key, smoke=False):
     from appworld_world import begin  # noqa: PLC0415 - only the task worker needs the sandbox
 
+    mode = args.appworld_mode
     out = args.output / "train-smoke" if smoke else args.output
     dest = out / "tasks" / f"{key}.json"
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -98,19 +99,26 @@ def evaluate_task(args, key, smoke=False):
             count += 1
             save(progress / f"{key}.json", {"id": key, "steps": count, "last_update": now()})
 
-        with RecordedSession(out / "responses" / key) as session, begin(key, root) as world:
+        with (
+            RecordedSession(out / "responses" / key) as session,
+            begin(key, root, preload_strptime=mode == "fixed") as world,
+        ):
             result = run_episode(
                 world,
                 args,
                 session,
                 key,
                 max_steps=8 if smoke else MAX_STEPS,
+                max_episode_output_tokens=None if smoke else getattr(args, "max_episode_output_tokens", None),
                 on_step=on_step,
                 stop_after_feedback=smoke,
+                appworld_mode=mode,
             )
         save(dest, result)
     if (
         result["id"] != key
+        or result.get("appworld_mode", "original") != mode
+        or result.get("prompt_sha256", APPWORLD_PROMPTS["original"]) != APPWORLD_PROMPTS[mode]
         or result["score"] not in (0, 1)
         or result["num_tests"] < 1
         or result["score"] != int(result["passed_tests"] == result["num_tests"])
@@ -121,7 +129,16 @@ def evaluate_task(args, key, smoke=False):
     return key, result["score"]
 
 
-def run(args, *, seed=42, task_ids=None):
+def evaluate_worker_task(args, key):
+    try:
+        return evaluate_task(args, key)
+    except Exception as exc:
+        # Upstream exceptions can contain dynamically defined model classes.
+        # Send a serializable exception while retaining the worker traceback.
+        raise RuntimeError(f"{type(exc).__name__}: {exc}") from exc
+
+
+def run(args, *, seed=42, task_ids=None, split="compare"):
     url = urlparse(args.base_url)
     if url.scheme != "http" or url.hostname not in {"127.0.0.1", "localhost", "::1"} or url.path.rstrip("/") != "/v1":
         raise ValueError("Expected a local /v1 model endpoint")
@@ -138,6 +155,10 @@ def run(args, *, seed=42, task_ids=None):
         raise ValueError("Unexpected model checkpoint or context length")
     dev, blind = prepare()
     ids = [r["id"] for r in dev]
+    if split == "test" and task_ids is not None:
+        ids = split_ids("test_normal") + split_ids("test_challenge")
+    elif split != "compare":
+        raise ValueError(f"Unsupported AppWorld panel: {split}")
     pilot = pilot_ids(dev)
     pilot_mode = task_ids is None and args.stage == "pilot"
     if task_ids is None:
@@ -151,14 +172,13 @@ def run(args, *, seed=42, task_ids=None):
             raise ValueError("Expected nonempty, distinct AppWorld dev task IDs")
         unknown = sorted(set(selected) - set(ids))
         if unknown:
-            raise ValueError(f"AppWorld task IDs outside the dev panel: {unknown}")
+            raise ValueError(f"AppWorld task IDs outside the {split} panel: {unknown}")
         workers = min(args.workers, len(selected), MAX_WORKERS)
     train = (STORE / "data/datasets/train.txt").read_text().splitlines()[0].partition(":")[0]
     if train.partition("_")[0] in {x["group"] for x in dev + blind}:
         raise ValueError("Train smoke overlaps a reserved scenario")
-    prompt = prepare_prompt()
-    if checksum(prompt) != PROMPT_SHA256:
-        raise ValueError("Upstream ReAct prompt mismatch")
+    args.appworld_mode = getattr(args, "appworld_mode", DEFAULT_APPWORLD_MODE)
+    prompt = episode_prompt(args.appworld_mode)
     files = [
         Path(__file__),
         HERE / "app.py",
@@ -168,7 +188,7 @@ def run(args, *, seed=42, task_ids=None):
     ]
     protocol = {
         "method": "python-react-50",
-        "split": "compare",
+        "split": split,
         "ids": ids if task_ids is None else selected,
         "seed": seed,
         "attempts_per_task": 1,
@@ -186,11 +206,15 @@ def run(args, *, seed=42, task_ids=None):
         "top_k": 64,
         "vllm": version.json()["version"],
         "upstream_revision": REVISION,
-        "prompt_sha256": PROMPT_SHA256,
+        "appworld_mode": args.appworld_mode,
+        "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
         "implementations": {p.name: checksum(p) for p in files},
         "train_smoke": train,
         "pilot_ids": pilot,
     }
+    max_episode_output_tokens = getattr(args, "max_episode_output_tokens", None)
+    if max_episode_output_tokens is not None:
+        protocol["max_episode_output_tokens"] = max_episode_output_tokens
     out = args.output
     proto = out / "protocol.json"
     if proto.exists() and json.loads(proto.read_bytes()) != protocol:
@@ -212,7 +236,7 @@ def run(args, *, seed=42, task_ids=None):
     errors = {}
     print(f"Verified train feedback; evaluating {len(selected)} dev episodes with {workers} workers", flush=True)
     with ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn")) as pool:
-        futures = {pool.submit(evaluate_task, args, key): key for key in selected}
+        futures = {pool.submit(evaluate_worker_task, args, key): key for key in selected}
         for future in as_completed(futures):
             key = futures[future]
             try:
@@ -225,13 +249,19 @@ def run(args, *, seed=42, task_ids=None):
             print(f"AppWorld {len(scores)}/{len(selected)} {key} score={scores[key]}", flush=True)
     if errors or set(scores) != set(selected):
         raise RuntimeError(f"Missing AppWorld results for {sorted(set(selected) - set(scores))}")
+    result = {
+        "scores": scores,
+        "metrics": {"tgc": sum(scores.values()) / len(selected)},
+        "appworld_mode": args.appworld_mode,
+        "prompt_sha256": protocol["prompt_sha256"],
+    }
     if pilot_mode:
-        save(out / "pilot-scores.json", {"scores": scores, "metrics": {"tgc": sum(scores.values()) / len(pilot)}})
+        save(out / "pilot-scores.json", result)
         times.setdefault("pilot_finished_at", now())
         save(timing, times)
         (out / "errors.json").unlink(missing_ok=True)
         return
-    save(out / "scores.json", {"scores": scores, "metrics": {"tgc": sum(scores.values()) / len(selected)}})
+    save(out / "scores.json", result)
     times.setdefault("dev_finished_at", now())
     times["dev_elapsed_seconds"] = (
         datetime.fromisoformat(times["dev_finished_at"]) - datetime.fromisoformat(times["dev_started_at"])
@@ -249,6 +279,8 @@ if __name__ == "__main__":
     parser.add_argument("--weights", required=True)
     parser.add_argument("--workers", type=int, choices=range(1, MAX_WORKERS + 1), default=MAX_WORKERS)
     parser.add_argument("--stage", choices=("pilot", "full"), default="pilot")
+    parser.add_argument("--appworld-mode", choices=APPWORLD_PROMPTS, default=DEFAULT_APPWORLD_MODE)
+    parser.add_argument("--max-episode-output-tokens", type=int, help="Total generated tokens allowed per scored task")
     args = parser.parse_args()
     args.output = args.output.resolve()
     args.output.mkdir(parents=True, exist_ok=True)

@@ -1,0 +1,48 @@
+{
+  "scope": "Development diagnostic at update 19. Earlier evaluation harness. Each depth used the same prompt IDs and seed. One two-pass AgentHop attempt lacks a grade. The table uses the intersection of graded tasks.",
+  "seed": 42,
+  "plan_sha256": "3717b0dd581949815692dcb53c90527232f8a9d60cc9e8b981edb01c816ae39d",
+  "length": "Total assistant completion tokens over all turns per graded episode, including failures.",
+  "benchmarks": {
+    "support": {
+      "planned_per_depth": 55,
+      "matched_per_depth": 55,
+      "matched_ids_sha256": "f88613570c7f5a720ccf884dcb990ec1c681adf3efa7f6f0124cd7f3a2d90acf",
+      "p1": {
+        "graded_before_matching": 55,
+        "correct": 35,
+        "total_tokens": 334180,
+        "mean_tokens": 6076
+      },
+      "p2": {
+        "graded_before_matching": 55,
+        "correct": 40,
+        "total_tokens": 498043,
+        "mean_tokens": 9055.327272727272
+      },
+      "two_pass_longer": 47,
+      "fixed": 8,
+      "lost": 3
+    },
+    "research": {
+      "planned_per_depth": 101,
+      "matched_per_depth": 100,
+      "matched_ids_sha256": "d5f934cf1927aeded52b5e4a56dcf6ba237021ae70b4d0581bc90d140143aae6",
+      "p1": {
+        "graded_before_matching": 101,
+        "correct": 36,
+        "total_tokens": 544041,
+        "mean_tokens": 5440.41
+      },
+      "p2": {
+        "graded_before_matching": 100,
+        "correct": 31,
+        "total_tokens": 735219,
+        "mean_tokens": 7352.19
+      },
+      "two_pass_longer": 78,
+      "fixed": 14,
+      "lost": 19
+    }
+  }
+}

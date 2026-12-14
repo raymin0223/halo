@@ -121,6 +121,25 @@ def test_modin_worker_count_matches_the_bound_patch_allocation(tmp_path, monkeyp
     assert environment.get("MODIN_NPARTITIONS") == ("3" if expected else None)
 
 
+@pytest.mark.parametrize(("stock_path", "expected"), [(None, "/opt"), (":/vendor:", "/opt:/vendor")])
+def test_pandas_cython_build_does_not_add_cwd_to_pythonpath(tmp_path, monkeypatch, stock_path, expected):
+    iid, commit = sorted(software_gym.PANDAS_CYTHON_CASES)[0]
+    fixture = json.dumps({"instance_id": iid, "repo": "pandas-dev/pandas"}).encode()
+    pin = {
+        "instance_id": iid,
+        "base_commit": commit,
+        "harness_revision": software_gym.HREV,
+        "fixture_sha256": software_gym.digest(fixture),
+    }
+    monkeypatch.setattr(software_gym, "directory", lambda _: tmp_path)
+    (tmp_path / "fixture.json").write_bytes(fixture)
+    (tmp_path / "binding.json").write_text(json.dumps(pin))
+    _, binding = software_gym.source(iid)
+    assert binding["runtime_setup"] == software_gym.PANDAS_CYTHON_SETUP
+    image_env = {} if stock_path is None else {"PYTHONPATH": stock_path}
+    assert software_gym.container_environment(image_env, binding, offline=False)["PYTHONPATH"] == expected
+
+
 def test_monai_offline_archive_verifies_and_reuses_the_pinned_payload(tmp_path, monkeypatch):
     iid = "Project-MONAI__MONAI-test"
     commit = "test revision"
@@ -186,6 +205,19 @@ def test_pinned_pandas_probe_accepts_the_meson_build_tree():
     assert 'extension.is_relative_to(root.parent / "build")' not in reuse_pandas_extensions(
         [command], {**row, "instance_id": "pandas-dev__pandas-100"}, b""
     )[0]
+
+
+def test_pinned_pandas_meson_reuses_extensions_for_io_and_plotting_only_at_the_bound_base():
+    iid = "pandas-dev__pandas-50056"
+    row = {"repo": "pandas-dev/pandas", "instance_id": iid, "base_commit": software_gym.PANDAS_MESON_CASES[iid]}
+    install = "python -m pip install -ve . --no-build-isolation -Ceditable-verbose=true"
+    for path in ("pandas/io/parsers/arrow_parser_wrapper.py", "pandas/plotting/_matplotlib/core.py"):
+        diff = f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-before\n+after\n".encode()
+        command = reuse_pandas_extensions([install], row, diff)[0]
+        assert 'extension.is_relative_to(root.parent / "build")' in command
+        assert row["base_commit"] in command
+        assert reuse_pandas_extensions([install], {**row, "base_commit": "d" * 40}, diff) == [install]
+        assert reuse_pandas_extensions([install], row, diff.replace(b".py", b".pyx")) == [install]
 
 
 def test_pinned_pydantic_setup_and_validation_error(monkeypatch):
@@ -364,6 +396,24 @@ def test_monai_runtime_failure_requires_pinned_node_trace_and_observer(number, n
             "pandas/tests/tools/test_to_datetime.py::test_to_datetime_cache_coerce_50_lines_outofbounds[50]",
             "OutOfBoundsDatetime",
             "pandas._libs.tslibs.np_datetime.OutOfBoundsDatetime",
+        ),
+        (
+            "pandas-dev__pandas-48178",
+            "pandas/tests/frame/indexing/test_indexing.py::TestDataFrameIndexing::test_loc_named_tuple_for_midx",
+            "InvalidIndexError",
+            "pandas.errors.InvalidIndexError",
+        ),
+        (
+            "pandas-dev__pandas-53672",
+            "pandas/tests/libs/test_lib.py::TestIndexing::test_is_range_indexer_big_n[int64]",
+            "OverflowError",
+            "builtins.OverflowError",
+        ),
+        (
+            "pydantic__pydantic-9287",
+            "tests/test_json_schema.py::test_pydantic_types_as_default_values[builtin-dataclass]",
+            "PydanticUserError",
+            "pydantic.errors.PydanticUserError",
         ),
     ],
 )

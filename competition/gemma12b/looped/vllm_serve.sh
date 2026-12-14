@@ -34,18 +34,36 @@ import json
 import sys
 from pathlib import Path
 
+from inkling_layout import DIFFERENTIAL_CONFIG, e4b_loop_layout
+
 config = json.loads(Path(sys.argv[1]).read_bytes())
-if config.get("architectures") not in (["LoopedGemmaForConditionalGeneration"], ["LoopedGemma4E4BForConditionalGeneration"]):
+architectures = config.get("architectures")
+e4b = ["LoopedGemma4E4BForConditionalGeneration"]
+if architectures not in (["LoopedGemmaForConditionalGeneration"], e4b):
     raise ValueError("Expected a converted Gemma 4 12B or E4B checkpoint")
 variant = config.get("loop_variant", "inkling")
 if variant not in {"inkling", "dory"}:
     raise ValueError(f"Unsupported loop variant {variant!r}")
-options = dict(architectures=config["architectures"], loop_variant=variant, loop_num_passes=int(sys.argv[2]))
+options = dict(architectures=architectures, loop_variant=variant, loop_num_passes=int(sys.argv[2]))
 if variant == "inkling":
     options["loop_gate_rank"] = config["loop_gate_rank"]
     options["loop_reader_layout"] = config.get("loop_reader_layout", "shared")
+    if architectures == e4b:
+        version = config.get("inkling_arch_version", "1.0")
+        pass_specific_ple = config.get("inkling_pass_specific_ple", False)
+        layout = e4b_loop_layout(version, variant, pass_specific_ple=pass_specific_ple)
+        if options["loop_num_passes"] > layout.max_passes:
+            raise ValueError(f"Requested depth is unsupported by Inkling E4B arch v{version}")
+        if layout.differential_attention:
+            options.update({key: config.get(key, value) for key, value in DIFFERENTIAL_CONFIG.items()})
+        options["inkling_arch_version"] = version
+        if pass_specific_ple:
+            options["inkling_pass_specific_ple"] = True
 else:
-    options["loop_boundary"] = config.get("loop_boundary", "anchor_scale_v1")
+    boundary = config.get("loop_boundary", "anchor_gated")
+    if architectures != e4b or boundary != "anchor_gated":
+        raise ValueError("Dory serving requires an E4B checkpoint with an anchor_gated boundary")
+    options["loop_boundary"] = boundary
 print(json.dumps(options))
 PY
 )
@@ -60,7 +78,9 @@ served_names=("$2")
 batch=${HALO_EVAL_BATCH:-32}
 generation_options=(--generation-config "$base" --override-generation-config '{"max_new_tokens":32768}')
 if [[ ${HALO_OPRD_ROLLOUT:-0} == 1 ]]; then
-    if [[ $5 == 3 && $batch == 16 && $overrides == *'"loop_variant": "dory"'* ]]; then
+    if [[ $5 != 1 && -n ${HALO_OPRD_DEEP_BATCH:-} ]]; then
+        batch=$HALO_OPRD_DEEP_BATCH
+    elif [[ $5 == 3 && $batch == 16 && $overrides == *'"loop_variant": "dory"'* ]]; then
         batch=24
     fi
     generation_options=(--generation-config vllm --override-generation-config '{"max_new_tokens":32768,"temperature":1.0,"top_p":1.0,"top_k":-1,"suppress_tokens":[]}' --logprobs-mode processed_logprobs)
@@ -77,6 +97,10 @@ PYTHON
         served_names+=("$2")
     fi
 fi
+usage_options=()
+if [[ ${HALO_REPORT_CACHED_PROMPT_TOKENS:-0} == 1 ]]; then
+    usage_options+=(--enable-prompt-tokens-details)
+fi
 exec "$runtime/bin/vllm" serve "$checkpoint" --tokenizer "$base" --chat-template "$base/chat_template.jinja" \
     --hf-config-path "$base" --hf-overrides "$overrides" \
     "${generation_options[@]}" \
@@ -85,5 +109,6 @@ exec "$runtime/bin/vllm" serve "$checkpoint" --tokenizer "$base" --chat-template
     --enable-auto-tool-choice --reasoning-parser gemma4 --dtype bfloat16 \
     --tensor-parallel-size 1 --data-parallel-size "${#devices[@]}" --api-server-count 1 \
     --max-model-len "${HALO_EVAL_CONTEXT:-$context}" --max-num-seqs "$batch" \
-    --gpu-memory-utilization 0.80 --enforce-eager --enable-prefix-caching --disable-uvicorn-access-log \
+    --gpu-memory-utilization "${HALO_EVAL_GPU_MEMORY_UTILIZATION:-0.80}" \
+    --enforce-eager --enable-prefix-caching --disable-uvicorn-access-log "${usage_options[@]}" \
     --limit-mm-per-prompt "{\"image\":${HALO_EVAL_IMAGES:-0},\"audio\":0,\"video\":0}"

@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="504" viewBox="0 0 1200 504" role="img" aria-labelledby="title desc">
+<title id="title">The two passes see different task mixes</title><desc id="desc">Of the first 240 one-pass training groups, 99 were hard. Of the first 400 two-pass groups, 233 were hard. These are assigned group counts, not success rates.</desc>
+<rect x="0" y="0" width="1200" height="504" rx="19" fill="#FFFCF5" stroke="none" stroke-width="1.6"/>
+<g font-family="Liberation Sans, Arial, sans-serif">
+<rect x="34" y="26" width="52" height="32" rx="7" fill="#112F46" stroke="none" stroke-width="1.6"/>
+<text x="60" y="49" fill="#FFFFFF" font-size="20" font-weight="700" text-anchor="middle">04</text>
+<text x="102" y="49" fill="#006E64" font-size="18" font-weight="700" text-anchor="start" letter-spacing="2">TRAINING DATA     /     ROUNDS 1–20</text>
+<text x="1165" y="50" fill="#112F46" font-size="28" font-weight="700" text-anchor="end">Gem²a</text>
+<text x="34" y="103" fill="#112F46" font-size="35" font-weight="700" text-anchor="start">The two passes see different task mixes</text>
+<path d="M35 126 H1165" stroke="#C9D5D5" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="264" y="153" width="25" height="22" rx="5" fill="#E0F3EE" stroke="#91BCB1" stroke-width="1.6"/>
+<text x="300" y="171" fill="#112F46" font-size="21" font-weight="600" text-anchor="start">Easy</text>
+<rect x="412" y="153" width="25" height="22" rx="5" fill="#61B9A6" stroke="none" stroke-width="1.6"/>
+<text x="448" y="171" fill="#112F46" font-size="21" font-weight="600" text-anchor="start">Medium</text>
+<rect x="560" y="153" width="25" height="22" rx="5" fill="#112F46" stroke="none" stroke-width="1.6"/>
+<text x="596" y="171" fill="#112F46" font-size="21" font-weight="600" text-anchor="start">Hard</text>
+<text x="1164" y="171" fill="#506676" font-size="18" font-weight="700" text-anchor="end" letter-spacing="1.2">HARD SHARE</text>
+<text x="35" y="234" fill="#112F46" font-size="24" font-weight="700" text-anchor="start">One pass</text>
+<text x="35" y="263" fill="#506676" font-size="20" font-weight="400" text-anchor="start">240 groups</text>
+<rect x="264" y="207" width="181.7625" height="71" rx="6" fill="#E0F3EE" stroke="none" stroke-width="1.6"/>
+<text x="355.88125" y="252" fill="#112F46" font-size="25" font-weight="700" text-anchor="middle">61</text>
+<rect x="447.7625" y="207" width="239" height="71" rx="6" fill="#61B9A6" stroke="none" stroke-width="1.6"/>
+<text x="568.2625" y="252" fill="#112F46" font-size="25" font-weight="700" text-anchor="middle">80</text>
+<rect x="688.7625" y="207" width="296.2375" height="71" rx="6" fill="#112F46" stroke="none" stroke-width="1.6"/>
+<text x="837.88125" y="252" fill="#FFFFFF" font-size="25" font-weight="700" text-anchor="middle">99</text>
+<text x="1164" y="255" fill="#112F46" font-size="31" font-weight="700" text-anchor="end">41.25%</text>
+<text x="35" y="337" fill="#112F46" font-size="24" font-weight="700" text-anchor="start">Two passes</text>
+<text x="35" y="366" fill="#506676" font-size="20" font-weight="400" text-anchor="start">400 groups</text>
+<rect x="264" y="310" width="101.0275" height="71" rx="6" fill="#E0F3EE" stroke="none" stroke-width="1.6"/>
+<text x="315.51375" y="355" fill="#112F46" font-size="25" font-weight="700" text-anchor="middle">57</text>
+<rect x="367.02750000000003" y="310" width="196.825" height="71" rx="6" fill="#61B9A6" stroke="none" stroke-width="1.6"/>
+<text x="466.44000000000005" y="355" fill="#112F46" font-size="25" font-weight="700" text-anchor="middle">110</text>
+<rect x="565.8525" y="310" width="419.1475" height="71" rx="6" fill="#112F46" stroke="none" stroke-width="1.6"/>
+<text x="776.42625" y="355" fill="#FFFFFF" font-size="25" font-weight="700" text-anchor="middle">233</text>
+<text x="1164" y="358" fill="#112F46" font-size="31" font-weight="700" text-anchor="end">58.25%</text>
+<path d="M35 413 H1165" stroke="#C9D5D5" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="35" y="448" fill="#506676" font-size="21" font-weight="400" text-anchor="start">Each bar counts training groups before grading. Difficulty comes from the original E4B screening runs.</text>
+<text x="35" y="480" fill="#112F46" font-size="22" font-weight="700" text-anchor="start">We compare the two depths on the same evaluation tasks to control for this difference.</text>
+</g></svg>

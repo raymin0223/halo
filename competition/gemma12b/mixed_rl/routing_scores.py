@@ -8,6 +8,7 @@ from collections import Counter
 from dataclasses import dataclass
 from types import MappingProxyType
 
+from competition.gemma12b.mixed_rl.length_reward import MAX_OUTPUT_TOKENS
 from competition.gemma12b.mixed_rl.pool import BASE, atomic, canonical, digest, release_path
 
 TIER_SCORES = {"hard": 0.125, "medium": 0.5, "easy": 0.8125}
@@ -15,6 +16,7 @@ MODEL = "google/gemma-4-E4B-it"
 MODEL_REVISION = "4ecc2ba63bcac23ba4a767fc87025b1450f84c9c"
 SEEDS = frozenset(range(42, 50))
 SEED_KEYS = frozenset(map(str, SEEDS))
+MIN_GRADED_SEEDS = 6
 SCORE_SCHEMES = {
     1: (".routing-scores.json", 2),
     2: (".routing-scores-v2.json", 3),
@@ -65,7 +67,7 @@ def _support_score(screen):
     return successes / len(SEEDS), successes == 0, provenance
 
 
-def _e4b_score(measurement, *, tasksync):
+def _e4b_score(measurement, *, tasksync, support=False):
     if (measurement.get("model"), measurement.get("revision")) != (MODEL, MODEL_REVISION):
         return None
     attempts = _count(measurement["attempts"])
@@ -78,7 +80,7 @@ def _e4b_score(measurement, *, tasksync):
         or sum(correct.values()) != successes
     ):
         raise ValueError("E4B outcome counts disagree with the graded seeds")
-    if attempts < len(SEEDS):
+    if not support and attempts < len(SEEDS):
         return None
     provenance = {
         "kind": "e4b_binary",
@@ -88,6 +90,18 @@ def _e4b_score(measurement, *, tasksync):
         "revision": MODEL_REVISION,
         "source": measurement.get("screen_report") or measurement["responses"],
     }
+    if support:
+        skipped = measurement["skipped_by_seed"]
+        customer_cap = measurement["customer_output_tokens"]
+        if (
+            attempts < MIN_GRADED_SEEDS
+            or correct.keys() & skipped.keys()
+            or correct.keys() | skipped.keys() != SEED_KEYS
+            or set(skipped.values()) - {"customer_length_limit", "context_window_exceeded"}
+            or customer_cap != MAX_OUTPUT_TOKENS
+        ):
+            raise ValueError("Support rescreen requires six or more grades and a verified limit for each skipped seed")
+        provenance.update(kind="e4b_support", customer_output_tokens=customer_cap, skipped_by_seed=skipped)
     if not tasksync:
         return successes / attempts, successes == 0, provenance
     rewards = measurement["reward_by_seed"]
@@ -116,15 +130,17 @@ def _gym_score(measurement, max_wins):
 
 def _task_score(row, tier, gym_measurements, gym_max_wins):
     source = row["source"]
+    domain = row["domain"]
+    measurement = row.get("metadata", {}).get("difficulty_measurement")
     result = None
     if source == "swe_gym" and row["id"] in gym_measurements:
         result = _gym_score(gym_measurements[row["id"]], gym_max_wins)
-    elif row["domain"] == "support" and "e4b_support_screen" in row:
+    elif domain == "support" and measurement is not None:
+        result = _e4b_score(measurement, tasksync=False, support=True)
+    elif domain == "support" and "e4b_support_screen" in row:
         result = _support_score(row["e4b_support_screen"])
-    elif row["domain"] in ("app", "research", "math_science"):
-        measurement = row.get("metadata", {}).get("difficulty_measurement")
-        if measurement is not None:
-            result = _e4b_score(measurement, tasksync=source == "tasksync")
+    elif domain in ("app", "research", "math_science") and measurement is not None:
+        result = _e4b_score(measurement, tasksync=source == "tasksync")
     if result is None:
         return TIER_SCORES[tier], False, {"kind": "label_fallback", "level": tier, "source": source}
     return result
@@ -173,6 +189,7 @@ class RoutingScores:
     scores: MappingProxyType
     excluded: frozenset[str]
     sha256: str
+    tasksync_below_one: frozenset[str]
 
     @classmethod
     def from_rows(cls, release, rows, labels, *, gym_measurements=None):
@@ -186,6 +203,13 @@ class RoutingScores:
             MappingProxyType({uid: row["score"] for uid, row in records.items()}),
             frozenset(uid for uid, row in records.items() if row["excluded"]),
             digest(canonical(artifact)),
+            # Derive the stricter draw filter without changing the published score sheet.
+            frozenset(
+                uid
+                for uid, row in records.items()
+                if row["provenance"]["kind"] == "e4b_tasksync_native"
+                and math.fsum(row["provenance"]["reward_by_seed"].values()) < 1
+            ),
         )
 
     @classmethod

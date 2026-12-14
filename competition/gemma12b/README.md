@@ -1,4 +1,16 @@
-# Gemma 4 12B IT baseline and SFT pilot
+# Inkling Gemma for tool use
+
+The current experiments start from `google/gemma-4-E4B-it`. The directory name `gemma12b` comes from the earlier 12B pilot. The E4B runs use a frozen 12B model to simulate customers and a frozen 31B teacher for training.
+
+| Goal | Guide |
+| --- | --- |
+| Prepare data and run Inkling v6.0 through update 43 | [Reproduction guide](reproduce/README.md) |
+| Verify v3.0 task sources, E4B screening and depth assignments | [Data and difficulty](reproduce/DATA.md) |
+| Compare stock E4B and both tuned depths on 214 Dev v3.0 tasks | [Evaluation](reproduce/EVALUATION.md) |
+| Compare the two visits to the recurrent layers | [E4B architecture](looped/README.md#gemma-4-e4b-it) |
+| Run the v6 recipe in a prepared environment | [One host](reproduce/README.md#one-host-with-four-b200-gpus) or [two hosts](reproduce/README.md#original-placement-with-two-four-gpu-hosts) |
+
+## Earlier Gemma 4 12B IT baseline and SFT pilot
 
 Run from the root of the Halo checkout. The pinned base is `google/gemma-4-12B-it` at `43c9d014b231474fa7212dbb48a762566c2b255d`. The checkpoint, prepared data, original planning notes, and experiment outputs live under the Git-ignored `private_record/` directory. The commands use the persistent NHN filesystem. A new machine needs access to that directory and a compatible Python and GPU runtime.
 
@@ -34,7 +46,7 @@ Inside a separately installed Halo trainer runtime, the equivalent training entr
 | MMLU-Pro test | 112 | 14 | 32,768 | Five official worked validation examples per subject in dataset order, upstream-style final-letter extraction |
 | ScreenSpot-v2 mobile | 64 | 8 | 32,768 | Equal text/icon counts, unique screenshots, predicted point inside the target box |
 
-The standalone part of the extended suite covers all 206 prepared questions. Use `--panel quick` for the fixed 26-question subset. Both panels use the pinned base processor with `enable_thinking=True`, `do_sample=True`, `temperature=1.0`, `top_p=0.95`, and `top_k=64`. The evaluator derives each item’s seed from seed 42 and its ID, so resuming a run preserves its sampling stream.
+The standalone part of the extended suite covers all 206 prepared questions. Use `--panel quick` for the fixed 26-question subset. Both panels use the pinned base processor with `enable_thinking=True`, `do_sample=True`, `temperature=1.0`, `top_p=0.95`, and `top_k=64`. The evaluator derives each item's seed from seed 42 and its ID, so resuming a run preserves its sampling stream.
 
 Each request uses its full processed input, including screenshot tokens, with the full output allowance on top. Reasoning and the final answer share that allowance. An input that would exceed the checkpoint's native context window with this allowance raises an error. Each run saves prompt length, generated length, and whether the model exhausted its output budget before a stop token.
 

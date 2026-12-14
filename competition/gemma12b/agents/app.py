@@ -24,6 +24,7 @@ AWM_TASKS = "0537871c8824cd56d23cc51118294ae3c3070d990cb9a3f766f9dc690f91bf45"
 SPLIT_HASHES = {
     "dev": "9fa976589300ea8905708257144d801d1604b06d85fb0181e381df8a3ba85001",
     "test_normal": "c3af41497b6f2f0860a2ff8c09b335dca527e2cf48e59b4aabdb301b6b68db8f",
+    "test_challenge": "3c32b481042ac97f7d3477d53f5d196245c885c438d652944edc8a9a28e0f028",
 }
 OUTPUT = 32_768
 MAX_STEPS = 100
@@ -42,14 +43,18 @@ def checksum(path):
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
+def split_ids(split):
+    path = STORE / "data/datasets" / f"{split}.txt"
+    if checksum(path) != SPLIT_HASHES[split]:
+        raise ValueError(f"Unexpected AppWorld {split} dataset revision.")
+    return [line.partition(":")[0] for line in path.read_text().splitlines() if line.strip()]
+
+
 def prepare():
     """Reserve whole scenario triplets using only the two upstream lists of identifiers."""
     panels = []
     for split, expected_groups in (("dev", 19), ("test_normal", 56)):
-        path = STORE / "data" / "datasets" / f"{split}.txt"
-        if checksum(path) != SPLIT_HASHES[split]:
-            raise ValueError(f"Unexpected AppWorld {split} dataset revision.")
-        ids = [line.split(":")[0] for line in path.read_text().splitlines() if line.strip()]
+        ids = split_ids(split)
         groups = Counter(task.split("_")[0] for task in ids)
         if len(groups) != expected_groups or set(groups.values()) != {3} or len(ids) != len(set(ids)):
             raise ValueError(f"Invalid scenario triplets in {split}.")
@@ -139,7 +144,7 @@ def action_code(content, api_docs):
     return f"print(apis.{app}.{api}(**{args!r}))"
 
 
-def generate(session, args, messages, task_id, step):
+def generate(session, args, messages, task_id, step, *, max_tokens=OUTPUT):
     trial_seed = getattr(args, "generation_seed", 42)
     seed = int.from_bytes(hashlib.sha256(f"{trial_seed}/{task_id}/{step}".encode()).digest()[:4], "big")
     response = session.post(
@@ -151,7 +156,7 @@ def generate(session, args, messages, task_id, step):
             "top_p": 0.95,
             "top_k": 64,
             "seed": seed,
-            "max_tokens": OUTPUT,
+            "max_tokens": max_tokens,
             "n": 1,
             "chat_template_kwargs": {"enable_thinking": True},
         },

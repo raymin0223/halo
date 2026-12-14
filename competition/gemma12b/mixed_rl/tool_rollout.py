@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from competition.gemma12b.mixed_rl import appworld_native
 from competition.gemma12b.mixed_rl.app_program import app_program
 from competition.gemma12b.mixed_rl.app_reward import start_app
 from competition.gemma12b.mixed_rl.length_reward import MAX_OUTPUT_TOKENS
@@ -15,11 +16,14 @@ from competition.gemma12b.mixed_rl.oprd_replay import capture_student_turn
 from competition.gemma12b.mixed_rl.research import (
     CITATION_CALL_TOKENS,
     CITATION_EPISODE_TOKENS,
-    CITATION_MODE,
+    GROUNDED_SPAN_MODE,
     CitationSearch,
     PaperSearch,
+    uses_research_sections,
 )
 from competition.gemma12b.mixed_rl.research_assets import OUT
+
+TASKSYNC_MAX_EPISODE_OUTPUT_TOKENS = 64_000
 
 
 def tool(name, description, *keys):
@@ -50,6 +54,30 @@ CITATION_TOOLS = [
     tool("read_section", "Read the named section of this paper.", "paper_id", "section"),
     tool("submit_answer", "Submit a single short answer. This ends the episode.", "answer"),
 ]
+GROUNDED_SPAN_TOOLS = [
+    tool("search", "Search the local collection and return document IDs and titles.", "query"),
+    tool("list_sections", "List the sections of a document.", "paper_id"),
+    tool("read_section", "Read the text of a section.", "paper_id", "section"),
+    {
+        "type": "function",
+        "function": {
+            "name": "submit_answer",
+            "description": "Submit a JSON array of exact answer spans. For one span, use a one-item array.",
+            "parameters": {
+                "type": "object",
+                "properties": {"spans": {"type": "array", "items": {"type": "string"}, "minItems": 1}},
+                "required": ["spans"],
+                "additionalProperties": False,
+            },
+        },
+    },
+]
+GROUNDED_SPAN_SYSTEM = (
+    "Answer using the local document tools. Search or list sections to locate evidence, "
+    "and read the relevant sections before submitting. Submit only the exact answer "
+    "span or spans, in the order requested by the question. Use one array element per "
+    "span, with no explanation. Call submit_answer when ready."
+)
 APP_API = {
     "awm": "apis.list() lists HTTP routes. apis.describe(path, method) describes an operation. "
     "apis.request(method, path, params=None, body=None) returns status and body.",
@@ -110,8 +138,38 @@ def student_chat(client, student, messages, tools, seed, *, max_tokens=MAX_OUTPU
     return message, choice["finish_reason"], native
 
 
-def run_tool_domain(row, student, seed, episode_dir: Path, *, citation_total_tokens=None):
+def research_submission(arguments, *, span_mode):
+    if not isinstance(arguments, dict):
+        return None
+    if span_mode:
+        spans = arguments.get("spans")
+        if arguments.keys() == {"spans"} and isinstance(spans, list) and spans and all(
+            isinstance(span, str) and span.strip() for span in spans
+        ):
+            return spans
+    else:
+        answer = arguments.get("answer")
+        if arguments.keys() == {"answer"} and isinstance(answer, str) and answer.strip():
+            return answer.strip()
+    return None
+
+
+def run_tool_domain(
+    row,
+    student,
+    seed,
+    episode_dir: Path,
+    *,
+    citation_total_tokens=None,
+    appworld_max_episode_output_tokens=None,
+    tasksync_max_episode_output_tokens=None,
+):
     """Generate one complete on-policy trajectory; the native grader consumes the returned evidence."""
+    if row["domain"] == "app" and row["source"] == appworld_native.SOURCE:
+        return appworld_native.run(
+            row, student, seed, episode_dir, max_episode_output_tokens=appworld_max_episode_output_tokens
+        )
+    tasksync_limit = tasksync_max_episode_output_tokens if row.get("source") == "tasksync" else None
     path = Path(episode_dir).resolve()
     citation = None
     with ExitStack() as stack:
@@ -126,19 +184,22 @@ def run_tool_domain(row, student, seed, episode_dir: Path, *, citation_total_tok
             tools = [APP_TOOL]
             actions = {"python": (("code",), lambda code: app_program(row, path, code))}
             limit = 50
-        elif row["domain"] == "research" and row.get("metadata", {}).get("reward_mode") == CITATION_MODE:
+        elif uses_research_sections(row):
             citation = CitationSearch(row["private"]["citation_fixture"])
-            system = (
-                "Answer the question using the local paper collection. Follow citations and read the evidence. "
-                "When ready, call submit_answer with only the requested value or name."
-            )
-            tools = CITATION_TOOLS
             actions = {
                 "search": (("query",), citation.search),
-                "get_references": (("paper_id",), citation.references),
                 "list_sections": (("paper_id",), citation.sections),
                 "read_section": (("paper_id", "section"), citation.read_section),
             }
+            if row["metadata"]["reward_mode"] == GROUNDED_SPAN_MODE:
+                system, tools = GROUNDED_SPAN_SYSTEM, GROUNDED_SPAN_TOOLS
+            else:
+                system = (
+                    "Answer the question using the local paper collection. Follow citations and read the evidence. "
+                    "When ready, call submit_answer with only the requested value or name."
+                )
+                tools = CITATION_TOOLS
+                actions["get_references"] = (("paper_id",), citation.references)
             limit = 20
         elif row["domain"] == "research":
             papers = PaperSearch(OUT / "papers.sqlite3")
@@ -154,13 +215,16 @@ def run_tool_domain(row, student, seed, episode_dir: Path, *, citation_total_tok
         client = stack.enter_context(httpx.Client(timeout=3600, trust_env=False))
         messages = [{"role": "system", "content": system}, {"role": "user", "content": row["prompt"]}]
         turns, answer, generated = [], "", 0
+        span_mode = row.get("metadata", {}).get("reward_mode") == GROUNDED_SPAN_MODE
         count_total = citation is not None and citation_total_tokens is not None
         total_tokens = 0
         stop = "turn_limit"
         for step in range(limit):
             turn_seed = int.from_bytes(hashlib.sha256(f"{seed}/{step}".encode()).digest()[:4], "big")
             budget = MAX_OUTPUT_TOKENS
-            if citation is not None and not count_total:
+            if tasksync_limit is not None:
+                budget = min(budget, tasksync_limit - generated)
+            elif citation is not None and not count_total:
                 budget = min(CITATION_CALL_TOKENS, CITATION_EPISODE_TOKENS - generated)
                 if budget <= 0:
                     stop = "episode_token_limit"
@@ -176,6 +240,8 @@ def run_tool_domain(row, student, seed, episode_dir: Path, *, citation_total_tok
             message, finish, native = reply
             turns.append(native)
             output_tokens = len(native["token_ids"])
+            if tasksync_limit is not None and output_tokens > budget:
+                raise ValueError("TaskSync student exceeded its requested output budget")
             generated += output_tokens
             if count_total:
                 total_tokens += len(native["prompt_token_ids"]) - native["cached_prompt_tokens"] + output_tokens
@@ -184,14 +250,19 @@ def run_tool_domain(row, student, seed, episode_dir: Path, *, citation_total_tok
                     stop = "episode_token_limit"
                     break
             if finish == "length":
-                stop = "call_token_limit"
+                stop = "episode_token_limit" if generated == tasksync_limit else "call_token_limit"
                 break
             calls = message.get("tool_calls") or []
             if not calls:
                 if citation is None:
                     answer = message.get("content", "").strip()
+                    stop = "answered"
                     break
-                messages.extend([message, {"role": "user", "content": "Submit the short answer with submit_answer."}])
+                reminder = (
+                    "Use the tools to read evidence, then call submit_answer with the exact spans."
+                    if span_mode else "Submit the short answer with submit_answer."
+                )
+                messages.extend([message, {"role": "user", "content": reminder}])
                 continue
             messages.append(message)
             for call in calls:
@@ -206,17 +277,12 @@ def run_tool_domain(row, student, seed, episode_dir: Path, *, citation_total_tok
                     # Gemma's template requires mapping arguments even for rejected calls.
                     fn["arguments"] = "{}"
                     args = {}
-                if (
-                    citation is not None
-                    and name == "submit_answer"
-                    and len(calls) == 1
-                    and set(args) == {"answer"}
-                    and isinstance(args["answer"], str)
-                    and args["answer"].strip()
-                ):
-                    answer = args["answer"].strip()
-                    stop = "submitted"
-                    break
+                if citation is not None and name == "submit_answer" and len(calls) == 1:
+                    submission = research_submission(args, span_mode=span_mode)
+                    if submission is not None:
+                        answer = submission
+                        stop = "submitted"
+                        break
                 if action and set(args) == set(action[0]) and all(isinstance(args[key], str) for key in action[0]):
                     try:
                         result = action[1](*(args[key] for key in action[0]))
@@ -229,6 +295,9 @@ def run_tool_domain(row, student, seed, episode_dir: Path, *, citation_total_tok
                 messages.append({"role": "tool", "tool_call_id": call["id"], "name": name, "content": observation})
             if stop == "submitted":
                 break
+            if generated == tasksync_limit:
+                stop = "episode_token_limit"
+                break
     return {
         "episode_dir": str(path),
         "final_answer": answer,
@@ -236,4 +305,5 @@ def run_tool_domain(row, student, seed, episode_dir: Path, *, citation_total_tok
         "student_turns": turns,
         **({"section_reads": citation.section_reads, "stop_reason": stop} if citation is not None else {}),
         **({"citation_total_tokens": citation_total_tokens, "total_tokens_used": total_tokens} if count_total else {}),
+        **({"max_episode_output_tokens": tasksync_limit, "stop_reason": stop} if tasksync_limit is not None else {}),
     }

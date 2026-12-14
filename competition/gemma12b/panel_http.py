@@ -18,6 +18,13 @@ from evaluate import BUDGET, correct, mmlu_pro_answer, save, selected, weights_d
 from fetch import SOURCES, directory
 from panel import OUT, SEED, digest, lines, read_lines
 
+EVALUATOR_FILES = ("panel_http.py", "evaluate.py", "answer_scoring.py")
+
+
+def evaluator_digest():
+    folder = Path(__file__).resolve().parent
+    return digest("".join((folder / name).read_text() for name in EVALUATOR_FILES))
+
 
 def post_item(url, model, row, budget):
     content = []
@@ -120,7 +127,7 @@ def run(args):
         "budgets": dict.fromkeys(BUDGET, 8) if args.panel == "smoke" else BUDGET,
         "context_limit": card["max_model_len"],
         "context_policy": "full processed prompt plus the source generation budget, no truncation",
-        "evaluator": digest(Path(__file__).read_text() + Path(__file__).with_name("evaluate.py").read_text()),
+        "evaluator": evaluator_digest(),
     }
     if args.source:
         protocol["source"] = args.source
@@ -185,10 +192,19 @@ def run(args):
         totals = {source: Counter(n=0, correct=0, output_limit=0) for source in {r["source"] for r in rows}}
         for key, answer in result["predictions"].items():
             source = by_id[key]["source"]
+            hit_output_limit = result["token_usage"][key]["hit_output_limit"]
             totals[source].update(
                 n=1,
-                correct=int(correct(source, answer, refs[key], mmlu_pro_extraction=True)),
-                output_limit=int(result["token_usage"][key]["hit_output_limit"]),
+                correct=int(
+                    correct(
+                        source,
+                        answer,
+                        refs[key],
+                        mmlu_pro_extraction=True,
+                        finish_reason="length" if hit_output_limit else "stop",
+                    )
+                ),
+                output_limit=int(hit_output_limit),
             )
             if source == "mmlu":
                 totals[source].update(unparsed=int(mmlu_pro_answer(answer) is None))

@@ -7,38 +7,10 @@ from pathlib import Path
 
 import httpx
 
+from competition.gemma12b.answer_scoring import correct_integer_answer, normalized_answer
 from competition.gemma12b.mixed_rl.tool_rollout import student_chat
 
 NUMBER = r"[+-]?(?:(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]{1,3})?"
-
-
-def normalized_answer(text):
-    text = unicodedata.normalize("NFKC", text.strip()).replace("−", "-")
-    text = re.sub(r"^(?:final\s+)?answer\s*:\s*", "", text, flags=re.I).strip()
-    for start, end in (("\\(", "\\)"), ("$$", "$$"), ("$", "$"), ("**", "**"), ("`", "`")):
-        if text.startswith(start) and text.endswith(end) and len(text) > len(start) + len(end):
-            text = text[len(start) : -len(end)].strip()
-    boxed = re.fullmatch(r"\\(?:boxed|fbox)\{(.*)\}", text)
-    if boxed:
-        text = boxed[1].strip()
-    text = re.sub(r"\\(?:mathrm|text)\{([^{}]+)\}", r"\1", text)
-    text = re.sub(r"\s*(?:×|\\times)\s*10\s*\^\s*\{?([+-]?[0-9]{1,3})\}?", r"e\1", text)
-    return text.strip().removesuffix(".").strip()
-
-
-def integer_answer(last):
-    last = re.sub(r"\\(?:,|!|;|quad\b|qquad\b)", "", last).replace("{,}", ",")
-    boxed = re.search(
-        r"\\(?:boxed|fbox)\s*\{\s*(?:\\(?:text|mathrm)\{)?\s*([+-]?[\d,]+)\s*\}?\s*\}\s*[\s$.\\)\]]*$",
-        last,
-    )
-    raw = boxed[1] if boxed else normalized_answer(last)
-    if not re.fullmatch(r"[+-]?(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)", raw):
-        return None
-    try:
-        return int(raw.replace(",", ""))
-    except ValueError:
-        return None
 
 
 def science_prediction(text, verifier, answers):
@@ -67,12 +39,12 @@ def score(task, answer, finish_reason):
     metadata = task["metadata"]
     answers = task["private"]
     gold = answers["gold_answer"]
-    last = answer.strip().splitlines()[-1].strip()
     if metadata.get("reward_mode") == "exact_integer":
-        return int(integer_answer(last) == int(gold))
+        return int(correct_integer_answer(answer, gold, finish_reason=finish_reason))
     verifier = metadata["verifier"]
     parsed = science_prediction(answer, verifier, answers)
     if parsed is None:
+        last = answer.strip().splitlines()[-1].strip()
         last = re.sub(r"^(?:the )?final (?:answer|number) is\s+", "", last, flags=re.I)
         parsed = science_prediction(last, verifier, answers)
     if parsed is None:

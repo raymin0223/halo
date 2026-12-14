@@ -18,6 +18,10 @@ import requests
 CONTEXT = 262144
 
 
+def selected_eval_lock_path(runs):
+    return runs / f".selected-eval-resources.{socket.gethostname()}.lock"
+
+
 def checkpoint_context(checkpoint):
     config = json.loads((Path(checkpoint) / "config.json").read_bytes())
     context = config.get("text_config", config)["max_position_embeddings"]
@@ -28,7 +32,17 @@ def checkpoint_context(checkpoint):
 
 @contextmanager
 def server(
-    checkpoint, model, port, devices, logfile, *, images, sequences_per_replica=32, launch_command=None, cancel=None
+    checkpoint,
+    model,
+    port,
+    devices,
+    logfile,
+    *,
+    images,
+    sequences_per_replica=32,
+    launch_command=None,
+    cancel=None,
+    separate_session=True,
 ):
     context = checkpoint_context(checkpoint)
     with socket.socket() as sock:
@@ -42,7 +56,7 @@ def server(
             or ["bash", str(Path(__file__).with_name("serve.sh")), str(checkpoint), model, str(port), devices],
             stdout=log,
             stderr=subprocess.STDOUT,
-            start_new_session=True,
+            start_new_session=separate_session,
             env={
                 **os.environ,
                 "HALO_EVAL_REPLICAS": str(len(devices.split(","))),
@@ -75,11 +89,18 @@ def server(
             yield url
         finally:
             if proc.poll() is None:
-                os.killpg(proc.pid, signal.SIGTERM)
+                # Auxiliary replicas share their supervisor's process group for preemption.
+                if separate_session:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                else:
+                    proc.terminate()
                 try:
                     proc.wait(timeout=30)
                 except subprocess.TimeoutExpired:
-                    os.killpg(proc.pid, signal.SIGKILL)
+                    if separate_session:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    else:
+                        proc.kill()
                     proc.wait()
 
 

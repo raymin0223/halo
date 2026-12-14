@@ -12,7 +12,6 @@ from collections import defaultdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-import pyarrow.parquet as pq
 from fetch import ASSETS, SOURCES, directory
 from PIL import Image
 
@@ -45,6 +44,8 @@ def read_lines(path):
 
 
 def parquet(source, split):
+    import pyarrow.parquet as pq  # noqa: PLC0415
+
     path = next((directory(source) / "data").glob(f"{split}-*.parquet"))
     return pq.read_table(path).to_pylist()
 
@@ -57,6 +58,33 @@ def choices(r):
         + "\nOptions:\n"
         + "\n".join(f"{chr(65 + i)}. {s}" for i, s in enumerate(options))
     )
+
+
+def mmlu_groups(test):
+    validation = parquet("mmlu", "validation")
+    examples = defaultdict(list)
+    for row in validation:
+        examples[row["category"]].append(row)
+    excluded = {normalized(row["question"]) for row in validation}
+    by_stem = defaultdict(list)
+    for row in test:
+        by_stem[normalized(row["question"])].append(row)
+    by_subject = defaultdict(list)
+    for stem, variants in by_stem.items():
+        if stem not in excluded and len(variants) == 1:
+            by_subject[variants[0]["category"]].append(variants[0])
+    if len(by_subject) != 14:
+        raise ValueError("Expected 14 MMLU-Pro subjects")
+    return by_subject, examples
+
+
+def mmlu_prompt(subject, demos, row):
+    if len(demos) != 5 or any(not demo["cot_content"].strip() for demo in demos):
+        raise ValueError(f"Expected five official worked validation examples for {subject}")
+    fewshot = f"The following are multiple choice questions with worked answers about {subject}.\n\n" + "".join(
+        f"{choices(demo)}\nAnswer: {demo['cot_content'].removeprefix('A: ').strip()}\n\n" for demo in demos
+    )
+    return fewshot + choices(row) + "\nGive your final answer on its own line as Answer: <letter>."
 
 
 def build():
@@ -91,27 +119,8 @@ def build():
     if len(rows) != 30:
         raise ValueError("Expected 30 distinct AIME problems")
 
-    validation, test = parquet("mmlu", "validation"), parquet("mmlu", "test")
-    examples = defaultdict(list)
-    for r in validation:
-        examples[r["category"]].append(r)
-    excluded = {normalized(r["question"]) for r in validation}
-    by_stem = defaultdict(list)
-    for r in test:
-        by_stem[normalized(r["question"])].append(r)
-    by_subject = defaultdict(list)
-    for stem, variants in by_stem.items():
-        if stem not in excluded and len(variants) == 1:
-            by_subject[variants[0]["category"]].append(variants[0])
-    if len(by_subject) != 14:
-        raise ValueError("Expected 14 MMLU-Pro subjects")
+    by_subject, examples = mmlu_groups(parquet("mmlu", "test"))
     for subject, subset in sorted(by_subject.items()):
-        demos = examples[subject]
-        if len(demos) != 5 or any(not d["cot_content"].strip() for d in demos):
-            raise ValueError(f"Expected five official worked validation examples for {subject}")
-        fewshot = f"The following are multiple choice questions with worked answers about {subject}.\n\n" + "".join(
-            f"{choices(d)}\nAnswer: {d['cot_content'].removeprefix('A: ').strip()}\n\n" for d in demos
-        )
         if len(subset) < 8:
             raise ValueError(f"Insufficient unique questions for {subject}")
         for i, r in enumerate(ordered(subset, lambda r: r["question_id"])[:8]):
@@ -119,7 +128,7 @@ def build():
                 f"mmlu-{r['question_id']}",
                 "mmlu",
                 digest(normalized(r["question"])),
-                fewshot + choices(r) + "\nGive your final answer on its own line as Answer: <letter>.",
+                mmlu_prompt(subject, examples[subject], r),
                 r["answer"],
                 i == 0,
             )

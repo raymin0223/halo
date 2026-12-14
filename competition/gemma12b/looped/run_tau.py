@@ -10,6 +10,7 @@ from pathlib import Path
 
 from agent_eval import AGENTS, CONTEXT, USER_PORT, python_for, server
 from agents import support
+from agents.serving import selected_eval_lock_path
 from evaluate import save, weights_digest
 from fetch import ASSETS, directory
 from run_selected_evals import BASE_DOMAINS, BASE_WEIGHTS, RUNS, metric, now, read, sha, verify_protocol
@@ -187,7 +188,7 @@ def evaluate(passes, checkpoint, weights, output, customer_url):
 def run(checkpoint, output):
     checkpoint = checkpoint.resolve(strict=True)
     output.mkdir(parents=True, exist_ok=True)
-    with (RUNS / ".selected-eval-resources.lock").open("a") as lease:
+    with selected_eval_lock_path(RUNS).open("a") as lease:
         fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with ThreadPoolExecutor(max_workers=2) as pool:
             base, weights = pool.map(weights_digest, (directory("model"), checkpoint))

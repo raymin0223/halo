@@ -1,0 +1,287 @@
+{
+  "panel": "dev-v3.0",
+  "panel_sha256": "25bbf415990895a0bf8d54188e12ee0937db834ef4750b1639b0e7387303df2f",
+  "seeds": [
+    42,
+    43,
+    44
+  ],
+  "scored_episodes": 1284,
+  "support_agent_prompt": {
+    "version": "v6",
+    "sha256": "6c3bd85cbb7d3578d32ba1be00d44e4c97522be381f92f7fdadcf14a04b05b19"
+  },
+  "appworld_mode": "fixed",
+  "appworld_prompt_sha256": "f348738877a8752042023a66771532b984e3f544b083d69be84cd13ceeb77cea",
+  "research_section_mode": "label",
+  "complete": true,
+  "weights_sha256": {
+    "p1": "29f7a7c6adc8bb546c7cd5c26cd58435b0b98bfd722ab2f41ee3172327b919dd",
+    "p2": "29f7a7c6adc8bb546c7cd5c26cd58435b0b98bfd722ab2f41ee3172327b919dd"
+  },
+  "per_seed": {
+    "p1": {
+      "42": {
+        "support": {
+          "tasks": 55,
+          "correct": 38,
+          "pass_at_1": 0.6909090909090909,
+          "by_domain": {
+            "airline": 0.6,
+            "retail": 0.782608695652174,
+            "telecom": 0.6363636363636364
+          },
+          "macro_success_at_1": 0.6729907773386034,
+          "completion_tokens": 375850,
+          "mean_completion_tokens": 6833.636363636364,
+          "micro_success_at_1": 0.6909090909090909
+        },
+        "research": {
+          "tasks": 101,
+          "correct": 39,
+          "pass_at_1": 0.38613861386138615,
+          "completion_tokens": 561638,
+          "mean_completion_tokens": 5560.772277227723
+        },
+        "app": {
+          "tasks": 58,
+          "correct": 21,
+          "pass_at_1": 0.3620689655172414,
+          "completion_tokens": 1269061,
+          "mean_completion_tokens": 21880.362068965518
+        }
+      },
+      "43": {
+        "support": {
+          "tasks": 55,
+          "correct": 33,
+          "pass_at_1": 0.6,
+          "by_domain": {
+            "airline": 0.5,
+            "retail": 0.6086956521739131,
+            "telecom": 0.6363636363636364
+          },
+          "macro_success_at_1": 0.5816864295125165,
+          "completion_tokens": 347917,
+          "mean_completion_tokens": 6325.763636363637,
+          "micro_success_at_1": 0.6
+        },
+        "research": {
+          "tasks": 101,
+          "correct": 45,
+          "pass_at_1": 0.44554455445544555,
+          "completion_tokens": 570815,
+          "mean_completion_tokens": 5651.633663366337
+        },
+        "app": {
+          "tasks": 58,
+          "correct": 18,
+          "pass_at_1": 0.3103448275862069,
+          "completion_tokens": 1116340,
+          "mean_completion_tokens": 19247.241379310344
+        }
+      },
+      "44": {
+        "support": {
+          "tasks": 55,
+          "correct": 40,
+          "pass_at_1": 0.7272727272727273,
+          "by_domain": {
+            "airline": 0.7,
+            "retail": 0.8695652173913043,
+            "telecom": 0.5909090909090909
+          },
+          "macro_success_at_1": 0.7201581027667984,
+          "completion_tokens": 390818,
+          "mean_completion_tokens": 7105.781818181818,
+          "micro_success_at_1": 0.7272727272727273
+        },
+        "research": {
+          "tasks": 101,
+          "correct": 48,
+          "pass_at_1": 0.4752475247524752,
+          "completion_tokens": 560570,
+          "mean_completion_tokens": 5550.19801980198
+        },
+        "app": {
+          "tasks": 58,
+          "correct": 18,
+          "pass_at_1": 0.3103448275862069,
+          "completion_tokens": 1150112,
+          "mean_completion_tokens": 19829.51724137931
+        }
+      }
+    },
+    "p2": {
+      "42": {
+        "support": {
+          "tasks": 55,
+          "correct": 39,
+          "pass_at_1": 0.7090909090909091,
+          "by_domain": {
+            "airline": 0.7,
+            "retail": 0.6956521739130435,
+            "telecom": 0.7272727272727273
+          },
+          "macro_success_at_1": 0.7076416337285902,
+          "completion_tokens": 422176,
+          "mean_completion_tokens": 7675.927272727273,
+          "micro_success_at_1": 0.7090909090909091
+        },
+        "research": {
+          "tasks": 101,
+          "correct": 42,
+          "pass_at_1": 0.4158415841584158,
+          "completion_tokens": 679118,
+          "mean_completion_tokens": 6723.940594059406
+        },
+        "app": {
+          "tasks": 58,
+          "correct": 23,
+          "pass_at_1": 0.39655172413793105,
+          "completion_tokens": 1450164,
+          "mean_completion_tokens": 25002.827586206895
+        }
+      },
+      "43": {
+        "support": {
+          "tasks": 55,
+          "correct": 40,
+          "pass_at_1": 0.7272727272727273,
+          "by_domain": {
+            "airline": 0.7,
+            "retail": 0.8260869565217391,
+            "telecom": 0.6363636363636364
+          },
+          "macro_success_at_1": 0.720816864295125,
+          "completion_tokens": 443321,
+          "mean_completion_tokens": 8060.381818181818,
+          "micro_success_at_1": 0.7272727272727273
+        },
+        "research": {
+          "tasks": 101,
+          "correct": 35,
+          "pass_at_1": 0.3465346534653465,
+          "completion_tokens": 689107,
+          "mean_completion_tokens": 6822.841584158416
+        },
+        "app": {
+          "tasks": 58,
+          "correct": 22,
+          "pass_at_1": 0.3793103448275862,
+          "completion_tokens": 1435802,
+          "mean_completion_tokens": 24755.206896551725
+        }
+      },
+      "44": {
+        "support": {
+          "tasks": 55,
+          "correct": 37,
+          "pass_at_1": 0.6727272727272727,
+          "by_domain": {
+            "airline": 0.8,
+            "retail": 0.6086956521739131,
+            "telecom": 0.6818181818181818
+          },
+          "macro_success_at_1": 0.6968379446640317,
+          "completion_tokens": 484925,
+          "mean_completion_tokens": 8816.818181818182,
+          "micro_success_at_1": 0.6727272727272727
+        },
+        "research": {
+          "tasks": 101,
+          "correct": 45,
+          "pass_at_1": 0.44554455445544555,
+          "completion_tokens": 697161,
+          "mean_completion_tokens": 6902.584158415842
+        },
+        "app": {
+          "tasks": 58,
+          "correct": 20,
+          "pass_at_1": 0.3448275862068966,
+          "completion_tokens": 1526773,
+          "mean_completion_tokens": 26323.672413793105
+        }
+      }
+    }
+  },
+  "aggregate": {
+    "p1": {
+      "support": {
+        "correct": 111,
+        "episodes": 165,
+        "mean_pass_at_1": 0.6727272727272727,
+        "mean_completion_tokens": 6755.060606060606,
+        "micro_success_at_1": 0.6727272727272727,
+        "macro_success_at_1": 0.6582784365393061
+      },
+      "research": {
+        "correct": 132,
+        "episodes": 303,
+        "mean_pass_at_1": 0.43564356435643564,
+        "mean_completion_tokens": 5587.534653465346
+      },
+      "app": {
+        "correct": 57,
+        "episodes": 174,
+        "mean_pass_at_1": 0.3275862068965517,
+        "mean_completion_tokens": 20319.040229885057
+      }
+    },
+    "p2": {
+      "support": {
+        "correct": 116,
+        "episodes": 165,
+        "mean_pass_at_1": 0.703030303030303,
+        "mean_completion_tokens": 8184.375757575757,
+        "micro_success_at_1": 0.703030303030303,
+        "macro_success_at_1": 0.7084321475625823
+      },
+      "research": {
+        "correct": 122,
+        "episodes": 303,
+        "mean_pass_at_1": 0.40264026402640263,
+        "mean_completion_tokens": 6816.455445544554
+      },
+      "app": {
+        "correct": 65,
+        "episodes": 174,
+        "mean_pass_at_1": 0.3735632183908046,
+        "mean_completion_tokens": 25360.568965517243
+      }
+    }
+  },
+  "update": 43,
+  "model_file_sha256": "c0622d713e32a0d14fa42ea89afcc72269d51ba37f2a60b700558a9dbb4a6d8d",
+  "scoring": "One attempt per task and seed. Pass@1 averaged equally over the three benchmarks. The two settings share a checkpoint. The comparison does not isolate individual training or architecture choices.",
+  "sampling": {
+    "thinking": true,
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 64,
+    "max_new_tokens": 32768
+  },
+  "hardware_note": "Distributed evaluation across two B200 hosts and Vast.ai workers. This run does not measure the single-node scorer runtime.",
+  "by_host": {
+    "main": 338,
+    "aux": 528,
+    "vast3": 234,
+    "vast1": 184
+  },
+  "per_seed_macro_pct": {
+    "p1": {
+      "42": 47.970555676257284,
+      "43": 45.19631273472175,
+      "44": 50.42883598704698
+    },
+    "p2": {
+      "42": 50.716140579575196,
+      "43": 48.43725751885533,
+      "44": 48.769980446320496
+    }
+  },
+  "macro_pct": {
+    "p1": 47.865234799342005,
+    "p2": 49.307792848250344
+  }
+}

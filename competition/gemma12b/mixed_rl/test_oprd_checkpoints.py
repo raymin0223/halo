@@ -4,8 +4,12 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+import torch
+from safetensors.torch import load_file, save_file
+from transformers.utils.hub import get_checkpoint_shard_files
 
 from competition.gemma12b.mixed_rl.oprd_checkpoints import checkpoint_run
+from competition.gemma12b.native_e4b import preserve_stock_e4b_shared_kv
 
 
 def manifest(step):
@@ -40,6 +44,31 @@ def test_publishes_e4b_checkpoint(tmp_path):
         publish(output, 1, m, module="modeling_looped_e4b")
         run.finish_round()
         assert run.student == output
+
+
+def test_stock_e4b_save_carries_shared_kv_placeholders(tmp_path):
+    base, trained = tmp_path / "base", tmp_path / "trained"
+    base.mkdir()
+    trained.mkdir()
+    (trained / "config.json").write_text(
+        json.dumps({"text_config": {"num_hidden_layers": 2, "num_kv_shared_layers": 1}})
+    )
+    prefix = "model.language_model.layers.1.self_attn."
+    unused = {f"{prefix}{name}.weight": torch.arange(2) for name in ("k_proj", "v_proj", "k_norm")}
+    active = f"{prefix}q_proj.weight"
+    save_file({active: torch.zeros(2), **unused}, base / "model.safetensors")
+    save_file({active: torch.ones(2)}, trained / "model.safetensors")
+
+    preserve_stock_e4b_shared_kv(base, trained)
+    index = trained / "model.safetensors.index.json"
+    shards, metadata = get_checkpoint_shard_files(str(trained), str(index))
+    weights = {key: tensor for shard in shards for key, tensor in load_file(shard).items()}
+    assert set(metadata["all_checkpoint_keys"]) == weights.keys() == {active, *unused}
+    assert torch.equal(weights[active], torch.ones(2))
+    assert all(torch.equal(weights[key], value) for key, value in unused.items())
+    original = index.read_bytes()
+    preserve_stock_e4b_shared_kv(base, trained)
+    assert index.read_bytes() == original
 
 
 def test_100_steps_and_one_skipped_round(tmp_path):
@@ -90,6 +119,55 @@ def test_five_step_recovery_retires_milestones_after_evaluation(tmp_path):
             assert {int(p.name.split("-")[1]) for p in run.root.glob("update-*")} == keep
             if update == 25:
                 evaluated.add(20)
+
+
+@pytest.mark.parametrize("archive_model_every", [None, 10])
+def test_evaluation_retention_survives_reopen_without_rolling_recovery(tmp_path, archive_model_every):
+    base, run_dir = tmp_path / "base", tmp_path / "run"
+    evaluated = set()
+    retention = {"recovery_interval": 5, "milestone_evaluated": evaluated.__contains__}
+    with checkpoint_run(
+        run_dir, base, "four-domains", keep_eval_checkpoints=True, archive_model_every=archive_model_every, **retention
+    ) as run:
+        first = manifest(0)
+        publish(run.begin_round(first), 1, first)
+        run.finish_round()
+
+    with checkpoint_run(run_dir, base, "four-domains", **retention) as run:
+        for update in range(2, 101):
+            m = manifest(update - 1)
+            publish(run.begin_round(m), update, m)
+            run.finish_round()
+            if update % 20 == 0:
+                evaluated.add(update)
+            full = set(range(20, update + 1, 20)) | {update}
+            kept = set(range(archive_model_every or 20, update + 1, archive_model_every or 20)) | {update}
+            assert {int(p.name.split("-")[1]) for p in run.root.glob("update-*")} == kept
+            for checkpoint in kept:
+                assert (run.path(checkpoint) / "model.safetensors").is_file()
+                assert (run.path(checkpoint) / "optimizer.pt").is_file() == (checkpoint in full)
+
+
+def test_latest_optimizer_only_overrides_previous_evaluation_retention(tmp_path):
+    base, run_dir = tmp_path / "base", tmp_path / "run"
+    with checkpoint_run(run_dir, base, "four-domains", keep_eval_checkpoints=True, archive_model_every=10) as run:
+        for update in range(1, 22):
+            m = manifest(update - 1)
+            publish(run.begin_round(m), update, m)
+            run.finish_round()
+        assert (run.path(20) / "optimizer.pt").is_file()
+
+    with checkpoint_run(run_dir, base, "four-domains", latest_optimizer_only=True) as run:
+        assert (run.path(21) / "optimizer.pt").is_file()
+        assert not (run.path(20) / "optimizer.pt").exists()
+
+    with checkpoint_run(run_dir, base, "four-domains") as run:
+        m = manifest(21)
+        publish(run.begin_round(m), 22, m)
+        run.finish_round()
+        assert {p.name for p in run.root.glob("update-*")} == {"update-10", "update-20", "update-22"}
+        assert all((run.path(step) / "model.safetensors").is_file() for step in (10, 20, 22))
+        assert list(run.root.glob("update-*/optimizer.pt")) == [run.path(22) / "optimizer.pt"]
 
 
 def test_publish_and_recover_across_two_crash_points(tmp_path):

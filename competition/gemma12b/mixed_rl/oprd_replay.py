@@ -10,6 +10,7 @@ from competition.gemma12b.mixed_rl.routing import VERSION
 
 SWE_TEST_TIMEOUT = "swe_test_timeout"
 MISSING_RECEIPT = "missing_receipt"
+MIN_GRADED_ROLLOUTS = 4
 
 
 def policy_revision(path):
@@ -90,7 +91,7 @@ def replay_digest(evidence):
     return digest(canonical([evidence.get("assistant_output_tokens"), evidence["student_turns"]]))
 
 
-def replay_rows(manifest, graded, receipts, *, require_full_sampling=False):
+def replay_rows(manifest, graded, receipts, *, require_full_sampling=False, token_opd=False):
     """Join immutable routing and grading identities before an update consumes exact per-call prefixes."""
     if manifest["phase"] != "rollout" or manifest["routing"]["version"] != VERSION or graded["phase"] != "graded":
         raise ValueError("Expected a completed preassigned-depth rollout round")
@@ -116,10 +117,14 @@ def replay_rows(manifest, graded, receipts, *, require_full_sampling=False):
         outcomes = grading["outcomes"]
         if len(outcomes) != len(group["rollouts"]):
             raise ValueError("Grade must contain every sampled outcome")
-        if grading["status"] in ("invalid_group", "uniform_reward", "zero_advantage"):
-            continue
-        if grading["status"] != "update":
+        status = grading["status"]
+        if status not in ("update", "invalid_group", "uniform_reward", "zero_advantage"):
             raise ValueError("Unknown group status")
+        if not token_opd and status != "update":
+            continue
+        # Older saved grades may have admitted a group with fewer usable rewards.
+        if not token_opd and sum("error" not in outcome for outcome in outcomes) < MIN_GRADED_ROLLOUTS:
+            continue
         scored = {}
         for draw, outcome in zip(group["rollouts"], outcomes, strict=True):
             key_index = (key, draw["index"])
@@ -129,13 +134,14 @@ def replay_rows(manifest, graded, receipts, *, require_full_sampling=False):
                 missing_receipts.add(key_index)
             else:
                 ungraded_receipts.add(key_index)
-        if len({o["raw"] for o in scored.values()}) < 2 or len({o["reward"] for o in scored.values()}) < 2:
-            raise ValueError("Admitted group has no verifier-supported advantage")
-        mean = sum(o["reward"] for o in scored.values()) / len(scored)
-        for outcome in scored.values():
-            advantage = outcome["advantage"]
-            if not math.isfinite(advantage) or advantage != outcome["reward"] - mean:
-                raise ValueError("Invalid centered advantage")
+        if not token_opd:
+            if len({o["raw"] for o in scored.values()}) < 2 or len({o["reward"] for o in scored.values()}) < 2:
+                raise ValueError("Admitted group has no verifier-supported advantage")
+            mean = sum(o["reward"] for o in scored.values()) / len(scored)
+            for outcome in scored.values():
+                advantage = outcome["advantage"]
+                if not math.isfinite(advantage) or advantage != outcome["reward"] - mean:
+                    raise ValueError("Invalid centered advantage")
         accepted.update(scored)
     if pending:
         raise ValueError("Missing graded groups")
@@ -175,7 +181,7 @@ def replay_rows(manifest, graded, receipts, *, require_full_sampling=False):
                 raise ValueError("Student response came from a different served checkpoint or depth")
             prompt, ids, logps = turn["prompt_token_ids"], turn["token_ids"], turn["token_logprobs"]
             _check_sampler(turn["top_k"], turn["top_p"], turn["temperature"], turn["logprobs_mode"])
-            if require_full_sampling and (turn["top_k"] not in (-1, 0) or turn["top_p"] != 1.0):
+            if (require_full_sampling or token_opd) and (turn["top_k"] not in (-1, 0) or turn["top_p"] != 1.0):
                 raise ValueError("This recipe requires full-vocabulary student sampling")
             if not prompt or any(type(i) is not int or i < 0 for tokens in (prompt, ids) for i in tokens):
                 raise ValueError("Missing prompt or invalid sampled token IDs")
@@ -192,7 +198,7 @@ def replay_rows(manifest, graded, receipts, *, require_full_sampling=False):
                         key,
                         index,
                         group["loop_num_passes"],
-                        outcome["advantage"],
+                        0.0 if token_opd else outcome["advantage"],
                         array("I", prompt),
                         array("I", ids),
                         array("f", logps),

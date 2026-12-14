@@ -105,6 +105,8 @@ def complete(out, key, rows, metadata):
     field = {"swe": "weights_sha256", "research": "checkpoint"}.get(key, "checkpoint_sha256")
     if provenance[field] != metadata["checkpoint_sha256"]:
         raise ValueError(f"Domain results in {path} came from different weights")
+    if key == "research" and provenance.get("section_mode", "strict") != "strict":
+        raise ValueError(f"The original 64-task AgentHop panel requires strict section lookup at {path}")
     if key == "swe" and provenance.get("method") != metadata["protocol"].get("swe_method"):
         raise ValueError(f"SWE scores in {path} use a different repository-access protocol")
     if key == "support":
@@ -246,6 +248,8 @@ def batched(args, *, with_panel=False):
                     "--workers",
                     str(args.swe_workers) if key == "swe" else "16",
                 ]
+                if key == "research":
+                    generate.extend(["--research-section-mode", "strict"])
                 if key == "swe":
                     if not swe_ready:
                         commands[key] = generate

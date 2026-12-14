@@ -18,6 +18,16 @@ import sysconfig
 import types
 from pathlib import Path
 
+TASKSYNC_ARGUMENT_TYPES = {
+    "array": (list,),
+    "boolean": (bool,),
+    "integer": (int,),
+    "null": (type(None),),
+    "number": (int, float),
+    "object": (dict,),
+    "string": (str,),
+}
+
 
 def confine(readonly, writable):
     libc = ctypes.CDLL(None, use_errno=True)
@@ -113,7 +123,8 @@ def run(request):
     if op in {"workspace_python", "policy_program"}:
         writable = work / "workspace"
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    resource.setrlimit(resource.RLIMIT_CPU, (50, 50))
+    # Distinguish a cell exhausting CPU from an unrelated SIGKILL while retaining the hard limit.
+    resource.setrlimit(resource.RLIMIT_CPU, (49, 50) if op == "policy_program" else (50, 50))
     resource.setrlimit(resource.RLIMIT_AS, (2 << 30,) * 2)
     resource.setrlimit(resource.RLIMIT_FSIZE, (128 << 20,) * 2)
     resource.setrlimit(resource.RLIMIT_NOFILE, (128, 128))
@@ -253,6 +264,25 @@ def run(request):
             signature.bind(**arguments)
         except TypeError as exc:
             return {"error": f"Invalid arguments for {name}: {exc}. Use apis.describe() to see the tool schema."}
+        properties = (tool._tool_info.get("parameters") or {}).get("properties") or {}
+        for argument, value in arguments.items():
+            schema = properties.get(argument)
+            kind = schema.get("type") if isinstance(schema, dict) else None
+            types_for_kind = TASKSYNC_ARGUMENT_TYPES.get(kind) if isinstance(kind, str) else None
+            if types_for_kind is None or type(value) in types_for_kind:
+                continue
+            parameter = signature.parameters.get(argument)
+            if value is None and parameter is not None and parameter.default is None:
+                continue
+            if kind == "integer" and isinstance(value, str):
+                try:
+                    int(value)
+                except ValueError:
+                    pass
+                else:
+                    continue
+            article = "an" if kind[0] in "aeiou" else "a"
+            return {"error": f"Invalid arguments for {name}: {argument!r} must be {article} {kind}."}
         return tool(**arguments)
     raise ValueError("unknown operation")
 

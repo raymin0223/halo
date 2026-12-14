@@ -1,5 +1,8 @@
-"""Linear-memory attention masks for single, unpadded Gemma text replay on B200."""
+"""Linear-memory attention masks for single, unpadded Gemma text replay."""
 
+from contextlib import contextmanager
+
+import torch
 from torch.nn.attention.varlen import varlen_attn
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
@@ -7,6 +10,8 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from halo.models.attention.sdpa_flex_sliding import _varlen_causal_attention
 
 BACKEND = "halo_oprd_single_text"
+HOPPER_LONG_BACKEND = "halo_opd_long_hopper"
+HOPPER_DENSE_MASK_MAX_TOKENS = 65_536
 
 
 def replay_attention(
@@ -35,3 +40,34 @@ def enable_replay_attention(model):
         ALL_ATTENTION_FUNCTIONS.register(BACKEND, replay_attention)
         ALL_MASK_ATTENTION_FUNCTIONS.register(BACKEND, ALL_MASK_ATTENTION_FUNCTIONS["sdpa"])
     model.config.get_text_config()._attn_implementation = BACKEND
+
+
+def hopper_long_attention(module, query, key, value, attention_mask, **kwargs):
+    if attention_mask is not None:
+        raise ValueError("Long Hopper replay requires one unpadded text prefix")
+    offsets = torch.tensor([0, query.size(2)], device=query.device, dtype=torch.int32)
+    return replay_attention(module, query, key, value, offsets, **kwargs)
+
+
+@contextmanager
+def long_replay_attention(model, input_tokens):
+    """Avoid the dense SDPA mask offset overflow on long Hopper text replay (PyTorch #187227)."""
+    text = model.config.get_text_config()
+    backend = text._attn_implementation
+    device = model.get_input_embeddings().weight.device
+    if (
+        input_tokens <= HOPPER_DENSE_MASK_MAX_TOKENS
+        or backend != "sdpa"
+        or device.type != "cuda"
+        or torch.cuda.get_device_capability(device)[0] != 9
+    ):
+        yield False
+        return
+    if HOPPER_LONG_BACKEND not in ALL_ATTENTION_FUNCTIONS:
+        ALL_ATTENTION_FUNCTIONS.register(HOPPER_LONG_BACKEND, hopper_long_attention)
+        ALL_MASK_ATTENTION_FUNCTIONS.register(HOPPER_LONG_BACKEND, ALL_MASK_ATTENTION_FUNCTIONS["sdpa"])
+    text._attn_implementation = HOPPER_LONG_BACKEND
+    try:
+        yield True
+    finally:
+        text._attn_implementation = backend

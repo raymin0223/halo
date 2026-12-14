@@ -1,11 +1,33 @@
 """Token-local readers shared by the training and serving implementations."""
 
+import math
+
 import torch
 from torch import nn
 from torch.nn import functional as F
 
 
-def dory_unit(x):
+def interleave_queries(query, reference):
+    """Keep each (new, reference) pair in the same contiguous GQA group."""
+    return torch.stack((query, reference), dim=-2).flatten(-3, -2)
+
+
+def differential_output(context, logits, *, paired=True):
+    """Combine adjacent query heads in FP32 before the single output projection."""
+    gain = torch.sigmoid(logits.float() - math.log(3.0)).unsqueeze(-1)
+    if paired:
+        new = context[..., 0::2, :].float()
+        reference = context[..., 1::2, :].float()
+    else:
+        new = reference = context.float()
+    if context.dtype == torch.float32:
+        # Write the same fixed-denominator formula as a correction so that
+        # equal FP32 inputs at the prior survive without a multiply/divide round trip.
+        return new + torch.addcmul(0.25 * new, gain, reference, value=-1) / 0.75
+    return (torch.addcmul(new, gain, reference, value=-1) / 0.75).to(context.dtype)
+
+
+def _dory_unit(x):
     """Normalize each recurrent state in FP32 before returning it to the model dtype."""
     return F.normalize(x.float(), dim=-1, eps=1e-12).to(x.dtype)
 
@@ -14,28 +36,11 @@ def dory_gated_input(anchor, previous, gate):
     """Mix the previous pass into the next input at the anchor's per-token scale."""
     x = anchor.float()
     radius = torch.linalg.vector_norm(x, dim=-1, keepdim=True)
-    carry = dory_unit(previous.float())
+    carry = _dory_unit(previous.float())
     mixed = x + (0.5 * gate.float().tanh()) * radius * carry
     # Cancel the anchor's FP32 normalization round-trip error at zero gate.
-    displacement = radius * dory_unit(mixed) - radius * dory_unit(x)
+    displacement = radius * _dory_unit(mixed) - radius * _dory_unit(x)
     return (x + displacement).to(anchor.dtype)
-
-
-def dory_loop_input(anchor, previous, *, unit_boundary, first):
-    if unit_boundary:
-        return dory_unit(anchor.float() + previous.float()).to(anchor.dtype)
-    if first:
-        return anchor
-    return _legacy_dory_input(anchor, previous)
-
-
-def _legacy_dory_input(anchor, previous):
-    """Inject the anchor and previous-state directions at the native Gemma residual scale."""
-    x = anchor.float()
-    radius = torch.linalg.vector_norm(x, dim=-1, keepdim=True)
-    # Both inputs have unit length in Dory's nGPT. Gemma stores unconstrained residuals.
-    direction = x / radius.clamp_min(1e-12) + F.normalize(previous.float(), dim=-1, eps=1e-12)
-    return (radius * F.normalize(direction, dim=-1, eps=1e-12)).to(anchor.dtype)
 
 
 class _FloatLinear(nn.Linear):

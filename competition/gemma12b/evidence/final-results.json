@@ -1,0 +1,266 @@
+{
+  "seeds": [
+    42,
+    43,
+    44
+  ],
+  "models": {
+    "e4b": "E4B IT",
+    "12b": "12B IT",
+    "31b": "31B IT",
+    "p1": "Gem²a 1-pass",
+    "p2": "Gem²a 2-pass"
+  },
+  "benchmark_keys": {
+    "app": "AppWorld",
+    "support": "tau2",
+    "research": "AgentHop",
+    "aime": "AIME 2026",
+    "mmlu": "MMLU-Pro"
+  },
+  "checkpoint_update": 43,
+  "metric": "One attempt per task per seed. Average the three agent benchmark rates equally. Each correct array follows seed order.",
+  "protocol": "The original models reuse unaffected trials after rerunning AppWorld, airline and selected AgentHop trajectories. The final checkpoint used the corrected harness at both depths. All five models use the same task IDs and seeds. MMLU-Pro was regraded using the standalone final Answer line first.",
+  "results": {
+    "e4b": {
+      "app": {
+        "correct": [
+          6,
+          6,
+          6
+        ],
+        "tasks_per_seed": 58,
+        "percent": 10.344827586206897
+      },
+      "support": {
+        "correct": [
+          26,
+          30,
+          32
+        ],
+        "tasks_per_seed": 55,
+        "percent": 53.333333333333336
+      },
+      "research": {
+        "correct": [
+          26,
+          26,
+          27
+        ],
+        "tasks_per_seed": 101,
+        "percent": 26.072607260726073
+      },
+      "aime": {
+        "correct": [
+          16,
+          16,
+          14
+        ],
+        "tasks_per_seed": 30,
+        "percent": 51.111111111111114
+      },
+      "mmlu": {
+        "correct": [
+          81,
+          85,
+          82
+        ],
+        "tasks_per_seed": 120,
+        "percent": 68.88888888888889
+      },
+      "agent_mean_pct": 29.916922726755434
+    },
+    "12b": {
+      "app": {
+        "correct": [
+          30,
+          33,
+          34
+        ],
+        "tasks_per_seed": 58,
+        "percent": 55.747126436781606
+      },
+      "support": {
+        "correct": [
+          35,
+          40,
+          37
+        ],
+        "tasks_per_seed": 55,
+        "percent": 67.87878787878788
+      },
+      "research": {
+        "correct": [
+          58,
+          61,
+          65
+        ],
+        "tasks_per_seed": 101,
+        "percent": 60.726072607260726
+      },
+      "aime": {
+        "correct": [
+          27,
+          22,
+          23
+        ],
+        "tasks_per_seed": 30,
+        "percent": 80.0
+      },
+      "mmlu": {
+        "correct": [
+          97,
+          97,
+          98
+        ],
+        "tasks_per_seed": 120,
+        "percent": 81.11111111111111
+      },
+      "agent_mean_pct": 61.45066230761007
+    },
+    "31b": {
+      "app": {
+        "correct": [
+          34,
+          33,
+          36
+        ],
+        "tasks_per_seed": 58,
+        "percent": 59.195402298850574
+      },
+      "support": {
+        "correct": [
+          45,
+          46,
+          42
+        ],
+        "tasks_per_seed": 55,
+        "percent": 80.60606060606061
+      },
+      "research": {
+        "correct": [
+          73,
+          75,
+          76
+        ],
+        "tasks_per_seed": 101,
+        "percent": 73.92739273927393
+      },
+      "aime": {
+        "correct": [
+          26,
+          27,
+          26
+        ],
+        "tasks_per_seed": 30,
+        "percent": 87.77777777777777
+      },
+      "mmlu": {
+        "correct": [
+          105,
+          100,
+          103
+        ],
+        "tasks_per_seed": 120,
+        "percent": 85.55555555555556
+      },
+      "agent_mean_pct": 71.24295188139504
+    },
+    "p1": {
+      "app": {
+        "correct": [
+          21,
+          18,
+          18
+        ],
+        "tasks_per_seed": 58,
+        "percent": 32.758620689655174
+      },
+      "support": {
+        "correct": [
+          38,
+          33,
+          40
+        ],
+        "tasks_per_seed": 55,
+        "percent": 67.27272727272727
+      },
+      "research": {
+        "correct": [
+          39,
+          45,
+          48
+        ],
+        "tasks_per_seed": 101,
+        "percent": 43.56435643564357
+      },
+      "aime": {
+        "correct": [
+          15,
+          13,
+          16
+        ],
+        "tasks_per_seed": 30,
+        "percent": 48.888888888888886
+      },
+      "mmlu": {
+        "correct": [
+          89,
+          86,
+          85
+        ],
+        "tasks_per_seed": 120,
+        "percent": 72.22222222222223
+      },
+      "agent_mean_pct": 47.865234799342005
+    },
+    "p2": {
+      "app": {
+        "correct": [
+          23,
+          22,
+          20
+        ],
+        "tasks_per_seed": 58,
+        "percent": 37.35632183908046
+      },
+      "support": {
+        "correct": [
+          39,
+          40,
+          37
+        ],
+        "tasks_per_seed": 55,
+        "percent": 70.3030303030303
+      },
+      "research": {
+        "correct": [
+          42,
+          35,
+          45
+        ],
+        "tasks_per_seed": 101,
+        "percent": 40.26402640264026
+      },
+      "aime": {
+        "correct": [
+          16,
+          14,
+          15
+        ],
+        "tasks_per_seed": 30,
+        "percent": 50.0
+      },
+      "mmlu": {
+        "correct": [
+          86,
+          84,
+          78
+        ],
+        "tasks_per_seed": 120,
+        "percent": 68.88888888888889
+      },
+      "agent_mean_pct": 49.30779284825034
+    }
+  }
+}

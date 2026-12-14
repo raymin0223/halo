@@ -10,10 +10,17 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from competition.gemma12b.mixed_rl import appworld_native
+
 ROOT = Path(__file__).resolve().parents[3]
 POOL = ROOT / "private_record/phase1/mixed-rl/app"
 SOURCES = ROOT / "private_record/sources/mixed-rl-app"
 WORKER = Path(__file__).with_name("app_worker.py")
+FROZEN_WORKSPACE_DELIVERABLES = {
+    "brand_reputation_alert_queue": ("alert_queue.csv", "brand_risk_summary.json"),
+    "deicing_invoice_reconciliation": ("approved_payments.csv", "discrepancy_report.csv"),
+    "fraud_screening_order_queue": ("fraud_review_queue.csv",),
+}
 
 
 def worker(op, work, fixture, code=None, **data):
@@ -108,6 +115,8 @@ def app_action(row, episode_dir, **action):
 
 
 def grade_app(row, evidence):
+    if row["source"] == appworld_native.SOURCE:
+        return appworld_native.grade(row, evidence)
     base = fixture(row)
     work, answer = Path(evidence["episode_dir"]), evidence.get("final_answer", "")
     if row["source"] == "awm":
@@ -115,13 +124,13 @@ def grade_app(row, evidence):
     # Grade against an isolated copy; a native grader may write auxiliary files.
     with tempfile.TemporaryDirectory() as temp:
         clone = Path(temp) / "episode"
-        if row["fixture"] == "brand_reputation_alert_queue":
-            # The native scorer discovers its reference inputs by filename prefix.
-            # Preserve the fixture inputs and the two files the rubric evaluates.
+        deliverables = FROZEN_WORKSPACE_DELIVERABLES.get(row["fixture"])
+        if deliverables is not None:
+            # These native scorers read their reference inputs from the same workspace as the submission.
             workspace = clone / "workspace"
             shutil.copytree(base / "workspace", workspace)
             shutil.copyfile(work / "state.db", clone / "state.db")
-            for name in ("alert_queue.csv", "brand_risk_summary.json"):
+            for name in deliverables:
                 submitted = work / "workspace" / name
                 if submitted.is_file():
                     shutil.copyfile(submitted, workspace / name)

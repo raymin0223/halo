@@ -2,6 +2,7 @@
 
 import json
 import os
+import signal
 import socket
 import subprocess
 import tempfile
@@ -16,6 +17,22 @@ except ImportError:
     from app_reward import POOL, WORKER, app_action, app_tools
 
 FRAME_BYTES = 1024 * 1024
+WALL_LIMIT_ERROR = "App cell exceeded its wall time limit. Earlier app calls may have completed."
+
+
+def _cell_worker_error(proc, stderr, stop):
+    if monotonic() >= stop:
+        return ValueError(WALL_LIMIT_ERROR)
+    try:
+        status = proc.wait(timeout=0.1)
+    except subprocess.TimeoutExpired:
+        status = proc.poll()
+    if status == -signal.SIGXCPU:
+        return ValueError("App cell exceeded its CPU time limit. Earlier app calls may have completed.")
+    fd = stderr.fileno()
+    offset = max(0, os.fstat(fd).st_size - 320)
+    detail = os.pread(fd, 320, offset).decode(errors="replace").strip()
+    return RuntimeError(f"App cell worker closed the response channel (exit status {status}, stderr {detail!r})")
 
 
 def app_program(row, episode_dir, code, *, max_calls=32, wall_seconds=90):
@@ -31,7 +48,7 @@ def app_program(row, episode_dir, code, *, max_calls=32, wall_seconds=90):
     (episode_dir / "workspace").mkdir(mode=0o700, exist_ok=True)
     python = os.environ.get("HALO_APP_RL_PYTHON", str(POOL / "venv/bin/python"))
     stop = monotonic() + wall_seconds
-    with tempfile.TemporaryDirectory() as tmp, _channel() as pair:
+    with tempfile.TemporaryDirectory() as tmp, _channel() as pair, tempfile.TemporaryFile() as stderr:
         host, guest = pair
         with subprocess.Popen(
             [python, "-I", "-B", str(WORKER), "--cell"],
@@ -39,7 +56,7 @@ def app_program(row, episode_dir, code, *, max_calls=32, wall_seconds=90):
             env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "OPENBLAS_NUM_THREADS": "1"},
             stdin=guest,
             stdout=guest,
-            stderr=subprocess.DEVNULL,
+            stderr=stderr,
         ) as proc:
             guest.close()
             # The controller alone owns the row, native sources and reward state.
@@ -50,34 +67,59 @@ def app_program(row, episode_dir, code, *, max_calls=32, wall_seconds=90):
                 "fixture": tmp,
                 "python": code,
             }
-            deadline = Timer(wall_seconds, proc.kill)
+            deadline = Timer(max(0, stop - monotonic()), proc.kill)
             deadline.daemon = True
             deadline.start()
             try:
-                with host.makefile("rwb") as channel:
+                with host.makefile("rb") as channel:
+
+                    def set_socket_deadline():
+                        remaining = stop - monotonic()
+                        if remaining <= 0:
+                            raise ValueError(WALL_LIMIT_ERROR)
+                        host.settimeout(remaining)
 
                     def send(value):
                         buf = json.dumps(value, allow_nan=False).encode() + b"\n"
                         if len(buf) > FRAME_BYTES:
                             raise ValueError("oversize application frame")
-                        channel.write(buf)
-                        channel.flush()
+                        set_socket_deadline()
+                        try:
+                            host.sendall(buf)
+                        except TimeoutError as exc:
+                            raise ValueError(WALL_LIMIT_ERROR) from exc
+                        except (BrokenPipeError, ConnectionResetError) as exc:
+                            raise _cell_worker_error(proc, stderr, stop) from exc
 
                     send(initial)
                     calls = 0
                     docs = None
                     while True:
-                        remaining = stop - monotonic()
-                        if remaining <= 0:
-                            raise TimeoutError("app cell exceeded its wall budget")
-                        host.settimeout(remaining)
-                        buf = channel.readline(FRAME_BYTES + 1)
-                        if not buf or len(buf) > FRAME_BYTES:
-                            raise RuntimeError("invalid app cell response")
-                        msg = json.loads(buf)
+                        set_socket_deadline()
+                        try:
+                            buf = channel.readline(FRAME_BYTES + 1)
+                        except TimeoutError as exc:
+                            raise ValueError(WALL_LIMIT_ERROR) from exc
+                        except ConnectionResetError as exc:
+                            raise _cell_worker_error(proc, stderr, stop) from exc
+                        if len(buf) > FRAME_BYTES:
+                            raise ValueError("App cell sent an oversized response.")
+                        if not buf.endswith(b"\n"):
+                            raise _cell_worker_error(proc, stderr, stop)
+                        try:
+                            msg = json.loads(buf)
+                        except ValueError as exc:
+                            raise RuntimeError("App cell worker returned an invalid JSON frame.") from exc
+                        if not isinstance(msg, list) or not msg:
+                            raise RuntimeError("App cell worker returned an invalid protocol frame.")
                         if msg[0] == "done" and len(msg) == 2 and isinstance(msg[1], str):
                             return msg[1][:16384]
-                        if len(msg) != 3 or msg[0] != "api" or not isinstance(msg[2], dict):
+                        if (
+                            len(msg) != 3
+                            or msg[0] != "api"
+                            or not isinstance(msg[1], str)
+                            or not isinstance(msg[2], dict)
+                        ):
                             raise ValueError("invalid app cell request")
                         calls += 1
                         if calls > max_calls:

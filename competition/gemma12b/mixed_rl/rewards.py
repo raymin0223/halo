@@ -9,10 +9,15 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from competition.gemma12b.mixed_rl import support_limits
+from competition.gemma12b.mixed_rl import rollout_tail, support_limits
 from competition.gemma12b.mixed_rl.grading_diagnostics import GradingDiagnostics
 from competition.gemma12b.mixed_rl.length_reward import output_length_penalty
-from competition.gemma12b.mixed_rl.oprd_replay import MISSING_RECEIPT, SWE_TEST_TIMEOUT, replay_digest
+from competition.gemma12b.mixed_rl.oprd_replay import (
+    MIN_GRADED_ROLLOUTS,
+    MISSING_RECEIPT,
+    SWE_TEST_TIMEOUT,
+    replay_digest,
+)
 from competition.gemma12b.mixed_rl.pool import (
     MATH_SCIENCE_DOMAIN,
     actor_rows,
@@ -75,7 +80,7 @@ def software_batch(task, entries, *, round_folder=None):
                 raise ValueError("Expected a text patch")
             penalty = output_length_penalty(evidence["assistant_output_tokens"])
         except (KeyError, TypeError, ValueError) as exc:
-            results[index] = f"{type(exc).__name__}: {str(exc)[:300]}"
+            results[index] = exc
         else:
             valid.append((index, diff, penalty))
     if not valid:
@@ -86,28 +91,34 @@ def software_batch(task, entries, *, round_folder=None):
     except IncompleteSWEBatch as exc:
         rewards = [exc.outcomes.get(i, f"RuntimeError: {exc}") for i in range(len(diffs))]
     for (index, _, penalty), reward in zip(valid, rewards, strict=True):
-        results[index] = reward if reward is None or isinstance(reward, str) else (reward, reward - penalty)
+        results[index] = (
+            reward if reward is None or isinstance(reward, (str, Exception)) else (reward, reward - penalty)
+        )
     return results
 
 
-def adjudicate(manifest, rows, receipts, workers=8, *, round_folder=None, diagnostics=None):
+def adjudicate(manifest, rows, receipts, workers=8, *, round_folder=None, diagnostics=None, on_scored=None):
     tasks = {t["id"]: t for t in rows}
     for group in manifest["groups"]:
         verify_group(manifest, group)
     expected = {(g["group"], r["index"]): (g, r["seed"]) for g in manifest["groups"] for r in g["rollouts"]}
     observed, results = set(), defaultdict(dict)
     replay_hashes = {}
+    receipt_details = {}
 
     def ungraded(key, reason, **detail):
         group, index = key
         results[group][index] = {"error": reason}
         if diagnostics is not None:
             g, seed = expected[key]
+            task = tasks[g["id"]]
             diagnostics.record(
                 "ungraded_rollout",
                 error=reason,
                 index=index,
                 seed=seed,
+                **{k: task[k] for k in ("source", "subdomain", "fixture") if k in task},
+                **receipt_details.get(key, {}),
                 **{k: g[k] for k in ("id", "domain", "group", "loop_num_passes")},
                 **{k: manifest[k] for k in ("step", "policy", "release")},
                 **detail,
@@ -116,7 +127,7 @@ def adjudicate(manifest, rows, receipts, workers=8, *, round_folder=None, diagno
     with ThreadPoolExecutor(max_workers=workers) as pool:
         pending = {}
         batches = defaultdict(list)
-        for line in receipts:
+        for line_number, line in enumerate(receipts, start=1):
             key = (line["group"], line["index"])
             if key in observed or key not in expected:
                 raise ValueError("Duplicate or unexpected trajectory")
@@ -128,15 +139,34 @@ def adjudicate(manifest, rows, receipts, workers=8, *, round_folder=None, diagno
             if type(line.get("loop_num_passes")) is not int or line["loop_num_passes"] != g["loop_num_passes"]:
                 raise ValueError("Served student depth does not match the routed group")
             observed.add(key)
+            evidence = line.get("evidence")
+            if diagnostics is not None:
+                artifact_type = "episodes" if evidence is not None else "episode-errors"
+                artifact = diagnostics.round_dir / artifact_type / key[0] / f"{key[1]}.json"
+                receipt_details[key] = {"receipt_line": line_number}
+                if artifact.is_file():
+                    receipt_details[key]["episode_receipt"] = str(artifact)
+                if isinstance(evidence, dict) and isinstance(evidence.get("episode_dir"), str):
+                    receipt_details[key]["episode_dir"] = evidence["episode_dir"]
+            if line.get("inconclusive_reason") == rollout_tail.REASON:
+                if evidence is not None or not rollout_tail.eligible(g):
+                    raise ValueError("Invalid tail timeout receipt")
+                ungraded(key, rollout_tail.REASON, stage="collection")
+                continue
             if line.get("infrastructure_error"):
                 error = "upstream_infrastructure_error"
                 if g["domain"] == "support" and line.get("inconclusive_reason") == support_limits.REASON:
                     error = support_limits.REASON
-                ungraded(key, error, collection_error=str(line["infrastructure_error"])[:500])
+                ungraded(
+                    key,
+                    error,
+                    stage="collection",
+                    collection_error=str(line["infrastructure_error"])[:500],
+                    **{k: line[k] for k in ("collection_error_type", "customer_limit") if k in line},
+                )
                 continue
-            evidence = line.get("evidence")
             if not isinstance(evidence, dict):
-                ungraded(key, "missing_evidence")
+                ungraded(key, "missing_evidence", stage="receipt")
                 continue
             if "student_turns" in evidence:
                 replay_hashes[key] = replay_digest(evidence)
@@ -150,14 +180,22 @@ def adjudicate(manifest, rows, receipts, workers=8, *, round_folder=None, diagno
                     pending[future] = [(key[0], e["index"]) for e in batch]
                     del batches[key[0]]
             else:
-                pending[pool.submit(score, tasks[g["id"]], evidence)] = key
+                future = pool.submit(score, tasks[g["id"]], evidence)
+                pending[future] = key
+                if on_scored is not None and rollout_tail.eligible(g):
+                    # as_completed below drains only after all receipts arrive.
+                    future.add_done_callback(
+                        lambda done, key=key: on_scored(key)
+                        if not done.cancelled() and done.exception() is None
+                        else None
+                    )
         for group, batch in batches.items():
             # A controller may already have receipts for some peers in a group.
             future = pool.submit(software_batch, tasks[batch[0]["id"]], batch, round_folder=round_folder)
             pending[future] = [(group, e["index"]) for e in batch]
         for key in expected:
             if key not in observed:
-                ungraded(key, MISSING_RECEIPT)
+                ungraded(key, MISSING_RECEIPT, stage="receipt")
         for future in as_completed(pending):
             keys = pending[future]
             many = isinstance(keys, list)
@@ -168,10 +206,18 @@ def adjudicate(manifest, rows, receipts, workers=8, *, round_folder=None, diagno
                 pairs = list(zip(keys, values if many else [values], strict=True))
                 for (group, index), scored in pairs:
                     if many and scored is None:
-                        ungraded((group, index), SWE_TEST_TIMEOUT)
+                        ungraded((group, index), SWE_TEST_TIMEOUT, stage="grading")
                         continue
                     if many and isinstance(scored, str):
-                        ungraded((group, index), scored)
+                        ungraded((group, index), scored, stage="grading")
+                        continue
+                    if many and isinstance(scored, Exception):
+                        ungraded(
+                            (group, index),
+                            f"{type(scored).__name__}: {str(scored)[:300]}",
+                            stage="grading",
+                            exception=scored,
+                        )
                         continue
                     raw, shaped = scored
                     results[group][index] = {"raw": raw, "reward": shaped}
@@ -179,12 +225,12 @@ def adjudicate(manifest, rows, receipts, workers=8, *, round_folder=None, diagno
                         results[group][index]["replay_sha256"] = replay_hashes[group, index]
             except Exception as exc:
                 for group, index in keys:
-                    ungraded((group, index), f"{type(exc).__name__}: {str(exc)[:300]}", exception=exc)
+                    ungraded((group, index), f"{type(exc).__name__}: {str(exc)[:300]}", stage="grading", exception=exc)
     groups = []
     for g in manifest["groups"]:
         outcomes = [results[g["group"]][r["index"]] for r in g["rollouts"]]
         scored = [o for o in outcomes if "error" not in o]
-        if len(scored) < 2:
+        if len(scored) < MIN_GRADED_ROLLOUTS:
             status = "invalid_group"
         elif len({o["raw"] for o in scored}) == 1:
             status = "uniform_reward"
@@ -199,6 +245,7 @@ def adjudicate(manifest, rows, receipts, workers=8, *, round_folder=None, diagno
             {
                 **{k: g[k] for k in ("id", "domain", "group", "difficulty", "loop_num_passes")},
                 "status": status,
+                "graded_rollouts": len(scored),
                 "outcomes": outcomes,
             }
         )
@@ -236,13 +283,15 @@ def plan_after_screen(manifest, graded):
     return plan
 
 
-def grade_phase(manifest, rows, receipts, workers=8, *, round_folder=None, diagnostics=None):
+def grade_phase(manifest, rows, receipts, workers=8, *, round_folder=None, diagnostics=None, on_scored=None):
     version = manifest["routing"]["version"]
     phase = manifest.get("phase")
     phases = {LEGACY_VERSION: (None,), SCREEN_VERSION: ("screen", "reroll"), VERSION: ("rollout",)}
     if phase not in phases.get(version, ()):
         raise ValueError("Unknown grading phase or protocol")
-    graded = adjudicate(manifest, rows, receipts, workers, round_folder=round_folder, diagnostics=diagnostics)
+    graded = adjudicate(
+        manifest, rows, receipts, workers, round_folder=round_folder, diagnostics=diagnostics, on_scored=on_scored
+    )
     if phase == "screen":
         return plan_after_screen(manifest, graded)
     if phase == "reroll":
@@ -255,7 +304,13 @@ def grade_phase(manifest, rows, receipts, workers=8, *, round_folder=None, diagn
     result = {k: manifest[k] for k in ("release", "policy", "step")}
     if phase == "reroll":
         result["screened_by_status"] = manifest["screened_by_status"]
-    return {**result, "phase": "graded", "groups": graded, "by_depth": depth_summary(graded)}
+    return {
+        **result,
+        "phase": "graded",
+        "min_graded_rollouts": MIN_GRADED_ROLLOUTS,
+        "groups": graded,
+        "by_depth": depth_summary(graded),
+    }
 
 
 def main():

@@ -32,6 +32,12 @@ from competition.gemma12b.mixed_rl.pool import DOMAINS, MATH_SCIENCE_DOMAIN, NON
 from competition.gemma12b.mixed_rl.research import CITATION_MODE
 from competition.gemma12b.mixed_rl.routing import RouteLabels
 from competition.gemma12b.mixed_rl.software_limits import PATCH_CPUS_ENV
+from competition.gemma12b.mixed_rl.support_prompt import (
+    SUPPORT_DOMAINS,
+    SUPPORT_ROLE_GUIDANCE_VERSION,
+    TELECOM_ROLE_GUIDANCE_V2,
+    guidance_evidence,
+)
 
 
 @pytest.fixture
@@ -61,8 +67,8 @@ def local_round(monkeypatch):
     def simulated_guest(uid, directory):
         yield f"socket-{uid}"
 
-    def support(task, student, customer, seed, *, logprobs_mode, customer_max_tokens=None):
-        return sample(task, student, seed)
+    def support(task, student, customer, seed, *, logprobs_mode, customer_max_tokens=None, support_role_guidance=False):
+        return sample(task, student, seed) | guidance_evidence(support_role_guidance)
 
     prefix = "competition.gemma12b.mixed_rl."
     monkeypatch.setattr(software_rollout, "run_software", software)
@@ -93,6 +99,52 @@ def collect(folder, local_round, unavailable):
     )
 
 
+def test_long_two_pass_rollouts_take_only_their_domain_and_depth_slots():
+    def group(uid, domain, depth):
+        return {
+            "id": uid,
+            "domain": domain,
+            "loop_num_passes": depth,
+            "rollouts": [{"index": i, "seed": f"{uid}-{i}"} for i in range(2)],
+        }
+
+    groups = [
+        group("awm", "app", 2),
+        group("one-pass", "app", 1),
+        group("appworld", "app", 2),
+        group("retail", "support", 2),
+        group("airline-one-pass", "support", 1),
+        group("tasksync", "app", 2),
+        group("airline", "support", 2),
+        group("research", "research", 2),
+    ]
+    manifest = {"groups": groups, "generations": 2}
+    tasks = {uid: {"source": uid} for uid in ("awm", "appworld", "tasksync", "one-pass")}
+    tasks.update(retail={"subdomain": "retail"}, airline={"subdomain": "airline"})
+    order = online.build_rollout_order(manifest, tasks, prioritize_long_two_pass=True)
+    assert [draw["seed"] for _, draw in order] == [
+        "tasksync-0",
+        "one-pass-0",
+        "tasksync-1",
+        "airline-0",
+        "airline-one-pass-0",
+        "appworld-0",
+        "airline-1",
+        "research-0",
+        "appworld-1",
+        "one-pass-1",
+        "awm-0",
+        "retail-0",
+        "airline-one-pass-1",
+        "awm-1",
+        "retail-1",
+        "research-1",
+    ]
+    assert online.build_rollout_order(manifest, tasks) == [
+        (entry, entry["rollouts"][i]) for i in range(2) for entry in groups
+    ]
+
+
 @pytest.mark.parametrize("model_variant", oprd100.E4B_STUDENT_MODELS)
 def test_e4b_training_uses_the_full_customer_output_budget(tmp_path, local_round, monkeypatch, model_variant):
     manifest, tasks, _, _ = local_round
@@ -105,10 +157,14 @@ def test_e4b_training_uses_the_full_customer_output_budget(tmp_path, local_round
     monkeypatch.setattr(online, "catalog", lambda key: (key, list(tasks.values())))
     monkeypatch.setattr(online, "prepare", lambda _: None)
 
-    def check_draw(*args, student_model, problems_per_round, exclude_zero_of_eight):
+    def check_draw(
+        *args, student_model, problems_per_round, exclude_zero_of_eight, support_role_guidance, depth_counts=None
+    ):
         assert student_model == model_variant
         assert problems_per_round == 16
         assert exclude_zero_of_eight
+        assert support_role_guidance == dict.fromkeys(SUPPORT_DOMAINS, SUPPORT_ROLE_GUIDANCE_VERSION)
+        assert depth_counts == ((0, 16, 0) if model_variant in oprd100.E4B_TWO_PASS_MODELS else None)
 
     monkeypatch.setattr(oprd100, "draw_next", check_draw)
 
@@ -121,13 +177,32 @@ def test_e4b_training_uses_the_full_customer_output_budget(tmp_path, local_round
         online.train(tmp_path, until=1, student_model=model_variant, problems_per_round=16, exclude_zero_of_eight=True)
 
 
-@pytest.mark.parametrize(("completed", "until"), [(41, 42), (100, 100)])
-def test_online_retries_due_evaluations_before_drawing_or_returning(tmp_path, monkeypatch, completed, until):
+@pytest.mark.parametrize("skip_intermediate_evals", [False, True])
+@pytest.mark.parametrize(
+    ("completed", "until", "student_model", "evaluation_panel", "depth_counts", "evaluation_depths"),
+    [
+        (41, 42, "e4b", "half", None, (1, 2, 3)),
+        (100, 100, "e4b", "full", None, (1, 2, 3)),
+        (20, 21, "e4b", "dev-v2.0", (0, 0, 32), (3,)),
+        (20, 20, oprd100.E4B_INKLING_ARCH_V2_MODEL, "dev-v2.0", (16, 16, 0), (1, 2)),
+        (20, 20, oprd100.E4B_INKLING_ARCH_V3_MODEL, "dev-v2.0", (12, 20, 0), (1, 2)),
+    ],
+)
+def test_online_retries_due_evaluations_before_drawing_or_returning(
+    tmp_path, monkeypatch, completed, until, student_model, evaluation_panel, depth_counts, evaluation_depths,
+    skip_intermediate_evals,
+):
     state = SimpleNamespace(update=completed, next_round=completed, student=tmp_path)
     monkeypatch.setattr(online, "checkpoint_run", lambda *_: nullcontext(state))
     monkeypatch.setattr(online, "training_env", lambda: (None, {}))
     attempts = []
-    expected = [(tmp_path, step, {"student_model": "e4b"}) for step in range(20, completed + 1, 20)]
+    expected = [
+        (tmp_path, step, {
+            "student_model": student_model, "evaluation_panel": evaluation_panel, "evaluation_depths": evaluation_depths
+        })
+        for step in range(20, completed + 1, 20)
+        if not skip_intermediate_evals or step == 100
+    ]
     monkeypatch.setattr(oprd100, "evaluate_milestone", lambda path, step, **kw: attempts.append((path, step, kw)))
 
     def draw(*args, **kwargs):
@@ -135,15 +210,65 @@ def test_online_retries_due_evaluations_before_drawing_or_returning(tmp_path, mo
         raise CancelledError
 
     monkeypatch.setattr(oprd100, "draw_next", draw)
+    options = {
+        "until": until,
+        "student_model": student_model,
+        "evaluation_panel": evaluation_panel,
+        "depth_counts": depth_counts,
+        "skip_intermediate_evals": skip_intermediate_evals,
+    }
     if completed < until:
         with pytest.raises(CancelledError):
-            online.train(tmp_path, until=until, student_model="e4b")
+            online.train(tmp_path, **options)
     else:
-        online.train(tmp_path, until=until, student_model="e4b")
+        online.train(tmp_path, **options)
     assert attempts == expected
 
 
-def test_no_swe_online_round_collects_only_four_domains_and_routes_the_updater(tmp_path, monkeypatch):
+def test_v6_shared_replay_keeps_checkpoint_recipe_and_round(tmp_path, monkeypatch):
+    folder = tmp_path / "rounds/round-2"
+    folder.mkdir(parents=True)
+    (folder / "round.json").write_text("{}")
+    for name in ("receipts.jsonl", "graded.json"):
+        (folder / name).touch()
+    recipes = []
+    commands = []
+
+    def checkpoint(run, base, recipe, **kwargs):
+        recipes.append(recipe)
+        return nullcontext(SimpleNamespace(update=2, next_round=2, student=tmp_path / "student"))
+
+    def capture(args, **kwargs):
+        commands.append(args)
+        raise CancelledError
+
+    monkeypatch.setattr(online, "checkpoint_run", checkpoint)
+    monkeypatch.setattr(online, "training_env", lambda: (sys.executable, {}))
+    monkeypatch.setattr(online.subprocess, "run", capture)
+    monkeypatch.setattr(oprd100, "draw_next", lambda *_args, **_kwargs: None)
+    for mode in ("off", "verify", "offload", "balanced"):
+        with pytest.raises(CancelledError):
+            online.train(
+                tmp_path,
+                50,
+                no_swe=True,
+                student_model=oprd100.E4B_INKLING_ARCH_V6_MODEL,
+                depth_counts=(12, 20, 0),
+                lr_warmup_updates=5,
+                oprd_anneal_updates=30,
+                update_trainer="halo",
+                shared_replay=mode,
+            )
+    assert recipes[0] == recipes[1] == recipes[2] == recipes[3]
+    assert commands[0][-2:] == ["update", "2"] and "--shared-replay" not in commands[0]
+    assert commands[1] == [*commands[0], "--shared-replay", "verify"]
+    assert commands[2] == [*commands[0], "--shared-replay", "offload"]
+    assert commands[3] == [*commands[0], "--shared-replay", "balanced"]
+
+
+@pytest.mark.parametrize("routing", ["default", "random", "difficulty"])
+def test_no_swe_online_round_collects_only_four_domains_and_routes_the_updater(tmp_path, monkeypatch, routing):
+    custom_schedule = routing != "default"
     rows = [{"id": f"{domain}-{i}", "domain": domain} for domain in NON_SWE_DOMAINS for i in range(8)]
     labels = RouteLabels.from_levels(rows, dict.fromkeys((r["id"] for r in rows), "medium"))
     manifest = draw("release", rows, "policy", 0, each=8, difficulty=labels, no_swe=True)
@@ -160,10 +285,21 @@ def test_no_swe_online_round_collects_only_four_domains_and_routes_the_updater(t
 
     def plan(*_, no_swe, **kwargs):
         assert no_swe and kwargs["student_model"] == "e4b-dory"
+        assert kwargs.get("tasksync_min_one_from_round") == (19 if custom_schedule else None)
+        assert kwargs.get("depth_counts") == ((12, 10, 10) if custom_schedule else None)
+        assert kwargs.get("random_depth_routing", False) is (routing == "random")
+        assert kwargs.get("depth_difficulty_weight") == (0.2 if routing == "difficulty" else None)
 
     def collect_round(output, _, tasks, student, customer, controls, *, workers, **kwargs):
         assert not controls
-        assert workers == {"support": 24, "research": 16, "app": 16, MATH_SCIENCE_DOMAIN: 24}
+        assert workers == {"support": 24, "research": 16, "app": 24 if custom_schedule else 16, MATH_SCIENCE_DOMAIN: 24}
+        assert kwargs["appworld_max_episode_output_tokens"] == (
+            online.APPWORLD_MAX_EPISODE_OUTPUT_TOKENS if custom_schedule else None
+        )
+        assert kwargs["customer_max_tokens"] == (
+            online.SUPPORT_CUSTOMER_MAX_OUTPUT_TOKENS if custom_schedule else 32_768
+        )
+        assert kwargs["telecom_role_guidance"] is not custom_schedule
         (output / "receipts.jsonl").touch()
 
     def subprocess_run(args, **kwargs):
@@ -172,14 +308,111 @@ def test_no_swe_online_round_collects_only_four_domains_and_routes_the_updater(t
             return
         assert args[2] == "competition.gemma12b.mixed_rl.oprd100"
         assert "--no-swe" in args and "--last-pass-backprop" in args
+        assert ("--random-depth-routing" in args) is (routing == "random")
+        assert ("--depth-difficulty-weight" in args) is (routing == "difficulty")
+        assert ("--skip-intermediate-evals" in args) is custom_schedule
+        if routing == "difficulty":
+            assert args[args.index("--depth-difficulty-weight") + 1] == "0.2"
+        assert args[args.index("--evaluation-panel") + 1] == ("full" if custom_schedule else "half")
+        if custom_schedule:
+            depth = args.index("--depth-counts")
+            assert args[depth + 1 : depth + 4] == ["12", "10", "10"]
+            warmup = args.index("--lr-warmup-updates")
+            assert args[warmup + 1] == "10"
+            anneal = args.index("--oprd-anneal-updates")
+            assert args[anneal + 1] == "50"
+        else:
+            assert not {"--depth-counts", "--lr-warmup-updates", "--oprd-anneal-updates"}.intersection(args)
         assert args[-2:] == ["update", "0"]
         raise StopIteration("update invoked")
 
     monkeypatch.setattr(oprd100, "draw_next", plan)
     monkeypatch.setattr(online, "collect", collect_round)
     monkeypatch.setattr(online.subprocess, "run", subprocess_run)
+    overrides = (
+        {
+            "depth_counts": (12, 10, 10),
+            "random_depth_routing": routing == "random",
+            "depth_difficulty_weight": 0.2 if routing == "difficulty" else None,
+            "tasksync_min_one_from_round": 19,
+            "lr_warmup_updates": 10,
+            "oprd_anneal_updates": 50,
+            "evaluation_panel": "full",
+            "skip_intermediate_evals": True,
+            "app_rollout_workers": 24,
+            "appworld_max_episode_output_tokens": online.APPWORLD_MAX_EPISODE_OUTPUT_TOKENS,
+            "customer_max_tokens": online.SUPPORT_CUSTOMER_MAX_OUTPUT_TOKENS,
+            "telecom_role_guidance": False,
+        }
+        if custom_schedule
+        else {}
+    )
     with pytest.raises(StopIteration, match="update invoked"):
-        online.train(tmp_path, 1, student_model="e4b-dory", no_swe=True, last_pass_backprop=True)
+        online.train(tmp_path, 1, student_model="e4b-dory", no_swe=True, last_pass_backprop=True, **overrides)
+
+
+@pytest.mark.parametrize("source, default", [("appworld", 80_000), ("tasksync", 64_000)])
+@pytest.mark.parametrize("cached", [False, True])
+def test_app_output_budget_matches_saved_rollouts_on_resume(tmp_path, source, default, cached):
+    group = {"group": "g", "id": "app", "rollouts": [{"index": 0}]}
+    tasks = {"app": {"source": source}}
+    path = tmp_path / "episodes/g/0.json"
+    path.parent.mkdir(parents=True)
+    setting = {"match": ("source", source), "field": "max_episode_output_tokens"}
+    assert online.episode_setting_for_round(tmp_path, [group], tasks, default=default, **setting) == default
+    evidence = {"max_episode_output_tokens": default} if cached else {}
+    path.write_text(json.dumps({"evidence": evidence}))
+    assert online.episode_setting_for_round(tmp_path, [group], tasks, default=90_000, **setting) == evidence.get(
+        "max_episode_output_tokens"
+    )
+
+
+@pytest.mark.parametrize("failed", [False, True])
+@pytest.mark.parametrize("guidance", [False, True, TELECOM_ROLE_GUIDANCE_V2])
+def test_resuming_telecom_episodes_preserves_their_prompt_setting(tmp_path, failed, guidance):
+    group = {"group": "g", "id": "support", "rollouts": [{"index": 0}]}
+    tasks = {"support": {"subdomain": "telecom"}}
+    setting = {
+        "match": ("subdomain", "telecom"),
+        "field": "telecom_role_guidance",
+        "legacy": False,
+        "include_errors": True,
+    }
+    path = tmp_path / ("episode-errors" if failed else "episodes") / "g/0.json"
+    path.parent.mkdir(parents=True)
+    assert online.episode_setting_for_round(
+        tmp_path, [group], tasks, default=TELECOM_ROLE_GUIDANCE_V2, **setting
+    ) == TELECOM_ROLE_GUIDANCE_V2
+    evidence = {"telecom_role_guidance": guidance} if guidance else {}
+    path.write_text(json.dumps(evidence if failed else {"evidence": evidence}))
+    assert online.episode_setting_for_round(tmp_path, [group], tasks, default="future", **setting) == guidance
+
+
+@pytest.mark.parametrize("domain", SUPPORT_DOMAINS)
+@pytest.mark.parametrize("version", ["v4", SUPPORT_ROLE_GUIDANCE_VERSION])
+def test_new_support_round_preserves_prompt_across_failed_draws(tmp_path, local_round, domain, version):
+    manifest, tasks, _, _ = local_round
+    task = tasks["support-0"]
+    task["subdomain"] = domain
+    manifest["support_role_guidance"] = dict.fromkeys(SUPPORT_DOMAINS, version)
+    group = next(group for group in manifest["groups"] if group["id"] == task["id"])
+    collect(tmp_path, local_round, {task["id"]})
+    for rollout in group["rollouts"]:
+        evidence = json.loads((tmp_path / "episode-errors" / group["group"] / f"{rollout['index']}.json").read_text())
+        assert evidence["support_role_guidance"] == version
+    collect(tmp_path, local_round, set())
+    for rollout in group["rollouts"]:
+        result = json.loads((tmp_path / "episodes" / group["group"] / f"{rollout['index']}.json").read_text())
+        assert result["evidence"]["support_role_guidance"] == version
+
+
+@pytest.mark.parametrize("evidence, limit", [({}, 32_768), ({"customer_max_tokens": 8_192}, 8_192)])
+def test_support_resume_uses_the_customer_budget_of_saved_rollouts(tmp_path, evidence, limit):
+    group = {"group": "g", "domain": "support", "rollouts": [{"index": 0}]}
+    path = tmp_path / "episodes/g/0.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"evidence": evidence}))
+    assert online.support_customer_limit_for_round(tmp_path, [group], 8_192, 32_768) == limit
 
 
 @pytest.mark.parametrize("resume", [False, True])
@@ -213,6 +446,40 @@ def test_online_uses_one_citation_budget_per_round(tmp_path, local_round, monkey
         )
     collect(tmp_path, local_round, [])
     assert budgets == [None if resume else 200_000] * 2
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_online_uses_one_tasksync_output_budget_per_round(tmp_path, local_round, monkeypatch, resume):
+    manifest, tasks, _, students = local_round
+    group = next(g for g in manifest["groups"] if g["domain"] == "app")
+    task = tasks[group["id"]]
+    task["source"] = "tasksync"
+    budgets = []
+    sample = tool_rollout.run_tool_domain
+
+    def tool(task, *args, **kwargs):
+        evidence = sample(task, *args)
+        if task["id"] == group["id"]:
+            limit = kwargs["tasksync_max_episode_output_tokens"]
+            budgets.append(limit)
+            if limit is not None:
+                evidence["max_episode_output_tokens"] = limit
+        return evidence
+
+    monkeypatch.setattr(tool_rollout, "run_tool_domain", tool)
+    if resume:
+        online.collect_one(
+            tmp_path,
+            manifest,
+            group,
+            group["rollouts"][0],
+            task,
+            students[group["loop_num_passes"]],
+            ("customer", "local"),
+            tasksync_max_episode_output_tokens=None,
+        )
+    collect(tmp_path, local_round, [])
+    assert budgets == [None if resume else 64_000] * 2
 
 
 def test_five_domain_round_collects_and_grades_math_science(tmp_path, local_round, monkeypatch):
@@ -317,7 +584,7 @@ def test_collection_publishes_receipts_when_every_app_group_is_partial(tmp_path,
     original = online.collect_one
 
     def episode(folder, manifest, group, attempt, *args, **kwargs):
-        if group["domain"] == "app" and attempt["index"] in (1, 3):
+        if group["domain"] == "app" and attempt["index"] != 0:
             raise RuntimeError("episode worker interrupted")
         return original(folder, manifest, group, attempt, *args, **kwargs)
 
@@ -326,7 +593,7 @@ def test_collection_publishes_receipts_when_every_app_group_is_partial(tmp_path,
     receipts = [json.loads(line) for line in (tmp_path / "receipts.jsonl").read_text().splitlines()]
     assert len(receipts) == 32
     assert {(r["id"], r["index"]) for r in receipts if "infrastructure_error" in r} == {
-        (f"app-{i}", j) for i in range(2) for j in (1, 3)
+        (f"app-{i}", j) for i in range(2) for j in (1, 2, 3)
     }
 
 
@@ -367,9 +634,10 @@ def test_common_grader_failure_blocks_updates_but_ties_and_fixture_failures_do_n
     broken = graded_issue("app", "invalid_group", "ValueError: Missing required native evidence")
     other = graded_issue("software", "update", None)
     failed_fixture = graded_issue("app", "invalid_group", "upstream_infrastructure_error")
+    partial = {**missing, "outcomes": [*missing["outcomes"], {"raw": 0}, {"raw": 1}, {"raw": 1}]}
     with pytest.raises(oprd100.GraderUnavailable, match="app grader"):
         oprd100.ensure_grading_healthy({"groups": [missing, failed_fixture, missing, other]})
-    for items in ([missing, tied], [missing, broken], [broken, broken], [tied, tied]):
+    for items in ([missing, tied], [missing, partial], [missing, broken], [broken, broken], [tied, tied]):
         oprd100.ensure_grading_healthy({"groups": [*items, other]})
 
 
@@ -417,7 +685,7 @@ def test_cached_outage_is_archived_and_same_receipts_are_regraded(tmp_path, monk
 def test_grading_cli_journals_errors_and_preserves_them_on_regrade(tmp_path, local_round, monkeypatch):
     _, tasks, _, _ = local_round
     labels = RouteLabels.from_levels(tasks.values(), dict.fromkeys(tasks, "medium"))
-    manifest = draw("release", list(tasks.values()), "policy", 0, each=1, generations=5, difficulty=labels)
+    manifest = draw("release", list(tasks.values()), "policy", 0, each=1, generations=6, difficulty=labels)
     group = next(g for g in manifest["groups"] if g["domain"] == "research")
     manifest["groups"] = [group]
     folder = tmp_path / "rounds/round-0"
@@ -431,9 +699,12 @@ def test_grading_cli_journals_errors_and_preserves_them_on_regrade(tmp_path, loc
             **identity,
             "evidence": {"index": identity["index"], "private_payload": "do not copy the rollout payload"},
         }
-        for identity in group["rollouts"][:4]
+        for identity in group["rollouts"][:5]
     ]
     records[3]["infrastructure_error"] = "RuntimeError: upstream call unavailable"
+    episode = folder / "episodes" / group["group"] / "2.json"
+    episode.parent.mkdir(parents=True)
+    episode.write_text(json.dumps(records[2]))
     receipt_bytes = "\n".join(json.dumps(r) for r in records)
     receipts_path.write_text(receipt_bytes)
     monkeypatch.setattr(sys, "argv", ["rewards", str(manifest_path), str(receipts_path), str(grade)])
@@ -441,7 +712,7 @@ def test_grading_cli_journals_errors_and_preserves_them_on_regrade(tmp_path, loc
 
     def broken_score(_, evidence):
         if evidence["index"] == 2:
-            raise RuntimeError("verifier could not parse its report")
+            raise RuntimeError("verifier could not parse its report") from ValueError("native report has no verdict")
         reward = evidence["index"]
         return reward, reward
 
@@ -452,25 +723,30 @@ def test_grading_cli_journals_errors_and_preserves_them_on_regrade(tmp_path, loc
     entries = [json.loads(line) for line in first.splitlines()]
     by_index = {row["index"]: row for row in entries}
     assert len(entries) == 3
-    assert set(by_index) == {2, 3, 4}
+    assert set(by_index) == {2, 3, 5}
     assert "private_payload" not in first
     assert by_index[2]["error"] == "RuntimeError: verifier could not parse its report"
     assert by_index[2]["traceback"][-1]["function"] == "broken_score"
     assert by_index[2]["seed"] == records[2]["seed"]
+    assert by_index[2]["stage"] == "grading" and by_index[2]["receipt_line"] == 3
+    assert by_index[2]["episode_receipt"] == str(episode)
+    assert by_index[2]["cause"] == {"type": "ValueError", "message": "native report has no verdict"}
     assert by_index[3]["collection_error"] == records[3]["infrastructure_error"]
-    assert by_index[4]["error"] == "missing_receipt"
+    assert by_index[5]["error"] == "missing_receipt"
     assert {entry["receipts"] for entry in by_index.values()} == {str(receipts_path)}
     assert {entry["id"] for entry in by_index.values()} == {group["id"]}
     assert len({entry["attempt"] for entry in by_index.values()}) == 1
+    (first_grade,) = json.loads(grade.read_bytes())["groups"]
+    assert first_grade["status"] == "invalid_group" and first_grade["graded_rollouts"] == 3
 
     monkeypatch.setattr(rewards, "score", lambda _, evidence: (float(evidence["index"] > 0),) * 2)
     rewards.main()
     history = journal.read_text()
     assert history.startswith(first)
-    assert {json.loads(line)["index"] for line in history[len(first) :].splitlines()} == {3, 4}
+    assert {json.loads(line)["index"] for line in history[len(first) :].splitlines()} == {3, 5}
     assert receipts_path.read_text() == receipt_bytes
     (graded,) = json.loads(grade.read_bytes())["groups"]
-    assert graded["status"] == "update"
+    assert graded["status"] == "update" and graded["graded_rollouts"] == 4
     assert graded["outcomes"][2]["raw"] == 1
 
     before_failure = grade.read_bytes()
@@ -543,8 +819,9 @@ def test_native_timeout_leaves_one_issue_ungraded_and_uses_same_round_for_final_
     timeout = groups["software-0"]
     assert timeout["status"] == "invalid_group"
     assert timeout["outcomes"] == [{"error": "swe_test_timeout"}] * 2
-    assert groups["software-1"]["status"] == "update"
-    assert {o["advantage"] for o in groups["software-1"]["outcomes"]} == {-0.5, 0.5}
+    positive = groups["software-1"]
+    assert positive["status"] == "invalid_group" and positive["graded_rollouts"] == 2
+    assert {o["reward"] for o in positive["outcomes"]} == {0.0, 1.0}
     assert Counter(calls) == Counter(
         [
             ("software-0", "socket-software-0"),
@@ -886,6 +1163,48 @@ def test_all_available_gpus_follow_the_remaining_depth(tmp_path, serving_round, 
     )
 
 
+@pytest.mark.parametrize(
+    ("depths", "replicas"),
+    [([2] * 32, ("policy-p2",) * 3), ([1] * 18 + [2] * 14, ("policy-p1", "policy-p2", "policy-p2"))],
+)
+def test_two_pass_max_rollout_fills_the_four_gpu_slots(tmp_path, gpu_servers, depths, replicas):
+    manifest = {
+        "groups": [
+            {
+                "group": str(index),
+                "domain": "support" if index < 8 else "research",
+                "loop_num_passes": depth,
+                "rollouts": [{"index": draw} for draw in range(8)],
+            }
+            for index, depth in enumerate(depths)
+        ],
+    }
+    with ExitStack() as stack:
+        students, _, rebalance = online.round_servers(stack, "new-student", "policy", tmp_path, manifest)
+        assert students[3][1] is None
+        gpu_servers.wait_for(*replicas, "gemma-base")
+        remaining = Counter({2: 10})
+        rebalance(remaining, remaining, 0)
+        gpu_servers.wait_for(*(["policy-p2"] * 4))
+
+
+@pytest.mark.parametrize("count", [3, 4, 5])
+def test_small_auxiliary_tail_keeps_warm_replicas(tmp_path, serving_round, gpu_servers, count):
+    manifest = dict(serving_round, groups=[g for g in serving_round["groups"] if g["loop_num_passes"] < 3])
+    with ExitStack() as stack:
+        _, _, rebalance = online.round_servers(
+            stack, "new-student", "policy", tmp_path, manifest, auxiliary_gpus=(0, 1, 2, 3)
+        )
+        before = list(gpu_servers.launches)
+        remaining = Counter({2: count})
+        rebalance(remaining, remaining, 2)
+        if count > 4:
+            gpu_servers.wait_for("policy-p2", "policy-p2", "policy-p2", "gemma-base")
+    gpu_servers.wait_for()
+    if count <= 4:
+        assert gpu_servers.launches == before
+
+
 def test_ending_a_round_cancels_replica_startup(tmp_path, serving_round, gpu_servers):
     with ExitStack() as stack:
         _, _, rebalance = online.round_servers(stack, "new-student", "policy", tmp_path, serving_round)
@@ -962,7 +1281,7 @@ def test_router_preserves_native_request_and_two_turns_can_use_different_replica
         routes.add(1, extra)
         for depth, seed in [(1, 33), (1, 34), (2, 10)]:
             body = json.dumps(
-                {"model": f"policy-p{depth}", "messages": [{"role": "user", "content": "한글"}], "seed": seed}
+                {"model": f"policy-p{depth}", "messages": [{"role": "user", "content": "Ready ✓"}], "seed": seed}
             ).encode()
             reply = client.post(
                 endpoints[depth] + "/chat/completions", content=body, headers={"Content-Type": "application/json"}

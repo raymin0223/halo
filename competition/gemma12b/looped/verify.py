@@ -170,40 +170,11 @@ def check_update(model, inputs, suffix, baseline):
     }
 
 
-def dory_backward_probe(model, inputs, suffix):
-    """Measure the true shared-core graph and gradients without updating checkpoint weights."""
-    model.train()
-    layers = model.model.language_model.layers
-    previous = None
-    report = {}
-    for backprop in (1, 2, 0):
-        observed = []
-        hook = layers[12].post_attention_layernorm.register_forward_hook(
-            lambda _module, _args, out, flags=observed: flags.append(out.requires_grad)
-        )
-        try:
-            with torch.enable_grad():
-                output = model(
-                    **inputs, loop_num_passes=3, loop_backprop_passes=backprop, use_cache=False, logits_to_keep=1
-                )
-                logits = output.logits[:, -1].float()
-                if previous is not None:
-                    torch.testing.assert_close(logits.detach(), previous, rtol=0, atol=0)
-                previous = logits.detach()
-                grads = torch.autograd.grad(
-                    F.cross_entropy(logits, suffix[:, 0]), [layers[i].input_layernorm.weight for i in (0, 12, 36)]
-                )
-        finally:
-            hook.remove()
-        expected = [True] * 3 if not backprop else [False] * (3 - backprop) + [True] * backprop
-        assert observed == expected, (observed, expected)
-        norms = [g.float().norm().item() for g in grads]
-        assert all(0 < n < float("inf") for n in norms), norms
-        report[str(backprop)] = {"core_has_grad_graph": observed, "prefix_core_suffix_grad_norm": norms}
-    return report
-
-
 def verify(base, converted):
+    config = json.loads((Path(converted) / "config.json").read_bytes())
+    variant = config.get("loop_variant", "inkling")
+    if variant != "inkling":
+        raise ValueError(f"Gemma 4 12B requires loop_variant='inkling', got {variant!r}.")
     load = {
         "local_files_only": True,
         "dtype": torch.bfloat16,
@@ -222,7 +193,6 @@ def verify(base, converted):
     torch.cuda.empty_cache()
     model = auto_load_model(str(converted), trust_remote_code=True, **load).eval()
     assert len(model.model.language_model.layers) == 48
-    dory = getattr(model.config, "loop_variant", "inkling") == "dory"
     results = {}
     counts = {}
     for passes in (1, 2, 3):
@@ -241,7 +211,7 @@ def verify(base, converted):
                 for i, layer in enumerate(model.model.language_model.layers)
             ]
             try:
-                result = readouts(model, inputs, suffix, passes, identical=not dory)
+                result = readouts(model, inputs, suffix, passes)
             finally:
                 for handle in handles:
                     handle.remove()
@@ -249,10 +219,7 @@ def verify(base, converted):
             assert calls == [forwards] * 12 + [passes * forwards] * 24 + [forwards] * 12
             counts[passes] = sum(calls) // forwards
             errors = {mode: max_abs(x, expected[key][mode]) for mode, x in result.items()}
-            if not dory or (passes == 1 and getattr(model.config, "loop_boundary", None) != "l2"):
-                assert all(x == 0 for x in errors.values()), (passes, key, errors)
-            else:
-                assert all(0 < x < float("inf") for x in errors.values()), (passes, key, errors)
+            assert all(x == 0 for x in errors.values()), (passes, key, errors)
             results[f"{key}-{passes}"] = errors
     return {
         "device": torch.cuda.get_device_name(),
@@ -262,12 +229,9 @@ def verify(base, converted):
         "logical_cache_layers": [48, 72, 96],
         "observed_layer_calls_per_forward": counts,
         "max_abs_difference_vs_stock": results,
-        "variant": "dory" if dory else "inkling",
-        "loop_boundary": getattr(model.config, "loop_boundary", None),
-        "loop_reader_layout": getattr(model.config, "loop_reader_layout", "shared") if not dory else None,
-        "backprop_probe" if dory else "update_probe": dory_backward_probe(model, cases["text"], suffix)
-        if dory
-        else check_update(model, cases["text"], suffix, expected["text"]),
+        "variant": variant,
+        "loop_reader_layout": getattr(model.config, "loop_reader_layout", "shared"),
+        "update_probe": check_update(model, cases["text"], suffix, expected["text"]),
     }
 
 

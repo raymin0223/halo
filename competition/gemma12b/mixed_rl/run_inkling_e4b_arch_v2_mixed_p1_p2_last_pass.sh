@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.."
+
+export HALO_OPRD_DEEP_BATCH="${HALO_OPRD_DEEP_BATCH:-24}"
+controller_python=private_record/phase1/agent-envs/tau2-venv/bin/python
+recipe=(
+  --student-model e4b-inkling-arch-v2 --update-trainer halo --last-pass-backprop
+  --no-swe --problems-per-round 32 --exclude-zero-of-eight
+  --no-swe-release 8083d2942c3453bdfbdcf59717dd792ff72a20977b227de1bd8e9ef8599c706c
+  --depth-counts 18 14 0 --lr-warmup-updates 10 --oprd-anneal-updates 50
+  --evaluation-panel dev-v2.0 --prefix-reuse all --replay-offload adaptive
+)
+
+if [[ ${1:-} == --plan ]]; then
+  shift
+  exec "$controller_python" -m competition.gemma12b.mixed_rl.oprd100 "${recipe[@]}" "$@" plan
+fi
+
+exec "$controller_python" -u -m competition.gemma12b.mixed_rl.online "${recipe[@]}" \
+  --keep-eval-checkpoints --archive-model-every 10 \
+  --app-rollout-workers 24 --appworld-dev-output-budget --tau2-dev-customer-output-budget --until-update 100 "$@"

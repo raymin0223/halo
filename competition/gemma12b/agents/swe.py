@@ -16,7 +16,6 @@ from importlib.metadata import version
 from pathlib import Path
 from urllib.parse import urlparse
 
-import pyarrow.parquet as pq
 import requests
 
 RECIPE = Path(__file__).resolve().parents[1]
@@ -42,6 +41,8 @@ GRADING_RUN_ID = "paired-verbatim-v2"
 
 
 def records(source, columns=None):
+    import pyarrow.parquet as pq  # noqa: PLC0415
+
     for path in sorted((directory(source) / "data").glob("*.parquet")):
         for batch in pq.ParquetFile(path).iter_batches(batch_size=128, columns=columns):
             yield from batch.to_pylist()
@@ -500,6 +501,8 @@ def grade_openhands(output, rows):
             or any(p["model_name_or_path"] != "gemma" or not isinstance(p["model_patch"], str) for p in predictions)
         ):
             raise ValueError("Expected one verbatim OpenHands diff for each development issue")
+
+        import pyarrow.parquet as pq  # noqa: PLC0415
 
         # Reference tests are loaded after generation, in the same pinned dataset as the BM25 baseline.
         instances = []
